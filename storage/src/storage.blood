@@ -58,7 +58,7 @@ pub struct ChatMessageRecord {
 /// Reader appearance and layout, kept as one local row.
 @derive(Eq)
 pub struct PreferencesRecord {
-    /// "light", "sepia", "dark" or "black".
+    /// "light", "sepia", "dark", "black", "moonrise" or "twilight".
     theme: str
     /// "serif", "sans" or "mono".
     font_family: str

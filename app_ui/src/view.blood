@@ -759,8 +759,7 @@ priv fn settings_popover(s: State, mut v: ui.View<Msg>, l: ReaderLayout, look: L
     let w: f32 = if l.vw < 420.0 { l.vw - 24.0 } else { 340.0 }
     let inner = w - 32.0
     let third = (inner - 16.0) / 3.0
-    let quarter = (inner - 24.0) / 4.0
-    let full_h: f32 = if l.column_limited { 412.0 } else { 388.0 }
+    let full_h: f32 = if l.column_limited { 484.0 } else { 460.0 }
     let h = std.num.min(full_h, l.vh - HEADER_H - 12.0)
     let x = std.num.max(std.num.min(l.center_x + l.center_w - w - 8.0, l.vw - w - 12.0), 12.0)
     v.stack("settings", ui.Box { w: .Fill, h: .Fill, style: look.backdrop }) { mut v =>
@@ -779,8 +778,13 @@ priv fn settings_popover(s: State, mut v: ui.View<Msg>, l: ReaderLayout, look: L
                     v.col("rows", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 14.0 } }) { mut v =>
                         size_row(s, mut v, inner, look)
                         setting_label(mut v, "theme_label", "Theme", look)
-                        v.row("theme", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                            for t in THEMES { theme_swatch(mut v, t, quarter, t == s.theme, look) }
+                        v.col("theme", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            v.row("top", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                for t in THEMES[0u64..3u64] { theme_swatch(mut v, t, third, t == s.theme, look) }
+                            }
+                            v.row("bottom", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                for t in THEMES[3u64..6u64] { theme_swatch(mut v, t, third, t == s.theme, look) }
+                            }
                         }
                         setting_label(mut v, "face_label", "Typeface", look)
                         v.row("face", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>

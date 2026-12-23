@@ -161,11 +161,11 @@ priv fn row_titles(s: app_ui.State) -> str {
 
 // ---- Settings, themes and metrics -----------------------------------------------------------------
 
-test "a fresh start shows the page alone in soft dark serif" {
+test "a fresh start shows the page alone in moonrise serif" {
     let w = open_scene(1280.0, 800.0)
     let s = app_ui.State.default()
     render(mut w, s)
-    assert s.theme == .Dark && s.font_family == .Serif && s.font_pt == 19.0
+    assert s.theme == .Moonrise && s.font_family == .Serif && s.font_pt == 19.0
     assert s.leading == .Normal && s.measure == .Medium
     assert !s.nav_open && !s.panel_open
     assert w.rect_of(app_ui.nav_id(false)).is_none() && w.rect_of(app_ui.companion_id(false)).is_none()
@@ -181,7 +181,10 @@ test "settings names round trip and unknown ones fall back" {
     for f in app_ui.FAMILIES { assert app_ui.FontFamily.from_str(f.as_str()) == f }
     for x in app_ui.LEADINGS { assert app_ui.Leading.from_str(x.as_str()) == x }
     for x in app_ui.MEASURES { assert app_ui.Measure.from_str(x.as_str()) == x }
-    assert app_ui.Theme.from_str("neon") == .Dark
+    assert app_ui.Theme.from_str("neon") == .Moonrise
+    assert app_ui.Theme.from_str("") == .Moonrise
+    assert app_ui.Theme.from_str("dark") == .Dark
+    assert !app_ui.Theme.Moonrise.is_light() && !app_ui.Theme.Twilight.is_light()
     assert app_ui.FontFamily.from_str("") == .Serif
     assert app_ui.Leading.from_str("??") == .Normal
     assert app_ui.Measure.from_str("huge") == .Medium
@@ -274,11 +277,13 @@ test "the Aa card changes type and theme at once and stops at its limits" {
     press(mut w, mut s, app_ui.settings_button_id())
     assert s.settings_open && s.dirty_seq == 0u64
     let rows = root("settings").child("place").child("card").child("body").child("rows")
-    for t in app_ui.THEMES {
-        press(mut w, mut s, rows.child("theme").child(t.as_str()).child("hit"))
+    for i in 0..app_ui.THEMES.len() {
+        let t = app_ui.THEMES[i]
+        let band = if i < 3u64 { "top" } else { "bottom" }
+        press(mut w, mut s, rows.child("theme").child(band).child(t.as_str()).child("hit"))
         assert s.theme == t && s.settings_open
     }
-    assert s.prefs_dirty && s.dirty_seq == 4u64
+    assert s.prefs_dirty && s.dirty_seq == 6u64
     press(mut w, mut s, rows.child("face").child("mono"))
     press(mut w, mut s, rows.child("leading").child("loose"))
     press(mut w, mut s, rows.child("measure").child("wide"))
@@ -636,6 +641,28 @@ test "calm mode hides the controls but keeps their boxes" {
     assert s.chrome_visible
     let turn = turn_at(s, 1100.0, 760.0)
     assert app_ui.place_line(s, turn) == "Ch. 1 · 1 / ${turn.count} · 0%"
+}
+
+test "all six theme choices fit inside a narrow settings card" {
+    for vw in [320.0f32, 360.0f32, 420.0f32] {
+        let w = open_scene(vw, 640.0)
+        let s = app_ui.State.default()
+        s.settings_open = true
+        render(mut w, s)
+        let card = root("settings").child("place").child("card")
+        let frame = rect(w, card)
+        let themes = card.child("body").child("rows").child("theme")
+        let shown: Vec<ui.Rect> = []
+        for i in 0..app_ui.THEMES.len() {
+            let band = if i < 3u64 { "top" } else { "bottom" }
+            let r = rect(w, themes.child(band).child(app_ui.THEMES[i].as_str()).child("hit"))
+            assert r.w >= 44.0 && r.h >= 44.0
+            assert r.x >= frame.x && r.x + r.w <= frame.x + frame.w && frame.x + frame.w <= vw
+            assert r.y >= frame.y && r.y + r.h <= frame.y + frame.h
+            for o in shown { assert o.x + o.w <= r.x || r.x + r.w <= o.x || o.y + o.h <= r.y || r.y + r.h <= o.y }
+            shown.push(r)
+        }
+    }
 }
 
 test "every screen passes the layout and contrast checks in every theme" {

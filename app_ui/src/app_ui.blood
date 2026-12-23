@@ -265,7 +265,7 @@ pub struct State {
     /// Numbers gestures and toasts, so a late timer can tell it has been overtaken.
     token: u64 = 0u64
 
-    theme: Theme = .Dark
+    theme: Theme = .Moonrise
     font_family: FontFamily = .Serif
     font_pt: f32 = 19.0
     leading: Leading = .Normal

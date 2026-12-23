@@ -4,9 +4,9 @@ pub const FONT_MIN: f32 = 13.0
 pub const FONT_MAX: f32 = 28.0
 pub const FONT_DEFAULT: f32 = 19.0
 
-/// The four reading themes. `Dark` is the "Soft Dark" default.
+/// The six reading themes. `Moonrise` is the default; `Dark` is shown as "Soft Dark".
 @derive(Copy, Eq)
-pub enum Theme { Light, Sepia, Dark, Black }
+pub enum Theme { Light, Sepia, Dark, Black, Moonrise, Twilight }
 
 @derive(Copy, Eq)
 pub enum FontFamily { Serif, Sans, Mono }
@@ -59,6 +59,16 @@ pub fn Theme.palette(t: Theme) -> Palette {
             rule: 0x353535u32, hover: 0x191919u32, selected: 0x242424u32, accent: 0xb1dbc9u32
             on_accent: 0x141414u32, copper: 0xeaae7du32, selection: 0x503e24u32
         }
+        .Moonrise => Palette {
+            paper: 0x101b31u32, panel: 0x182940u32, ink: 0xf7f3dfu32, quiet: 0xb5c4d7u32
+            rule: 0x374b63u32, hover: 0x20364du32, selected: 0x22465au32, accent: 0x94d9cdu32
+            on_accent: 0x102e32u32, copper: 0xffbb74u32, selection: 0x63452du32
+        }
+        .Twilight => Palette {
+            paper: 0x1a1d3bu32, panel: 0x24294du32, ink: 0xf0ecfcu32, quiet: 0xc2c1e0u32
+            rule: 0x454b75u32, hover: 0x30365bu32, selected: 0x393e68u32, accent: 0xbbb8ffu32
+            on_accent: 0x212349u32, copper: 0xffb79au32, selection: 0x654051u32
+        }
     }
 }
 
@@ -68,6 +78,8 @@ pub fn Theme.as_str(t: Theme) -> str {
         .Sepia => "sepia"
         .Dark => "dark"
         .Black => "black"
+        .Moonrise => "moonrise"
+        .Twilight => "twilight"
     }
 }
 
@@ -76,7 +88,7 @@ pub fn Theme.from_str(name: str) -> Theme {
     for t in THEMES {
         if t.as_str() == name { return t }
     }
-    .Dark
+    .Moonrise
 }
 
 pub fn Theme.label(t: Theme) -> str {
@@ -85,6 +97,8 @@ pub fn Theme.label(t: Theme) -> str {
         .Sepia => "Sepia"
         .Dark => "Soft Dark"
         .Black => "Black"
+        .Moonrise => "Moonrise"
+        .Twilight => "Twilight"
     }
 }
 
@@ -187,7 +201,7 @@ pub fn Measure.em(m: Measure) -> f32 {
     }
 }
 
-pub const THEMES: [Theme; 4] = [Theme.Light, Theme.Sepia, Theme.Dark, Theme.Black]
+pub const THEMES: [Theme; 6] = [Theme.Light, Theme.Sepia, Theme.Dark, Theme.Black, Theme.Moonrise, Theme.Twilight]
 pub const FAMILIES: [FontFamily; 3] = [FontFamily.Serif, FontFamily.Sans, FontFamily.Mono]
 pub const LEADINGS: [Leading; 3] = [Leading.Tight, Leading.Normal, Leading.Loose]
 pub const MEASURES: [Measure; 3] = [Measure.Narrow, Measure.Medium, Measure.Wide]

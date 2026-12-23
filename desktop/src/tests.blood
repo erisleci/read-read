@@ -503,7 +503,7 @@ test "desktop keeps reading preferences across a restart" {
             defer storage.Store.close(move store)
             let session = desktop.HostSession.new()
             let state = session.hydrate(mut store, [])
-            assert state.theme == .Dark
+            assert state.theme == .Moonrise
             assert state.font_family == .Serif
             assert state.font_pt == 19.0
             assert !state.nav_open && !state.panel_open
@@ -545,6 +545,23 @@ test "desktop keeps reading preferences across a restart" {
     }
 }
 
+test "desktop restores every saved theme, soft dark included" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let store = try { storage.Store.open_memory()? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        for theme in app_ui.THEMES {
+            let chosen = desktop.HostSession.new()
+            let before = chosen.hydrate(mut store, [])
+            send(mut before, .Set { setting: .Theme { theme } })
+            settle(mut chosen, mut store, mut before)
+
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.theme == theme
+        }
+    }
+}
+
 test "desktop clamps the saved type size and falls back from unknown names" {
     provide { std.sys.Host, ui.desktop.Host.Memory } {
         let store = try { storage.Store.open_memory()? } catch { _ => { assert false; return } }
@@ -564,7 +581,7 @@ test "desktop clamps the saved type size and falls back from unknown names" {
             let session = desktop.HostSession.new()
             let state = session.hydrate(mut store, [])
             assert state.font_pt == shown
-            assert state.theme == .Dark
+            assert state.theme == .Moonrise
             assert state.font_family == .Serif
             assert state.leading == .Normal
             assert state.measure == .Medium
@@ -592,7 +609,7 @@ test "desktop never overwrites preferences it could not read" {
         let session = desktop.HostSession.new()
         let state = session.hydrate(mut store, [])
         assert state.status_notice.contains("reading settings could not be read")
-        assert state.theme == .Dark
+        assert state.theme == .Moonrise
 
         // Settings still work for this session, but the damaged row is left as it was.
         send(mut state, .Set { setting: .Theme { theme: .Black } })
