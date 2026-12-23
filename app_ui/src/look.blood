@@ -9,6 +9,8 @@ pub struct Look {
     bar: ui.StyleId
     panel: ui.StyleId
     card: ui.StyleId
+    notice: ui.StyleId
+    badge: ui.StyleId
     mark: ui.StyleId
     button: ui.StyleId
     button_off: ui.StyleId
@@ -47,6 +49,8 @@ pub fn Look.of(mut v: ui.View<Msg>, font_pt: f32) -> Look {
         bar: fill_style(mut v, 0x26221eu32, 0.0)
         panel: fill_style(mut v, 0x221e1au32, 0.0)
         card: fill_style(mut v, 0x2f2a24u32, 8.0)
+        notice: fill_style(mut v, 0x332b22u32, 0.0)
+        badge: fill_style(mut v, 0x453520u32, 4.0)
         mark: fill_style(mut v, 0x6b4a24u32, 3.0)
         button: button_style(mut v, 0x3a332cu32, 0x4a4138u32, 0xe8dfd0u32)
         button_off: button_style(mut v, 0x2c2722u32, 0x2c2722u32, 0x7d7368u32)

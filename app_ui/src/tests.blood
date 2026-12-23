@@ -169,3 +169,231 @@ test "without host font metrics glyph widths stay proportional" {
     assert m.width("i") < m.width("W")
     assert m.width("Wi") == m.width("W") + m.width("i")
 }
+
+test "default state populates library with both sample books" {
+    let s = app_ui.State.default()
+    let samples = core.sample_library()
+    assert s.screen == .Reader
+    assert !s.desktop_mode
+    assert s.library.len() == samples.len()
+    assert s.library.len() == 2u64
+    assert s.book.id == samples[0].id
+    assert s.library[0].id == samples[0].id
+    assert s.library[1].id == samples[1].id
+    assert s.library[0].format == "sample"
+    assert s.library[1].format == "sample"
+    assert s.library[0].loaded_book.is_some()
+    assert s.library[1].loaded_book.is_some()
+    assert app_ui.entry_progress_badge(s.library[0], false) == "Not started"
+    assert app_ui.entry_progress_badge(s.library[0], true).contains("Not started")
+}
+
+test "library screen renders cleanly at desktop and narrow viewports" {
+    let desktop = open_scene()
+    let s = app_ui.State.default()
+    send(mut desktop, mut s, .OpenLibrary)
+    assert s.screen == .Library
+    let col = ui.key("root").child("library_scroll").child("page").child("column")
+    let .Some(dcol) = desktop.rect_of(col) else { assert false
+        return }
+    assert dcol.w <= 760.0 && dcol.w > 0.0
+    assert desktop.rect_of(col.index(0u64)).is_some()
+    assert desktop.rect_of(col.index(1u64)).is_some()
+    let .Some(card0_btn) = desktop.rect_of(col.index(0u64).child("foot").child("select")) else { assert false
+        return }
+    assert card0_btn.x + card0_btn.w <= dcol.x + dcol.w + 1.0
+
+    let narrow = ui.Scene.open<app_ui.Msg>(4096u64, 390.0, 800.0)
+    narrow.prefer(.Instant)
+    render(mut narrow, s)
+    let .Some(ncol) = narrow.rect_of(col) else { assert false
+        return }
+    assert ncol.w <= 390.0 && ncol.w > 0.0
+    let .Some(ncard1_btn) = narrow.rect_of(col.index(1u64).child("foot").child("select")) else { assert false
+        return }
+    assert ncard1_btn.x + ncard1_btn.w <= 390.0
+
+    send(mut desktop, mut s, .BackToReader)
+    assert s.screen == .Reader
+}
+
+test "switching books preserves independent chapter, horizon, and history without spoiler leakage" {
+    let w = open_scene()
+    let s = app_ui.State.default()
+    let book1_id = s.library[0].id.clone()
+    let book2_id = s.library[1].id.clone()
+    let seq0 = s.dirty_seq
+
+    // Advance book 1, confirm horizon in chapter 2, and ask a question.
+    send(mut w, mut s, .NextChapter)
+    assert s.chapter == 1u32
+    assert s.dirty_seq > seq0
+    send(mut w, mut s, .SelectStart { para: 2u32, at: 0u64 })
+    send(mut w, mut s, .ConfirmHere)
+    assert s.horizon.book_id == book1_id
+    assert s.horizon.confirmed.chapter == 1u32 && s.horizon.confirmed.para == 2u32
+    send(mut w, mut s, .Recap)
+    assert s.history.len() == 1u64
+    let book1_horizon = s.horizon.clone()
+
+    // Switch to library and open sample book 2.
+    send(mut w, mut s, .OpenLibrary)
+    assert app_ui.entry_progress_badge(s.library[0], true) == "Horizon: Ch. 2, Para 3"
+    assert app_ui.entry_progress_badge(s.library[1], false) == "Not started"
+    send(mut w, mut s, .SelectBook { index: 1u64 })
+    assert s.screen == .Reader
+    assert s.book.id == book2_id
+    assert s.chapter == 0u32
+    assert (s.horizon.confirmed == core.ReadingPos {})
+    assert s.history.is_empty()
+
+    // Confirming book 1's horizon MUST NOT validate against book 2 or leak book 2 text.
+    assert !book1_horizon.is_valid(s.book)
+    let leaked = core.build_spoiler_safe_context(s.book, book1_horizon, .None, app_ui.CONTEXT_BYTES)
+    assert leaked.allowed_excerpt.is_empty()
+
+    // Ask in book 2 before confirming -> nothing confirmed; then confirm para 0 and ask.
+    send(mut w, mut s, .Recap)
+    assert s.history.len() == 1u64
+    assert s.history[0].answer.starts_with("Nothing is confirmed")
+    send(mut w, mut s, .SelectStart { para: 0u32, at: 0u64 })
+    send(mut w, mut s, .ConfirmHere)
+    assert s.horizon.book_id == book2_id
+    assert s.horizon.confirmed.chapter == 0u32 && s.horizon.confirmed.para == 0u32
+
+    // Switch back to book 1 and verify all state was preserved intact.
+    send(mut w, mut s, .OpenLibrary)
+    send(mut w, mut s, .SelectBook { index: 0u64 })
+    assert s.book.id == book1_id
+    assert s.chapter == 1u32
+    assert s.horizon.book_id == book1_id
+    assert s.horizon.confirmed.chapter == 1u32 && s.horizon.confirmed.para == 2u32
+    assert s.history.len() == 1u64
+    assert s.history[0].question == "Recap the story so far."
+    assert s.persisted_history_count == 1u64
+}
+
+test "exchange metadata captures chapter, para, and spoiler-safe selection only" {
+    let w = open_scene()
+    let s = app_ui.State.default()
+
+    // Select a word in paragraph 0 and confirm paragraph 0.
+    send(mut w, mut s, .SelectStart { para: 0u32, at: 4u64 })
+    send(mut w, mut s, .ConfirmHere)
+    send(mut w, mut s, .Define)
+    assert s.history.len() == 1u64
+    assert s.history[0].chapter == 0u32
+    assert s.history[0].para == 0u32
+    assert s.history[0].selection == "town"
+
+    // Select a word past the horizon (paragraph 2) -> Exchange.selection MUST be empty.
+    send(mut w, mut s, .SelectStart { para: 2u32, at: 0u64 })
+    let unread = app_ui.selection_label(s)
+    assert !unread.is_empty()
+    send(mut w, mut s, .WhoIs)
+    assert s.history.len() == 2u64
+    assert s.history[1].chapter == 0u32
+    assert s.history[1].para == 2u32
+    assert s.history[1].selection == ""
+    assert !s.history[1].question.contains(unread)
+    assert !s.history[1].answer.contains(unread)
+}
+
+test "request open book shows preview notice in wasm mode and sets picker flag in desktop mode" {
+    let w = open_scene()
+    let preview = app_ui.State.default()
+    send(mut w, mut preview, .OpenLibrary)
+    send(mut w, mut preview, .RequestOpenBook)
+    assert !preview.pending_open_picker
+    assert !preview.status_notice.is_empty()
+    assert preview.status_notice.contains("desktop app")
+    assert w.rect_of(ui.key("root").child("notice").child("dismiss")).is_some()
+    send(mut w, mut preview, .DismissNotice)
+    assert preview.status_notice.is_empty()
+
+    let desktop = app_ui.State.for_desktop()
+    assert desktop.desktop_mode
+    desktop.set_notice("Saved to library.")
+    assert desktop.status_notice == "Saved to library."
+    render(mut w, desktop)
+    assert w.rect_of(ui.key("root").child("notice").child("dismiss")).is_some()
+    send(mut w, mut desktop, .OpenLibrary)
+    send(mut w, mut desktop, .RequestOpenBook)
+    assert desktop.pending_open_picker
+    assert desktop.status_notice.is_empty()
+}
+
+test "unloaded library entry requests host load and open_loaded_book clamps and validates" {
+    let w = open_scene()
+    let s = app_ui.State.for_desktop()
+    let initial_id = s.book.id.clone()
+    let book1_horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { chapter: 0u32, para: 0u32, byte_offset: 10u64 })
+
+    // Re-registering sample entry without loaded_book preserves its in-memory book.
+    s.register_library_entry(app_ui.LibraryEntry {
+        id: initial_id.clone()
+        title: s.book.title.clone()
+        author: s.book.author.clone()
+        format: "sample"
+        file_path: ""
+        chapter_count: 3u32
+        chapter: 1u32
+    })
+    assert s.library[0].loaded_book.is_some()
+    assert s.library[0].chapter == 1u32
+
+    // Register a persisted desktop book not yet loaded from disk.
+    s.register_library_entry(app_ui.LibraryEntry {
+        id: "disk-book-1"
+        title: "Harbour Notes"
+        author: ""
+        format: "txt"
+        file_path: "/tmp/harbour.txt"
+        chapter_count: 1u32
+    })
+    let disk_index = s.library.len() - 1u64
+    send(mut w, mut s, .OpenLibrary)
+    send(mut w, mut s, .SelectBook { index: disk_index })
+    assert s.pending_load_book_id == .Some("disk-book-1")
+    assert s.status_notice == "Loading book..."
+    assert s.book.id == initial_id
+    assert s.screen == .Library
+
+    // Host loads the book with an out-of-range chapter and wrong-book horizon.
+    let loaded = core.Book {
+        id: "disk-book-1"
+        title: "Harbour Notes"
+        author: ""
+        chapters: [
+            core.Chapter { title: "Part I", paragraphs: ["First paragraph of harbour notes."] },
+        ]
+    }
+    let hist: Vec<app_ui.Exchange> = [app_ui.Exchange { question: "Earlier Q", answer: "Earlier A" }]
+    s.open_loaded_book(move loaded, "txt", "/tmp/harbour.txt", 99u32, move book1_horizon, move hist)
+    render(mut w, s)
+    assert s.screen == .Reader
+    assert s.book.id == "disk-book-1"
+    assert s.chapter == 0u32
+    assert s.horizon.book_id == "disk-book-1"
+    assert (s.horizon.confirmed == core.ReadingPos {})
+    assert s.pending_load_book_id.is_none()
+    assert s.status_notice.is_empty()
+    assert s.history.len() == 1u64
+    assert s.persisted_history_count == 1u64
+    assert s.library[disk_index].loaded_book.is_some()
+}
+
+test "empty book guards prevent chapter indexing traps" {
+    let w = open_scene()
+    let s = app_ui.State.default()
+    let empty_book = core.Book { id: "empty-book", title: "Empty", author: "", chapters: [] }
+    s.open_loaded_book(move empty_book, "txt", "/tmp/empty.txt", 3u32, core.ReadingHorizon {}, [])
+    assert s.chapter == 0u32
+    send(mut w, mut s, .PrevChapter)
+    send(mut w, mut s, .NextChapter)
+    send(mut w, mut s, .SelectStart { para: 0u32, at: 0u64 })
+    send(mut w, mut s, .ConfirmHere)
+    send(mut w, mut s, .FinishChapter)
+    assert s.chapter == 0u32
+    assert (s.horizon.confirmed == core.ReadingPos {})
+}

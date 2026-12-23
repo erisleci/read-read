@@ -5,17 +5,21 @@ priv fn show_chapter(mut s: State, chapter: u32) {
     s.selection = .None
     s.anchor = .None
     s.cursor_para = .None
+    s.dirty_seq = s.dirty_seq + 1u64
 }
 
 /// Marks everything up to the end of paragraph `para` of the chapter on screen as read.
 priv fn confirm_to(mut s: State, para: u32) {
+    if s.chapter.to_u64() >= s.book.chapters.len() { return }
     let ch = s.book.chapters[s.chapter.to_u64()]
     if para.to_u64() >= ch.paragraphs.len() { return }
     let end = ch.paragraphs[para.to_u64()].len()
     s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { chapter: s.chapter, para, byte_offset: end })
+    s.dirty_seq = s.dirty_seq + 1u64
 }
 
 priv fn word_at(s: State, para: u32, at: u64) -> Option<core.TextSelection> {
+    if s.chapter.to_u64() >= s.book.chapters.len() { return .None }
     let ch = s.book.chapters[s.chapter.to_u64()]
     if para.to_u64() >= ch.paragraphs.len() { return .None }
     let (start, end) = core.word_bounds_at(ch.paragraphs[para.to_u64()], at)
@@ -55,8 +59,11 @@ priv fn mock_reply(s: State) -> str {
 
 priv fn ask(mut s: State, move question: str) {
     let answer = mock_reply(s)
-    s.history.push(Exchange { question, answer })
+    let para = s.cursor_para ?? 0u32
+    let selection = safe_selection_label(s)
+    s.history.push(Exchange { question, answer, chapter: s.chapter, para, selection })
     s.panel_open = true
+    s.dirty_seq = s.dirty_seq + 1u64
 }
 
 /// The selected text, shortened for on-screen reader display chips only.
@@ -79,14 +86,20 @@ priv fn truncate_label(text: str) -> str {
 
 pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
-        .PrevChapter => if s.chapter > 0u32 { show_chapter(mut s, s.chapter - 1u32) }
-        .NextChapter => if s.chapter.to_u64() + 1u64 < s.book.chapters.len() { show_chapter(mut s, s.chapter + 1u32) }
+        .PrevChapter => if s.chapter > 0u32 && !s.book.chapters.is_empty() {
+            show_chapter(mut s, s.chapter - 1u32)
+        }
+        .NextChapter => if s.chapter.to_u64() + 1u64 < s.book.chapters.len() {
+            show_chapter(mut s, s.chapter + 1u32)
+        }
         .FontSmaller => s.font_pt = std.num.max(s.font_pt - 2.0, FONT_MIN)
         .FontLarger => s.font_pt = std.num.min(s.font_pt + 2.0, FONT_MAX)
         .ConfirmHere => if s.cursor_para is .Some(p) { confirm_to(mut s, p) }
         .FinishChapter => {
-            let n = s.book.chapters[s.chapter.to_u64()].paragraphs.len()
-            if n > 0u64 { confirm_to(mut s, (n - 1u64).to_u32()) }
+            if s.chapter.to_u64() < s.book.chapters.len() {
+                let n = s.book.chapters[s.chapter.to_u64()].paragraphs.len()
+                if n > 0u64 { confirm_to(mut s, (n - 1u64).to_u32()) }
+            }
         }
         .TogglePanel => s.panel_open = !s.panel_open
         .SelectStart { para, at } => {
@@ -130,6 +143,57 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 s.input = ""
                 ask(mut s, move question)
             }
+        }
+        .OpenLibrary => {
+            s.sync_active_to_library()
+            s.selection = .None
+            s.anchor = .None
+            s.screen = .Library
+        }
+        .BackToReader => {
+            s.screen = .Reader
+        }
+        .SelectBook { index } => {
+            if index >= s.library.len() { return }
+            s.sync_active_to_library()
+            if s.library[index].id == s.book.id {
+                s.screen = .Reader
+                s.status_notice = ""
+                return
+            }
+            if s.library[index].loaded_book is .Some(b) {
+                let book = b.clone()
+                let chapter = clamp_chapter(book, s.library[index].chapter)
+                let horizon = validate_horizon(book, s.library[index].horizon)
+                let history = s.library[index].history.clone()
+                s.book = book
+                s.chapter = chapter
+                s.horizon = horizon
+                s.history = history
+                s.selection = .None
+                s.anchor = .None
+                s.cursor_para = .None
+                s.input = ""
+                s.pending_load_book_id = .None
+                s.persisted_history_count = s.history.len()
+                s.screen = .Reader
+                s.status_notice = ""
+                s.dirty_seq = s.dirty_seq + 1u64
+            } else {
+                s.pending_load_book_id = .Some(s.library[index].id.clone())
+                s.status_notice = "Loading book..."
+            }
+        }
+        .RequestOpenBook => {
+            if s.desktop_mode {
+                s.pending_open_picker = true
+                s.status_notice = ""
+            } else {
+                s.status_notice = "Opening local .txt/.epub files is available in the desktop app. Switch between the built-in sample books below."
+            }
+        }
+        .DismissNotice => {
+            s.status_notice = ""
         }
     }
 }

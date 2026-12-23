@@ -6,6 +6,12 @@ pub const CONTEXT_BYTES: u64 = 6000u64
 pub const FONT_MIN: f32 = 13.0
 pub const FONT_MAX: f32 = 28.0
 
+@derive(Copy, Eq)
+pub enum Screen {
+    Library
+    Reader
+}
+
 @derive(Eq)
 pub enum Msg {
     PrevChapter
@@ -23,11 +29,32 @@ pub enum Msg {
     Recap
     InputChanged { value: str }
     Send
+    OpenLibrary
+    BackToReader
+    SelectBook { index: u64 }
+    RequestOpenBook
+    DismissNotice
 }
 
 pub struct Exchange {
     question: str
     answer: str
+    chapter: u32 = 0u32
+    para: u32 = 0u32
+    selection: str = ""
+}
+
+pub struct LibraryEntry {
+    id: str
+    title: str
+    author: str
+    format: str
+    file_path: str
+    chapter_count: u32
+    chapter: u32 = 0u32
+    horizon: core.ReadingHorizon = core.ReadingHorizon {}
+    history: Vec<Exchange> = []
+    loaded_book: Option<core.Book> = Option.None
 }
 
 pub struct State {
@@ -44,8 +71,144 @@ pub struct State {
     cursor_para: Option<u32> = Option.None
     input: str = ""
     history: Vec<Exchange> = []
+    screen: Screen = .Reader
+    library: Vec<LibraryEntry> = []
+    status_notice: str = ""
+    desktop_mode: bool = false
+    pending_open_picker: bool = false
+    pending_load_book_id: Option<str> = Option.None
+    dirty_seq: u64 = 0u64
+    persisted_history_count: u64 = 0u64
+}
+
+priv fn clamp_chapter(book: core.Book, chapter: u32) -> u32 {
+    if book.chapters.is_empty() { return 0u32 }
+    let last = (book.chapters.len() - 1u64).to_u32()
+    std.num.min(chapter, last)
+}
+
+priv fn validate_horizon(book: core.Book, horizon: core.ReadingHorizon) -> core.ReadingHorizon {
+    if horizon.is_valid(book) {
+        horizon.clone()
+    } else {
+        core.ReadingHorizon { book_id: book.id.clone(), parser_version: core.PARSER_VERSION }
+    }
+}
+
+priv fn make_sample_entry(move book: core.Book) -> LibraryEntry {
+    let id = book.id.clone()
+    let title = book.title.clone()
+    let author = book.author.clone()
+    let chapter_count = book.chapters.len().to_u32()
+    let horizon = core.ReadingHorizon { book_id: id.clone(), parser_version: core.PARSER_VERSION }
+    LibraryEntry {
+        id
+        title
+        author
+        format: "sample"
+        file_path: ""
+        chapter_count
+        horizon
+        loaded_book: .Some(book)
+    }
 }
 
 pub fn State.default() -> State {
-    State { book: core.sample_book() }
+    let samples = core.sample_library()
+    let first = if !samples.is_empty() { samples[0].clone() } else { core.sample_book() }
+    let library = Vec.with_capacity<LibraryEntry>(samples.len())
+    for b in samples {
+        library.push(make_sample_entry(b.clone()))
+    }
+    let horizon = core.ReadingHorizon { book_id: first.id.clone(), parser_version: core.PARSER_VERSION }
+    State { book: first, horizon, library }
+}
+
+pub fn State.for_desktop() -> State {
+    let s = State.default()
+    s.desktop_mode = true
+    s
+}
+
+pub fn State.sync_active_to_library(mut s: State) {
+    for i in 0..s.library.len() {
+        if s.library[i].id == s.book.id {
+            s.library[i].title = s.book.title.clone()
+            s.library[i].author = s.book.author.clone()
+            s.library[i].chapter_count = s.book.chapters.len().to_u32()
+            s.library[i].chapter = s.chapter
+            s.library[i].horizon = s.horizon.clone()
+            s.library[i].history = s.history.clone()
+            s.library[i].loaded_book = .Some(s.book.clone())
+            return
+        }
+    }
+}
+
+pub fn State.register_library_entry(mut s: State, move entry: LibraryEntry) {
+    for i in 0..s.library.len() {
+        if s.library[i].id == entry.id {
+            if entry.loaded_book.is_none() && s.library[i].loaded_book.is_some() {
+                entry.loaded_book = s.library[i].loaded_book.clone()
+            }
+            s.library[i] = move entry
+            return
+        }
+    }
+    s.library.push(move entry)
+}
+
+pub fn State.open_loaded_book(
+    mut s: State,
+    move book: core.Book,
+    format: str,
+    file_path: str,
+    chapter: u32,
+    move horizon: core.ReadingHorizon,
+    move history: Vec<Exchange>,
+) {
+    s.sync_active_to_library()
+    let clamped = clamp_chapter(book, chapter)
+    let valid_horizon = validate_horizon(book, horizon)
+    let entry = LibraryEntry {
+        id: book.id.clone()
+        title: book.title.clone()
+        author: book.author.clone()
+        format: format.clone()
+        file_path: file_path.clone()
+        chapter_count: book.chapters.len().to_u32()
+        chapter: clamped
+        horizon: valid_horizon.clone()
+        history: history.clone()
+        loaded_book: .Some(book.clone())
+    }
+    s.register_library_entry(move entry)
+    s.book = book
+    s.chapter = clamped
+    s.horizon = valid_horizon
+    s.history = history
+    s.selection = .None
+    s.anchor = .None
+    s.cursor_para = .None
+    s.input = ""
+    s.pending_load_book_id = .None
+    s.status_notice = ""
+    s.persisted_history_count = s.history.len()
+    s.screen = .Reader
+    s.dirty_seq = s.dirty_seq + 1u64
+}
+
+pub fn State.set_notice(mut s: State, move notice: str) {
+    s.status_notice = notice
+}
+
+pub fn entry_progress_badge(entry: LibraryEntry, is_active: bool) -> str {
+    let at = entry.horizon.confirmed
+    if (at != core.ReadingPos {}) {
+        let chapter_no = at.chapter + 1u32
+        let para_no = at.para + 1u32
+        return "Horizon: Ch. $chapter_no, Para $para_no"
+    }
+    if is_active { return "Open · Not started" }
+    "Not started"
 }
