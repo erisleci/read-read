@@ -1,0 +1,240 @@
+namespace app_ui
+
+priv const COLUMN_MAX: f32 = 680.0
+priv const PANEL_W: f32 = 360.0
+/// Below this width the open panel takes the reader's place.
+priv const NARROW: f32 = 700.0
+
+/// Wrapped text in the UI font, one node per line.
+priv fn paragraph_block(mut v: ui.View<Msg>, ix: u64, text: str, width: f32, m: Metrics, style: ui.StyleId) {
+    let lines = core.wrap_paragraph(text, 0u32, width, |t: str| -> f32 { m.width(t) })
+    v.col_ix(ix, ui.Box { w: .Fill }) { mut v =>
+        for i in 0..lines.len() {
+            v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed(19.0) }) { mut v =>
+                v.text_box("t", lines[i].text, .Fixed(width), .Fixed(19.0), style)
+            }
+        }
+    }
+}
+
+priv fn top_bar(s: State, mut v: ui.View<Msg>, look: Look) {
+    let count = s.book.chapters.len()
+    let number = s.chapter + 1u32
+    let chapter_label = "Chapter $number of $count"
+    v.col("bar", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 10.0), style: look.bar }) { mut v =>
+        v.row("main", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", s.book.title, look.title)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            v.button_styled("smaller", "A-", look.button, .FontSmaller)
+            v.button_styled("larger", "A+", look.button, .FontLarger)
+            v.button_styled("panel", "AI Panel", if s.panel_open { look.accent_button } else { look.button }, .TogglePanel)
+        }
+        v.row("nav", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.button_styled("prev", "Prev", if s.chapter > 0u32 { look.button } else { look.button_off }, .PrevChapter)
+            v.text("chapter", chapter_label, look.muted)
+            v.button_styled("next", "Next", if s.chapter.to_u64() + 1u64 < count { look.button } else { look.button_off }, .NextChapter)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            if s.cursor_para is .Some(p) {
+                let para_no = p + 1u32
+                let label = "Confirm horizon here (¶$para_no)"
+                v.button_styled("confirm", label, look.accent_button, .ConfirmHere)
+            } else {
+                v.button_styled("confirm", "Confirm horizon here", look.button_off, .ConfirmHere)
+            }
+        }
+    }
+}
+
+/// How the chapter on screen stands against the confirmed horizon.
+pub fn chapter_status(s: State) -> str {
+    let at = s.horizon.confirmed
+    if (at == core.ReadingPos {}) {
+        return "Nothing confirmed yet. Tap the last paragraph you read, then confirm."
+    }
+    if s.chapter < at.chapter { return "You have read this chapter." }
+    if s.chapter > at.chapter { return "Past your confirmed horizon. Browsing does not move it." }
+    "Your spoiler horizon is in this chapter."
+}
+
+/// One wrapped line with its highlight and pointer handling. `lines` is the
+/// whole paragraph, so a drag can travel between its lines.
+priv fn reader_line(
+    mut v: ui.View<Msg>,
+    lines: Vec<core.WrappedLine>,
+    ix: u64,
+    width: f32,
+    height: f32,
+    sel: Option<core.TextSelection>,
+    m: Metrics,
+    look: Look,
+) {
+    let line = lines[ix]
+    v.stack_ix(ix, ui.Box { w: .Fill, h: .Fixed(height) }) { mut v =>
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if ev.kind is .End | .Cancel { return .None }
+            let at_line = ix
+            let dy = ev.y - ev.rect.y
+            while dy < 0.0 && at_line > 0u64 {
+                at_line = at_line - 1u64
+                dy = dy + height
+            }
+            while dy >= height && at_line + 1u64 < lines.len() {
+                at_line = at_line + 1u64
+                dy = dy - height
+            }
+            let target = lines[at_line]
+            let at = target.start_byte + core.hit_test_line_x(target.text, ev.x - ev.rect.x, |t: str| -> f32 { m.width(t) })
+            if ev.kind is .Start {
+                .Some(.SelectStart { para: target.para_idx, at })
+            } else {
+                .Some(.SelectDrag { para: target.para_idx, at })
+            }
+        })
+        if sel is .Some(range) {
+            let from = std.num.max(range.start, line.start_byte)
+            let to = std.num.min(range.end, line.end_byte)
+            if from < to {
+                let left = m.width(line.text[0u64..from - line.start_byte].clone())
+                let span = m.width(line.text[from - line.start_byte..to - line.start_byte].clone())
+                v.row("mark", ui.Box { w: .Fill, h: .Fixed(height) }) { mut v =>
+                    v.spacer("lead", .Fixed(left), .Fixed(height))
+                    v.rect("band", ui.Box { w: .Fixed(span), h: .Fixed(height), style: look.mark })
+                }
+            }
+        }
+        v.text_box("t", line.text, .Fixed(width), .Fixed(height), look.body)
+    }
+}
+
+priv fn chapter_body(s: State, mut v: ui.View<Msg>, column: f32, m: Metrics, ui_m: Metrics, look: Look) {
+    // A little slack keeps kerned text inside the column.
+    let width = column * 0.97
+    let ch = s.book.chapters[s.chapter.to_u64()]
+    let height = s.font_pt * 1.6
+    let at = s.horizon.confirmed
+    let confirmed = (at != core.ReadingPos {})
+    v.text("heading", ch.title, look.heading)
+    // Separate containers keep the indexed ids of status and paragraphs apart.
+    v.col("status", ui.Box { w: .Fill }) { mut v =>
+        paragraph_block(mut v, 0u64, chapter_status(s), width, ui_m, look.accent)
+    }
+    v.col("text", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+        for p in 0..ch.paragraphs.len() {
+            let lines = core.wrap_paragraph(ch.paragraphs[p], p.to_u32(), width, |t: str| -> f32 { m.width(t) })
+            let sel: Option<core.TextSelection> = Option.None
+            if s.selection is .Some(r) {
+                if r.chapter == s.chapter && r.para == p.to_u32() { sel = .Some(r) }
+            }
+            v.col_ix(p, ui.Box { w: .Fill }) { mut v =>
+                for i in 0..lines.len() { reader_line(mut v, lines, i, column, height, sel, m, look) }
+                if confirmed && at.chapter == s.chapter && at.para.to_u64() == p {
+                    v.text("horizon", "——  spoiler horizon: read up to here  ——", look.accent)
+                }
+            }
+        }
+    }
+    v.button_styled("finish", "I've finished this chapter", look.button, .FinishChapter)
+    v.spacer("end", .Fill, .Fixed(48.0))
+}
+
+priv fn selection_bar(s: State, mut v: ui.View<Msg>, look: Look) {
+    let label = selection_label(s)
+    let quoted = "Ask AI about \"$label\""
+    v.col("ask", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(16.0, 10.0), style: look.card }) { mut v =>
+        v.text("what", quoted, look.ui_text)
+        v.row("actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            v.button_styled("define", "Define in context", look.accent_button, .Define)
+            v.button_styled("who", "Who/what is this?", look.button, .WhoIs)
+            v.button_styled("clear", "Clear", look.button, .ClearSelection)
+        }
+    }
+}
+
+priv fn reader_view(s: State, mut v: ui.View<Msg>, pane: f32, look: Look) {
+    let width = std.num.max(std.num.min(pane - 48.0, COLUMN_MAX), 120.0)
+    let body_font = ui.Font.sized(s.font_pt, ui.FACE_REGULAR)
+    let m = Metrics.of(mut v, body_font)
+    let ui_m = Metrics.of(mut v, ui.Font.sized(12.0, ui.FACE_SEMIBOLD))
+    v.col("reader", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Keyed by chapter so each chapter has its own scroll position.
+        v.col_ix(s.chapter.to_u64(), ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("page", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 24.0) }) { mut v =>
+                    v.col("column", ui.Box { w: .Fixed(width), gap: 14.0 }) { mut v =>
+                        chapter_body(s, mut v, width, m, ui_m, look)
+                    }
+                }
+            }
+        }
+        if s.selection is .Some(_) { selection_bar(s, mut v, look) }
+    }
+}
+
+/// The panel's account of what the assistant may see.
+pub fn shield_label(s: State) -> str {
+    let at = s.horizon.confirmed
+    if (at == core.ReadingPos {}) { return "Spoiler shield: nothing confirmed" }
+    let chapter_no = at.chapter + 1u32
+    let para_no = at.para + 1u32
+    "Spoiler shield: Ch. $chapter_no, Para $para_no"
+}
+
+priv fn side_panel(s: State, mut v: ui.View<Msg>, width: f32, look: Look) {
+    let inner = std.num.max(width - 52.0, 120.0)
+    let m = Metrics.of(mut v, ui.Font.sized(13.0, ui.FACE_REGULAR))
+    v.col("panel", ui.Box { w: .Fixed(width), h: .Fill, gap: 10.0, pad: ui.Insets.all(16.0), style: look.panel }) { mut v =>
+        v.text("name", "AI companion", look.title)
+        v.text("shield", shield_label(s), look.accent)
+        if s.selection is .Some(_) {
+            let label = selection_label(s)
+            v.col("chip", ui.Box { w: .Fill, pad: ui.Insets.all(10.0), style: look.card }) { mut v =>
+                paragraph_block(mut v, 0u64, "Selected: \"$label\"", inner - 20.0, m, look.ui_text)
+            }
+        }
+        v.scroll("chat_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("log", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                if s.history.is_empty() {
+                    paragraph_block(mut v, 0u64, "Select a word or passage, or ask a question. Only text you have confirmed reading is shared.", inner, m, look.muted)
+                }
+                // Newest first, so a reply is visible without scrolling.
+                let i = s.history.len()
+                while i > 0u64 {
+                    i = i - 1u64
+                    v.col_ix(i, ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(10.0), style: look.card }) { mut v =>
+                        paragraph_block(mut v, 0u64, s.history[i].question, inner - 20.0, m, look.accent)
+                        paragraph_block(mut v, 1u64, s.history[i].answer, inner - 20.0, m, look.ui_text)
+                    }
+                }
+            }
+        }
+        v.row("chips", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            v.button_styled("recap", "Recap so far", look.button, .Recap)
+            if s.selection is .Some(_) {
+                v.button_styled("define", "Define", look.button, .Define)
+                v.button_styled("who", "Who/what?", look.button, .WhoIs)
+            }
+        }
+        v.row("entry", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.field("question", "Ask about the book", s.input, ui.FieldSpec {}, |move value: str| -> Msg { .InputChanged { value } })
+            v.on_key(.Enter, ui.Mods {}, .Send)
+            v.button_styled("send", "Send", look.accent_button, .Send)
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let look = Look.of(mut v, s.font_pt)
+    let vw = v.width()
+    let narrow = vw < NARROW
+    let panel_w = if narrow { vw } else { PANEL_W }
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: look.page }) { mut v =>
+        top_bar(s, mut v, look)
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if !(narrow && s.panel_open) {
+                let pane = if s.panel_open { vw - panel_w } else { vw }
+                reader_view(s, mut v, pane, look)
+            }
+            if s.panel_open { side_panel(s, mut v, panel_w, look) }
+        }
+    }
+}

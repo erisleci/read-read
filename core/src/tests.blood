@@ -1,0 +1,145 @@
+namespace core.tests
+
+priv fn mono(s: str) -> f32 {
+    let n: f32 = 0.0
+    for _c in s.chars() { n = n + 10.0 }
+    n
+}
+
+priv const SENTINEL: str = "ZZ_SPOILER_SENTINEL_ZZ"
+
+priv fn spoiler_book() -> core.Book {
+    let chapters = Vec.new<core.Chapter>()
+    chapters.push(core.Chapter { title: "One", paragraphs: ["First paragraph.", "Second paragraph, read."] })
+    chapters.push(core.Chapter { title: "Two", paragraphs: ["Known start. $SENTINEL tail.", "$SENTINEL again."] })
+    chapters.push(core.Chapter { title: "Three $SENTINEL", paragraphs: ["$SENTINEL"] })
+    core.Book { id: "t", title: "Test", author: "a", chapters }
+}
+
+priv fn pos(chapter: u32, para: u32, byte_offset: u64) -> core.ReadingPos {
+    core.ReadingPos { chapter, para, byte_offset }
+}
+
+priv fn assert_clean(ctx: core.SpoilerContext) {
+    assert !ctx.allowed_excerpt.contains("SPOILER")
+    assert !ctx.selected_text.contains("SPOILER")
+    assert !ctx.chapter_title.contains("SPOILER")
+    assert !ctx.horizon_note.contains("SPOILER")
+}
+
+test "spoiler sentinel never leaks, whatever is selected" {
+    let book = spoiler_book()
+    let h = core.ReadingHorizon.at(book, pos(1u32, 0u32, "Known start. ".len()))
+    for chapter in 0u32..3u32 {
+        for para in 0u32..2u32 {
+            let sel = core.TextSelection { chapter, para, start: 0u64, end: 1000u64 }
+            assert_clean(core.build_spoiler_safe_context(book, h, .Some(sel), 100000u64))
+        }
+    }
+    let ctx = core.build_spoiler_safe_context(book, h, .None, 100000u64)
+    assert ctx.allowed_excerpt == "First paragraph.\n\nSecond paragraph, read.\n\nKnown start. "
+    assert ctx.chapter_title == "Two"
+}
+
+test "every horizon offset before the sentinel stays clean at every budget" {
+    let book = spoiler_book()
+    for off in 0u64..14u64 {
+        let h = core.ReadingHorizon.at(book, pos(1u32, 0u32, off))
+        for budget in 0u64..80u64 {
+            let ctx = core.build_spoiler_safe_context(book, h, .None, budget)
+            assert_clean(ctx)
+            assert ctx.allowed_excerpt.len() <= budget
+        }
+    }
+}
+
+test "nothing is shared before progress is confirmed or with a stale horizon" {
+    let book = spoiler_book()
+    let sel = core.TextSelection { chapter: 0u32, para: 0u32, start: 0u64, end: 5u64 }
+    let none = core.build_spoiler_safe_context(book, core.ReadingHorizon {}, .Some(sel), 1000u64)
+    assert none.allowed_excerpt == "" && none.selected_text == "" && none.chapter_title == ""
+
+    let good = core.ReadingHorizon.at(book, pos(0u32, 1u32, 6u64))
+    let old = core.ReadingHorizon { confirmed: good.confirmed, parser_version: 99u32, anchor: good.anchor.clone() }
+    assert core.build_spoiler_safe_context(book, old, .Some(sel), 1000u64).allowed_excerpt == ""
+    let moved = core.ReadingHorizon { confirmed: pos(2u32, 0u32, 5u64), anchor: good.anchor.clone() }
+    assert core.build_spoiler_safe_context(book, moved, .None, 1000u64).allowed_excerpt == ""
+}
+
+test "selection is clipped to the horizon" {
+    let book = spoiler_book()
+    let h = core.ReadingHorizon.at(book, pos(1u32, 0u32, 5u64))
+    let sel = core.TextSelection { chapter: 1u32, para: 0u32, start: 0u64, end: 1000u64 }
+    assert core.build_spoiler_safe_context(book, h, .Some(sel), 1000u64).selected_text == "Known"
+}
+
+test "horizon clamps to the book" {
+    let book = spoiler_book()
+    let end = core.ReadingHorizon.at(book, pos(0u32, 9u32, 0u64))
+    assert end.confirmed == pos(0u32, 1u32, "Second paragraph, read.".len())
+    assert end.is_valid(book)
+    assert core.ReadingHorizon.at(book, pos(9u32, 0u32, 0u64)).confirmed == core.ReadingPos {}
+    assert pos(0u32, 1u32, 0u64).is_before(pos(1u32, 0u32, 0u64))
+}
+
+test "chapter offsets round trip" {
+    let c = core.Chapter { title: "c", paragraphs: ["abc", "", "de"] }
+    assert c.byte_len() == 7u64
+    assert c.offset_of(2u32, 1u64) == 6u64
+    let (p, b) = c.locate(6u64)
+    assert p == 2u32 && b == 1u64
+}
+
+test "wrap breaks at spaces and covers the text" {
+    let lines = core.wrap_paragraph("the quick brown fox jumps", 3u32, 100.0, mono)
+    assert lines.len() == 3u64
+    assert lines[0].text == "the quick" && lines[1].text == "brown fox" && lines[2].text == "jumps"
+    assert lines[1].start_byte == 10u64 && lines[1].end_byte == 19u64 && lines[1].para_idx == 3u32
+}
+
+test "wrap never splits a code point in a long word" {
+    let text = "ééééééé—ééé"
+    let lines = core.wrap_paragraph(text, 0u32, 30.0, mono)
+    let joined = ""
+    for l in lines {
+        assert mono(l.text) <= 30.0
+        joined.push(l.text)
+    }
+    assert joined == text
+    // A column narrower than one character still makes progress.
+    assert core.wrap_paragraph("éé", 0u32, 1.0, mono).len() == 2u64
+    assert core.wrap_paragraph("", 0u32, 100.0, mono).len() == 1u64
+}
+
+test "word bounds" {
+    let t = "Don't “éclair” go."
+    let (a, b) = core.word_bounds_at(t, 2u64)
+    assert t[a..b] == "Don't"
+    let (c, d) = core.word_bounds_at(t, 10u64)
+    assert t[c..d] == "éclair"
+    let (e, f) = core.word_bounds_at(t, t.len())
+    assert t[e..f] == "go"
+    let (g, h) = core.word_bounds_at("a  b", 2u64)
+    assert g == h
+}
+
+test "hit test picks the nearest boundary" {
+    assert core.hit_test_line_x("abc", -5.0, mono) == 0u64
+    assert core.hit_test_line_x("abc", 14.0, mono) == 1u64
+    assert core.hit_test_line_x("abc", 16.0, mono) == 2u64
+    assert core.hit_test_line_x("é!", 9.0, mono) == 2u64
+    assert core.hit_test_line_x("abc", 500.0, mono) == 3u64
+}
+
+test "selected text stays on boundaries" {
+    let book = spoiler_book()
+    let sel = core.TextSelection { chapter: 0u32, para: 0u32, start: 0u64, end: 5u64 }
+    assert core.selected_text(book, sel) == "First"
+    assert core.selected_text(book, core.TextSelection { chapter: 8u32, ..sel }) == ""
+}
+
+test "sample book is substantial" {
+    let book = core.sample_book()
+    assert book.chapters.len() == 3u64
+    for c in book.chapters { assert c.paragraphs.len() >= 14u64 }
+}

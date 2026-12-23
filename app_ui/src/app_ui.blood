@@ -1,26 +1,51 @@
 namespace app_ui
 
-@derive(Copy, Eq)
+/// Most bytes of read text handed to the assistant for one question.
+pub const CONTEXT_BYTES: u64 = 6000u64
+
+pub const FONT_MIN: f32 = 13.0
+pub const FONT_MAX: f32 = 28.0
+
+@derive(Eq)
 pub enum Msg {
-    Noop
+    PrevChapter
+    NextChapter
+    FontSmaller
+    FontLarger
+    ConfirmHere
+    FinishChapter
+    TogglePanel
+    SelectStart { para: u32, at: u64 }
+    SelectDrag { para: u32, at: u64 }
+    ClearSelection
+    Define
+    WhoIs
+    Recap
+    InputChanged { value: str }
+    Send
+}
+
+pub struct Exchange {
+    question: str
+    answer: str
 }
 
 pub struct State {
-    title: str = "read-read"
+    book: core.Book
+    /// The chapter on screen. Moving it never moves the horizon.
+    chapter: u32 = 0u32
+    font_pt: f32 = 17.0
+    panel_open: bool = true
+    horizon: core.ReadingHorizon = core.ReadingHorizon {}
+    selection: Option<core.TextSelection> = Option.None
+    /// The word a drag started on, so dragging either way keeps it selected.
+    anchor: Option<core.TextSelection> = Option.None
+    /// The paragraph last pointed at in this chapter, which "Confirm" marks.
+    cursor_para: Option<u32> = Option.None
+    input: str = ""
+    history: Vec<Exchange> = []
 }
 
 pub fn State.default() -> State {
-    State {}
-}
-
-pub fn draw(s: State, mut v: ui.View<Msg>) {
-    v.col("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(24.0) }) { mut v =>
-        v.label(s.title)
-    }
-}
-
-pub fn on(mut _s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
-    match move msg {
-        Msg.Noop => {}
-    }
+    State { book: core.sample_book() }
 }

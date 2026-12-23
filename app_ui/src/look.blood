@@ -1,0 +1,61 @@
+namespace app_ui
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// The warm dark reading theme, interned once per frame.
+@derive(Copy)
+pub struct Look {
+    page: ui.StyleId
+    bar: ui.StyleId
+    panel: ui.StyleId
+    card: ui.StyleId
+    mark: ui.StyleId
+    button: ui.StyleId
+    button_off: ui.StyleId
+    accent_button: ui.StyleId
+    title: ui.StyleId
+    heading: ui.StyleId
+    body: ui.StyleId
+    ui_text: ui.StyleId
+    muted: ui.StyleId
+    accent: ui.StyleId
+}
+
+priv fn fill_style(mut v: ui.View<Msg>, color: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(color)), radius })
+}
+
+priv fn text_style(mut v: ui.View<Msg>, color: u32, size: f32, face: u8) -> ui.StyleId {
+    // Lines are wrapped here, so the host must not wrap them a second time.
+    v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font.sized(size, face), skip_text_measure: true })
+}
+
+priv fn button_style(mut v: ui.View<Msg>, bg: u32, hover: u32, ink: u32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(bg))
+        hover_bg: .Some(rgb(hover))
+        color: .Some(rgb(ink))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+}
+
+pub fn Look.of(mut v: ui.View<Msg>, font_pt: f32) -> Look {
+    Look {
+        page: fill_style(mut v, 0x1c1916u32, 0.0)
+        bar: fill_style(mut v, 0x26221eu32, 0.0)
+        panel: fill_style(mut v, 0x221e1au32, 0.0)
+        card: fill_style(mut v, 0x2f2a24u32, 8.0)
+        mark: fill_style(mut v, 0x6b4a24u32, 3.0)
+        button: button_style(mut v, 0x3a332cu32, 0x4a4138u32, 0xe8dfd0u32)
+        button_off: button_style(mut v, 0x2c2722u32, 0x2c2722u32, 0x7d7368u32)
+        accent_button: button_style(mut v, 0xd9a05bu32, 0xe8b26eu32, 0x1c1916u32)
+        title: text_style(mut v, 0xf1e8d9u32, 17.0, ui.FACE_SEMIBOLD)
+        heading: text_style(mut v, 0xf1e8d9u32, 24.0, ui.FACE_SEMIBOLD)
+        body: text_style(mut v, 0xe4dacau32, font_pt, ui.FACE_REGULAR)
+        ui_text: text_style(mut v, 0xe4dacau32, 13.0, ui.FACE_REGULAR)
+        muted: text_style(mut v, 0x9c9083u32, 12.0, ui.FACE_REGULAR)
+        accent: text_style(mut v, 0xd9a05bu32, 12.0, ui.FACE_SEMIBOLD)
+    }
+}

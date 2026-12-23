@@ -1,0 +1,118 @@
+namespace app_ui
+
+priv fn show_chapter(mut s: State, chapter: u32) {
+    s.chapter = chapter
+    s.selection = .None
+    s.anchor = .None
+    s.cursor_para = .None
+}
+
+/// Marks everything up to the end of paragraph `para` of the chapter on screen as read.
+priv fn confirm_to(mut s: State, para: u32) {
+    let ch = s.book.chapters[s.chapter.to_u64()]
+    if para.to_u64() >= ch.paragraphs.len() { return }
+    let end = ch.paragraphs[para.to_u64()].len()
+    s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { chapter: s.chapter, para, byte_offset: end })
+}
+
+priv fn word_at(s: State, para: u32, at: u64) -> Option<core.TextSelection> {
+    let ch = s.book.chapters[s.chapter.to_u64()]
+    if para.to_u64() >= ch.paragraphs.len() { return .None }
+    let (start, end) = core.word_bounds_at(ch.paragraphs[para.to_u64()], at)
+    .Some(core.TextSelection { chapter: s.chapter, para, start, end })
+}
+
+priv fn non_empty(sel: core.TextSelection) -> Option<core.TextSelection> {
+    if sel.end > sel.start { .Some(sel) } else { .None }
+}
+
+priv fn char_count(text: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in text.chars() { n = n + 1u64 }
+    n
+}
+
+/// A deterministic stand-in for the assistant. It only ever quotes the
+/// spoiler-safe context, so it exercises the same boundary a real model will.
+priv fn mock_reply(s: State) -> str {
+    let ctx = core.build_spoiler_safe_context(s.book, s.horizon, s.selection, CONTEXT_BYTES)
+    if ctx.allowed_excerpt.is_empty() {
+        return "Nothing is confirmed as read yet, so no book text was included. Tap a paragraph, then confirm it."
+    }
+    let about = if ctx.selected_text.len() > 0u64 {
+        let passage = ctx.selected_text.clone()
+        "You asked about \"$passage\"."
+    } else if s.selection is .Some(_) {
+        "Your selection is past your horizon, so it was withheld."
+    } else {
+        "No passage is selected."
+    }
+    let count = char_count(ctx.allowed_excerpt)
+    let chapter_no = s.horizon.confirmed.chapter + 1u32
+    let para_no = s.horizon.confirmed.para + 1u32
+    "$about I used $count characters of spoiler-safe context, ending at chapter $chapter_no, paragraph $para_no. (Mock reply.)"
+}
+
+priv fn ask(mut s: State, move question: str) {
+    let answer = mock_reply(s)
+    s.history.push(Exchange { question, answer })
+    s.panel_open = true
+}
+
+/// The selected text, shortened for chips and questions.
+pub fn selection_label(s: State) -> str {
+    let .Some(sel) = s.selection else { return "" }
+    let text = core.selected_text(s.book, sel)
+    if text.len() <= 48u64 { return text }
+    let head = text[0u64..text.floor_char_boundary(48u64)].clone()
+    "$head..."
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .PrevChapter => if s.chapter > 0u32 { show_chapter(mut s, s.chapter - 1u32) }
+        .NextChapter => if s.chapter.to_u64() + 1u64 < s.book.chapters.len() { show_chapter(mut s, s.chapter + 1u32) }
+        .FontSmaller => s.font_pt = std.num.max(s.font_pt - 2.0, FONT_MIN)
+        .FontLarger => s.font_pt = std.num.min(s.font_pt + 2.0, FONT_MAX)
+        .ConfirmHere => if s.cursor_para is .Some(p) { confirm_to(mut s, p) }
+        .FinishChapter => {
+            let n = s.book.chapters[s.chapter.to_u64()].paragraphs.len()
+            if n > 0u64 { confirm_to(mut s, (n - 1u64).to_u32()) }
+        }
+        .TogglePanel => s.panel_open = !s.panel_open
+        .SelectStart { para, at } => {
+            s.cursor_para = .Some(para)
+            s.anchor = word_at(s, para, at)
+            s.selection = if s.anchor is .Some(word) { non_empty(word) } else { .None }
+        }
+        .SelectDrag { para, at } => {
+            let .Some(a) = s.anchor else { return }
+            let .Some(b) = word_at(s, para, at) else { return }
+            if a.para != b.para || a.chapter != b.chapter { return }
+            let start = std.num.min(a.start, b.start)
+            let end = std.num.max(a.end, b.end)
+            s.selection = non_empty(core.TextSelection { start, end, ..a })
+        }
+        .ClearSelection => {
+            s.selection = .None
+            s.anchor = .None
+        }
+        .Define => if s.selection is .Some(_) {
+            let label = selection_label(s)
+            ask(mut s, "Define \"$label\" in context.")
+        }
+        .WhoIs => if s.selection is .Some(_) {
+            let label = selection_label(s)
+            ask(mut s, "Who or what is \"$label\"?")
+        }
+        .Recap => ask(mut s, "Recap the story so far.")
+        .InputChanged { value } => s.input = value
+        .Send => {
+            let question = s.input.trim().clone()
+            if !question.is_empty() {
+                s.input = ""
+                ask(mut s, move question)
+            }
+        }
+    }
+}

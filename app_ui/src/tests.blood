@@ -1,0 +1,164 @@
+namespace app_ui.tests
+
+priv fn open_scene() -> ui.Scene<app_ui.Msg> {
+    let w = ui.Scene.open<app_ui.Msg>(4096u64, 1100.0, 760.0)
+    w.prefer(.Instant)
+    w
+}
+
+priv fn render(mut w: ui.Scene<app_ui.Msg>, s: app_ui.State) {
+    w.invalidate()
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_ui.draw)
+}
+
+/// Applies `msg` and re-renders, as a shell would.
+priv fn send(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, move msg: app_ui.Msg) {
+    app_ui.on(mut s, move msg, mut ui.Cmds.new<app_ui.Msg>())
+    render(mut w, s)
+}
+
+priv fn input(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, move ev: ui.Input) {
+    w.input_with(mut s, ev, app_ui.draw, |mut app: app_ui.State, move msg: app_ui.Msg, move cmds: ui.Cmds<app_ui.Msg>| -> ui.Cmds<app_ui.Msg> {
+        app_ui.on(mut app, move msg, mut cmds)
+        cmds
+    })
+    render(mut w, s)
+}
+
+priv fn column_id(chapter: u64) -> ui.Id {
+    ui.key("root").child("body").child("reader").index(chapter).child("reader_scroll").child("page").child("column")
+}
+
+priv fn line_rect(w: ui.Scene<app_ui.Msg>, para: u64, line: u64) -> ui.Rect {
+    let .Some(r) = w.rect_of(column_id(0u64).child("text").index(para).index(line)) else {
+        assert false
+        return ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    r
+}
+
+priv fn selected(s: app_ui.State) -> str { app_ui.selection_label(s) }
+
+test "initial draw lays out the reader" {
+    let w = open_scene()
+    let s = app_ui.State.default()
+    render(mut w, s)
+    assert w.node_count() > 100u64
+    let first = line_rect(w, 0u64, 0u64)
+    assert first.w > 0.0 && first.w <= 680.0 && first.h > 0.0
+    assert app_ui.shield_label(s) == "Spoiler shield: nothing confirmed"
+}
+
+test "chapter and font controls stay in range and re-render" {
+    let w = open_scene()
+    let s = app_ui.State.default()
+    send(mut w, mut s, .PrevChapter)
+    assert s.chapter == 0u32
+    for _i in 0..5u64 { send(mut w, mut s, .NextChapter) }
+    assert s.chapter == 2u32
+    for _i in 0..20u64 { send(mut w, mut s, .FontLarger) }
+    assert s.font_pt == app_ui.FONT_MAX
+    for _i in 0..20u64 { send(mut w, mut s, .FontSmaller) }
+    assert s.font_pt == app_ui.FONT_MIN
+    send(mut w, mut s, .TogglePanel)
+    assert !s.panel_open
+    assert (s.horizon.confirmed == core.ReadingPos {})
+}
+
+test "tapping selects a word and dragging selects a passage" {
+    let w = open_scene()
+    let s = app_ui.State.default()
+    render(mut w, s)
+    let first = line_rect(w, 0u64, 0u64)
+    let y = first.y + first.h * 0.5
+    input(mut w, mut s, .Down { x: first.x + 2.0, y })
+    input(mut w, mut s, .Up { x: first.x + 2.0, y })
+    assert selected(s) == "The"
+    assert s.cursor_para == .Some(0u32)
+
+    // Drag from the first word down to the second line.
+    let second = line_rect(w, 0u64, 1u64)
+    input(mut w, mut s, .Down { x: first.x + 2.0, y })
+    input(mut w, mut s, .Move { x: second.x + 60.0, y: second.y + second.h * 0.5 })
+    input(mut w, mut s, .Up { x: second.x + 60.0, y: second.y + second.h * 0.5 })
+    let .Some(sel) = s.selection else { assert false
+        return }
+    assert sel.start == 0u64 && sel.end > 20u64
+    assert core.selected_text(s.book, sel).starts_with("The town of Ansel Quay")
+
+    send(mut w, mut s, .ClearSelection)
+    assert s.selection.is_none()
+}
+
+test "confirming moves the horizon; browsing does not" {
+    let w = open_scene()
+    let s = app_ui.State.default()
+    send(mut w, mut s, .ConfirmHere)
+    assert (s.horizon.confirmed == core.ReadingPos {})
+    send(mut w, mut s, .SelectStart { para: 3u32, at: 0u64 })
+    send(mut w, mut s, .ConfirmHere)
+    assert s.horizon.confirmed.para == 3u32
+    assert app_ui.shield_label(s) == "Spoiler shield: Ch. 1, Para 4"
+    send(mut w, mut s, .NextChapter)
+    send(mut w, mut s, .NextChapter)
+    assert s.horizon.confirmed.chapter == 0u32 && s.horizon.confirmed.para == 3u32
+    assert app_ui.chapter_status(s).starts_with("Past your confirmed horizon")
+    send(mut w, mut s, .FinishChapter)
+    assert s.horizon.confirmed.chapter == 2u32
+}
+
+test "asking appends a reply bounded by the horizon" {
+    let w = open_scene()
+    let s = app_ui.State.default()
+    send(mut w, mut s, .Send)
+    assert s.history.is_empty()
+    send(mut w, mut s, .InputChanged { value: "Who is Crane?" })
+    send(mut w, mut s, .Send)
+    assert s.history.len() == 1u64 && s.input == ""
+    assert s.history[0].answer.starts_with("Nothing is confirmed")
+
+    send(mut w, mut s, .SelectStart { para: 0u32, at: 4u64 })
+    send(mut w, mut s, .ConfirmHere)
+    send(mut w, mut s, .Define)
+    assert s.history[1].question == "Define \"town\" in context."
+    assert s.history[1].answer.starts_with("You asked about \"town\".")
+    assert s.history[1].answer.contains("characters of spoiler-safe context")
+
+    // A word past the horizon is not echoed back through the context.
+    send(mut w, mut s, .SelectStart { para: 2u32, at: 0u64 })
+    send(mut w, mut s, .WhoIs)
+    assert s.history[2].answer.starts_with("Your selection is past your horizon")
+}
+
+test "typing in the field and pressing Enter sends" {
+    let w = open_scene()
+    let s = app_ui.State.default()
+    render(mut w, s)
+    let field = ui.key("root").child("body").child("panel").child("entry").child("question")
+    assert w.rect_of(field).is_some()
+    input(mut w, mut s, .Focus { id: field })
+    input(mut w, mut s, .Commit { text: "Why the lamp?" })
+    assert s.input == "Why the lamp?"
+    input(mut w, mut s, .Key { key: .Enter })
+    assert s.history.len() == 1u64 && s.history[0].question == "Why the lamp?"
+    assert s.input == ""
+}
+
+test "a narrow window gives the panel the whole body" {
+    let w = ui.Scene.open<app_ui.Msg>(4096u64, 390.0, 800.0)
+    let s = app_ui.State.default()
+    render(mut w, s)
+    assert w.rect_of(column_id(0u64)).is_none()
+    send(mut w, mut s, .TogglePanel)
+    let .Some(column) = w.rect_of(column_id(0u64)) else { assert false
+        return }
+    assert column.w <= 390.0
+}
+
+test "without host font metrics glyph widths stay proportional" {
+    let v = ui.View.new<app_ui.Msg>(64u64, 800.0, 600.0)
+    let m = app_ui.Metrics.of(mut v, ui.Font.sized(17.0, ui.FACE_REGULAR))
+    assert m.width("i") < m.width("W")
+    assert m.width("Wi") == m.width("W") + m.width("i")
+}

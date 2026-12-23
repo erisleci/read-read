@@ -1,0 +1,46 @@
+namespace app_ui
+
+priv const ASCII: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+/// Typical sans-serif advances for `ASCII`, in thousandths of an em.
+priv const SANS_EM: [f32; 95] = [
+    278.0, 278.0, 355.0, 556.0, 556.0, 889.0, 667.0, 191.0, 333.0, 333.0, 389.0, 584.0,
+    278.0, 333.0, 278.0, 278.0, 556.0, 556.0, 556.0, 556.0, 556.0, 556.0, 556.0, 556.0,
+    556.0, 556.0, 278.0, 278.0, 584.0, 584.0, 584.0, 556.0, 1015.0, 667.0, 667.0, 722.0,
+    722.0, 667.0, 611.0, 778.0, 722.0, 278.0, 500.0, 667.0, 556.0, 833.0, 722.0, 778.0,
+    667.0, 778.0, 722.0, 667.0, 611.0, 722.0, 667.0, 944.0, 667.0, 667.0, 611.0, 278.0,
+    278.0, 278.0, 469.0, 556.0, 333.0, 556.0, 556.0, 500.0, 556.0, 556.0, 278.0, 556.0,
+    556.0, 222.0, 222.0, 500.0, 222.0, 833.0, 556.0, 556.0, 556.0, 556.0, 333.0, 500.0,
+    278.0, 556.0, 500.0, 722.0, 500.0, 500.0, 500.0, 334.0, 260.0, 334.0, 584.0
+]
+
+/// Glyph advances for one font. Summing them keeps the host's measure cache
+/// small and lets wrapping and hit testing share one pure measurer.
+pub struct Metrics {
+    ascii: Vec<f32>
+    other: f32
+}
+
+/// Measures each glyph with the host. A host with no font metrics (the browser
+/// surface, headless tests) gives every character the same width, which would
+/// put highlights and taps far from the drawn text, so a proportional table
+/// stands in for it.
+pub fn Metrics.of(mut v: ui.View<Msg>, font: ui.Font) -> Metrics {
+    let bytes = std.bytes.of_str(ASCII)
+    let size = font.effective_pt()
+    let uniform = v.measure_text("i", font) == v.measure_text("W", font)
+    let ascii = Vec.with_capacity<f32>(bytes.len())
+    for i in 0..bytes.len() {
+        let w: f32 = if uniform { 0.0 } else { v.measure_bytes(bytes[i..i + 1u64], font) }
+        ascii.push(if w > 0.0 { w } else { size * SANS_EM[i] / 1000.0 })
+    }
+    Metrics { ascii, other: size * 0.6 }
+}
+
+pub fn Metrics.width(m: Metrics, text: str) -> f32 {
+    let w: f32 = 0.0
+    for c in text.chars() {
+        w = w + (if c >= 32u32 && c < 127u32 { m.ascii[(c - 32u32).to_u64()] } else { m.other })
+    }
+    w
+}

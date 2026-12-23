@@ -1,0 +1,69 @@
+namespace core
+
+/// An original three-chapter mystery used to exercise the reader.
+pub fn sample_book() -> Book {
+    let chapters = Vec.new<Chapter>()
+    chapters.push(Chapter { title: "The Lamp on Gull Stair", paragraphs: sample_chapter_one() })
+    chapters.push(Chapter { title: "The Harbourmaster's Ledger", paragraphs: sample_chapter_two() })
+    chapters.push(Chapter { title: "Low Water", paragraphs: sample_chapter_three() })
+    Book { id: "sample-tidewright", title: "The Tidewright's Daughter", author: "read-read sample", chapters }
+}
+
+priv fn sample_chapter_one() -> Vec<str> {
+    [
+        "The town of Ansel Quay kept its clocks by the tide, and nobody kept them more faithfully than Maren Hollis. Each evening, when the water reached the third iron ring on the harbour wall, she climbed Gull Stair with a can of oil and lit the lamp that her father had lit before her.",
+        "There were one hundred and twelve steps. She knew the ones that rocked and the ones that held, and she knew that the forty-ninth would be slick even in August, because a spring ran somewhere behind the stone and wept through it all year round.",
+        "Tonight the lamp was already burning.",
+        "Maren stopped on the landing with the can knocking against her knee. The flame stood tall and clean behind the glass. Someone had trimmed the wick, and had done it properly, squared at the corners in the old manner that her father taught and that she had never quite managed to learn.",
+        "Her father had been gone for seven months. The harbour board had written that he was lost with the pilot boat in the February gale, and they had sent a small sum of money and a smaller letter of regret, and after that they had not written again.",
+        "She set down the can and looked about her. The gallery was empty. The door to the little store was shut and latched from the outside. On the sill, where her father used to leave his pipe, lay a brass button stamped with a heron, still wet, as if it had come straight out of the sea.",
+        "\"Who's there?\" she said, and felt foolish at once, for there was nowhere on the gallery that a cat could have hidden, let alone a person. The wind answered by leaning on the panes. Far below, the water slapped at the third ring and began, patiently, to climb toward the fourth.",
+        "She put the button in her pocket and did what she always did, because a lamp does not care who lit it. She wound the reflector, wiped the salt from the seaward glass, and entered the hour in the log. Only when she turned back a page did she see that somebody had already written the entry for that night.",
+        "Lit at seven and ten, it said. Wind south-west, fresh. All well. Under it, small and hurried, were four words more: Do not tell Crane.",
+        "Mr. Aldous Crane was the harbourmaster. He had a soft voice and a heavy watch chain, and he had been very kind to Maren in the winter, calling with coal and asking, each time, whether her father had left any papers that might trouble her. She had thought it an odd way to put it even then.",
+        "She read the four words until the letters stopped looking like letters. The hand was not her father's. Her father made his capitals like gateposts, upright and square, and these leaned forward as though the writer had been listening for feet on the stair.",
+        "When she came down, the fog had rolled in off the flats and the quay was nothing but smears of yellow from the tavern windows. Old Bett was mending a net beneath the chandler's awning, working by feel. Maren asked whether anyone had gone up Gull Stair before her.",
+        "\"Nobody went up,\" said Bett, without raising her eyes. She drew a knot tight with her teeth. \"I've sat here since noon and I'd have seen. But someone came down, girl, not a quarter hour since, and he went along the wall toward the harbour office with his collar turned up.\"",
+        "Maren asked what he looked like. Bett considered this for so long that the net seemed to have taken all her attention back again. Tall, she said at last, and thin, and he favoured his left leg on the cobbles, the way a man does when he has broken it once and had it badly set.",
+        "Her father had broken his left leg the year she was born. Maren stood very still in the fog while the old woman went on knotting, and the brass heron bit into the palm of her hand, and up on the stair the lamp that nobody had lit shone steadily out to sea.",
+    ]
+}
+
+priv fn sample_chapter_two() -> Vec<str> {
+    [
+        "The harbour office smelled of damp wool and sealing wax. Maren arrived when it opened, carrying the night's log under her arm as though she had come about nothing more than the price of oil, which had in fact gone up again and would have served perfectly well as a reason.",
+        "Mr. Crane received her in the inner room. He took her hand between both of his and said that she looked tired, and that the stair was a great labour for one person, and that the board had lately been discussing whether a younger man might not be found to share it.",
+        "\"I manage,\" said Maren.",
+        "\"Of course you do. You manage wonderfully.\" He drew out his watch, looked at it without reading it, and put it away. \"Your father managed too. He was a great one for writing things down. I sometimes wonder where he kept it all. A man who writes so much must fill more than a lamp log.\"",
+        "Behind him the tide ledgers stood in a long brown row, one for every year since the harbour was chartered. She had dusted them once, as a child, while her father argued with the old master about soundings. The ledger for the present year lay open on the slope of the desk.",
+        "A clerk put his head round the door to say that the collier was in and her captain was disputing the dues. Crane sighed, begged her pardon, and went out, leaving the door ajar and his voice rising agreeably in the passage.",
+        "She had perhaps two minutes. The open page showed a list of vessels in and out. She turned back through the weeks, past thaw and frost, until she found the night of the February gale. Pilot boat Constance, the entry read, out at nine to meet a brig in distress off the Teeth.",
+        "There had been no brig. Every child in Ansel Quay could recite the names of the ships wrecked on the Teeth, and no vessel of any kind had been reported that night or claimed by any owner afterwards. Yet here was the order to launch, and beneath it the initials A. C.",
+        "The next line had been scraped away with a knife and written over. She tilted the book to the window. In the slant of the light the old strokes showed faintly through the new, like stones under shallow water, and she made out the word lantern, and the word north, and nothing else.",
+        "A lantern shown from the north mole would look, to a boat coming home in a gale, very like the lamp on Gull Stair. A helmsman who steered by it would put his bows straight onto the Teeth. Her father had lit the true lamp that night. He could not have lit it and also been aboard.",
+        "Then why had the board set down that he was lost with the boat? Because someone had told them so, she thought, and because her father had not come forward to say otherwise. A man does not let his daughter mourn him for seven months unless he is very much afraid of what would happen if she did not.",
+        "Crane's step sounded in the passage. She had the pages flat again and was studying a chart of the estuary when he came in, and she asked him, with what she hoped was innocent interest, whether it was true that the north mole was to be repaired this year.",
+        "He looked at the chart and then at the ledger, and last of all at her. \"Now who has been talking to you about the north mole?\" he asked, very softly. Nobody, said Maren. She only walked that way sometimes. He nodded, and moved the ledger into a drawer, and turned the key.",
+        "At the door he stopped her with a hand on her sleeve. \"You'll have found a button, perhaps,\" he said. \"One of mine. A heron, the old company crest. I seem to be forever losing them in odd places, and I should so like to have it back.\"",
+        "She told him she had seen no such thing. She walked the whole length of the quay without hurrying, with the button in her pocket and her heart going like a pump, and it was not until she had shut her own door behind her that she saw someone had pushed a twist of paper under it.",
+    ]
+}
+
+priv fn sample_chapter_three() -> Vec<str> {
+    [
+        "Low water, the paper said. The boathouse under the north mole. Come without a light. It was written in the same leaning hand as the log, and it was signed with a small drawing of a gatepost, which was what she had called her father's capitals when she was five years old.",
+        "Low water fell a little before two. Maren waited in her chair with her boots on, listening to the town go to sleep. At midnight she heard someone try the latch, gently, and then try it again. She did not move until the footsteps had gone away down the lane.",
+        "The way to the north mole lay across the flats, which the ebb had left shining and ribbed. She went barefoot with her boots about her neck. Twice she sank to the ankle, and once she stood for a full minute without breathing because a curlew went up shrieking almost from under her hand.",
+        "The boathouse had lost half its roof. Inside, something long lay keel-upward on trestles, and as her eyes made peace with the dark she saw the white letters along the strake. It was the Constance. Her planking was stove in forward, exactly where the Teeth would have caught her.",
+        "\"You've grown thin,\" said a voice from behind the boat.",
+        "She had meant to be angry. All the way over the mud she had arranged the sentences in order, the coal and the letter of regret and the seven months, and when he stepped out with his collar turned up and his weight on his right leg, every one of them went clean out of her head.",
+        "Tom Hollis held his daughter for a long while without speaking. He smelled of tar and cold smoke. When at last he let her go, he lit a stub of candle inside an empty paint tin, so that the glow fell only on the ground between them, and lowered himself stiffly onto an upturned crate.",
+        "He told it without ornament. Crane had been landing goods at the north mole for years, tea and spirits and worse, and paying the pilots to look elsewhere. Sam Dyer, coxswain of the Constance, would not be paid. So on a foul night a brig was invented, and a lantern was hung where no lantern should be.",
+        "\"I saw it from the gallery,\" her father said. \"I took the skiff. I got one man out of the water, and it wasn't Sam.\" He turned the candle tin a little with his foot. \"Crane was on the mole with the lantern still in his hand. He saw me as clear as I saw him.\"",
+        "And the man he had saved? Her father nodded toward the loft, where a ladder went up into blackness. Young Peter Lusk had taken a blow to the head and for months had not known his own name. He knew it now. He also knew who had given the order, and he was willing to swear to it before the assize.",
+        "The assize sat on the first of October, nine days off. All that was wanted was the ledger, for the word of a fugitive and an addled boy would not stand against a harbourmaster, but the harbourmaster's own initials, and the scrape of his own knife beneath them, might.",
+        "\"He locked it in his desk,\" said Maren. \"I watched him do it.\" Her father was quiet for a moment, and she could see him working out what that meant: that Crane knew she had looked, and that a man who knew such a thing would not leave the book in a drawer very long.",
+        "Out on the flats a light was moving. It came low and steady from the direction of the town, stopping now and again, as though its bearer were stooping to read the prints that two bare feet had left in the mud. Her father pinched out the candle.",
+        "\"Up the ladder,\" he whispered. She shook her head. He had done the hiding long enough, she said, and somebody had to get to the harbour office while Crane was out here on the sand. Behind them the tide had turned, and she reckoned they had a little under an hour before it shut the way home.",
+    ]
+}

@@ -1,0 +1,91 @@
+namespace core
+
+/// The only book material an assistant is allowed to see.
+pub struct SpoilerContext {
+    book_title: str
+    /// The title of the chapter at the horizon, not of the chapter on screen.
+    chapter_title: str
+    /// The part of the selection that lies before the horizon.
+    selected_text: str
+    /// Read text ending exactly at the horizon.
+    allowed_excerpt: str
+    horizon_note: str
+}
+
+/// The part of `sel` that has been read, cut to `max_bytes`.
+priv fn read_part(book: Book, at: ReadingPos, sel: TextSelection, max_bytes: u64) -> str {
+    let pos = ReadingPos { chapter: sel.chapter, para: sel.para, byte_offset: sel.start }
+    if !pos.is_before(at) { return "" }
+    let end = if sel.chapter == at.chapter && sel.para == at.para { std.num.min(sel.end, at.byte_offset) } else { sel.end }
+    let text = selected_text(book, TextSelection { end, ..sel })
+    let keep = text.floor_char_boundary(std.num.min(max_bytes, text.len()))
+    text[0u64..keep].clone()
+}
+
+/// Up to `max_bytes` of read text ending at `at`, oldest first.
+priv fn excerpt_before(book: Book, at: ReadingPos, max_bytes: u64) -> str {
+    let parts = Vec.new<str>()
+    let used: u64 = 0u64
+    let chapter = at.chapter.to_u64()
+    let first = true
+    loop {
+        let ch = book.chapters[chapter]
+        let count = if first { std.num.min(at.para.to_u64() + 1u64, ch.paragraphs.len()) } else { ch.paragraphs.len() }
+        let i = count
+        while i > 0u64 {
+            i = i - 1u64
+            let text = ch.paragraphs[i]
+            let end = if first && i == at.para.to_u64() { at.byte_offset } else { text.len() }
+            if end == 0u64 { continue }
+            let sep: u64 = if parts.len() == 0u64 { 0u64 } else { 2u64 }
+            if used + sep >= max_bytes { break }
+            let room = max_bytes - used - sep
+            let from: u64 = if end > room { end - room } else { 0u64 }
+            while !text.is_char_boundary(from) { from = from + 1u64 }
+            // When cutting, start at a whole word if there is one.
+            if from > 0u64 && text.byte(from - 1u64) != 32u8 {
+                let j = from
+                while j < end && text.byte(j) != 32u8 { j = j + 1u64 }
+                if j + 1u64 < end { from = j + 1u64 }
+            }
+            if from < end {
+                parts.push(text[from..end].clone())
+                used = used + sep + (end - from)
+            }
+            if end > room { used = max_bytes }
+        }
+        if chapter == 0u64 || used >= max_bytes { break }
+        chapter = chapter - 1u64
+        first = false
+    }
+    parts.reverse()
+    std.text.join(parts, "\n\n")
+}
+
+/// Builds assistant context that cannot spoil: nothing at or after
+/// `horizon.confirmed` is included, wherever the reader or the selection is.
+/// A horizon that no longer matches the book yields no text at all.
+pub fn build_spoiler_safe_context(
+    book: Book,
+    horizon: ReadingHorizon,
+    sel: Option<TextSelection>,
+    max_bytes: u64,
+) -> SpoilerContext {
+    let ctx = SpoilerContext {
+        book_title: book.title.clone()
+        chapter_title: ""
+        selected_text: ""
+        allowed_excerpt: ""
+        horizon_note: "No reading progress confirmed; no book text is shared."
+    }
+    if !horizon.is_valid(book) { return ctx }
+    let at = horizon.confirmed
+    ctx.allowed_excerpt = excerpt_before(book, at, max_bytes)
+    if sel is .Some(s) { ctx.selected_text = read_part(book, at, s, max_bytes) }
+    if (at == ReadingPos {}) { return ctx }
+    ctx.chapter_title = book.chapters[at.chapter.to_u64()].title.clone()
+    let chapter_no = at.chapter + 1u32
+    let para_no = at.para + 1u32
+    ctx.horizon_note = "The reader has confirmed reading up to chapter $chapter_no, paragraph $para_no. Do not reveal anything later."
+    ctx
+}

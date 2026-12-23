@@ -1,10 +1,142 @@
 namespace core
 
-/// Placeholder core module for Milestone 0 scaffold.
+/// Parser version stamped into every horizon. A horizon written by another
+/// version no longer describes the same offsets, so it reveals nothing.
+pub const PARSER_VERSION: u32 = 1u32
+
+/// Longest tail of read text kept in `ReadingHorizon.anchor`.
+pub const ANCHOR_BYTES: u64 = 32u64
+
 pub fn version() -> str {
     "0.1.0"
 }
 
-test "core version" {
-    assert version() == "0.1.0"
+pub struct Chapter {
+    title: str
+    paragraphs: Vec<str>
+}
+
+pub struct Book {
+    id: str
+    title: str
+    author: str
+    chapters: Vec<Chapter>
+}
+
+/// A position in a book. `byte_offset` is relative to paragraph `para`.
+@derive(Copy, Eq)
+pub struct ReadingPos {
+    chapter: u32 = 0u32
+    para: u32 = 0u32
+    byte_offset: u64 = 0u64
+}
+
+/// Everything strictly before `confirmed` has been read. It only changes through
+/// `ReadingHorizon.at`, which callers invoke on an explicit reader action.
+pub struct ReadingHorizon {
+    confirmed: ReadingPos = ReadingPos {}
+    parser_version: u32 = 1u32
+    anchor: str = ""
+}
+
+/// A passage inside one paragraph, as a half-open byte range.
+@derive(Copy, Eq)
+pub struct TextSelection {
+    chapter: u32
+    para: u32
+    start: u64
+    end: u64
+}
+
+/// Whether `a` comes strictly before `b`.
+pub fn ReadingPos.is_before(a: ReadingPos, b: ReadingPos) -> bool {
+    if a.chapter != b.chapter { return a.chapter < b.chapter }
+    if a.para != b.para { return a.para < b.para }
+    a.byte_offset < b.byte_offset
+}
+
+/// Bytes in the chapter, counting one separator between paragraphs.
+pub fn Chapter.byte_len(c: Chapter) -> u64 {
+    let total: u64 = 0u64
+    for p in c.paragraphs { total = total + p.len() + 1u64 }
+    if total == 0u64 { 0u64 } else { total - 1u64 }
+}
+
+/// Chapter-wide byte offset of `byte_offset` in paragraph `para`, clamped to the chapter.
+pub fn Chapter.offset_of(c: Chapter, para: u32, byte_offset: u64) -> u64 {
+    let at: u64 = 0u64
+    for i in 0..c.paragraphs.len() {
+        let n = c.paragraphs[i].len()
+        if i == para.to_u64() { return at + std.num.min(byte_offset, n) }
+        at = at + n + 1u64
+    }
+    c.byte_len()
+}
+
+/// Inverse of `offset_of`: the paragraph and byte within it for a chapter-wide offset.
+/// A separator byte belongs to the end of the paragraph before it.
+pub fn Chapter.locate(c: Chapter, offset: u64) -> (u32, u64) {
+    let at: u64 = 0u64
+    for i in 0..c.paragraphs.len() {
+        let n = c.paragraphs[i].len()
+        if offset <= at + n { return (i.to_u32(), offset - at) }
+        at = at + n + 1u64
+    }
+    if c.paragraphs.len() == 0u64 { return (0u32, 0u64) }
+    let last = c.paragraphs.len() - 1u64
+    (last.to_u32(), c.paragraphs[last].len())
+}
+
+/// The horizon for a reader who has read up to `pos`. The offset is floored to a
+/// UTF-8 boundary and the position is clamped to the book; a chapter past the end
+/// yields the empty horizon.
+pub fn ReadingHorizon.at(book: Book, pos: ReadingPos) -> ReadingHorizon {
+    if pos.chapter.to_u64() >= book.chapters.len() { return ReadingHorizon {} }
+    let ch = book.chapters[pos.chapter.to_u64()]
+    if ch.paragraphs.len() == 0u64 {
+        return ReadingHorizon { confirmed: ReadingPos { chapter: pos.chapter } }
+    }
+    let last = ch.paragraphs.len() - 1u64
+    let para = std.num.min(pos.para.to_u64(), last)
+    let text = ch.paragraphs[para]
+    let want = if pos.para.to_u64() > last { text.len() } else { std.num.min(pos.byte_offset, text.len()) }
+    let off = text.floor_char_boundary(want)
+    ReadingHorizon {
+        confirmed: ReadingPos { chapter: pos.chapter, para: para.to_u32(), byte_offset: off }
+        anchor: anchor_for(text, off)
+    }
+}
+
+/// Whether the horizon still describes this book: same parser, a position that
+/// exists, and the same text just before it.
+pub fn ReadingHorizon.is_valid(h: ReadingHorizon, book: Book) -> bool {
+    if h.parser_version != PARSER_VERSION { return false }
+    let pos = h.confirmed
+    if pos.chapter.to_u64() >= book.chapters.len() { return false }
+    let ch = book.chapters[pos.chapter.to_u64()]
+    if pos.para.to_u64() >= ch.paragraphs.len() {
+        return pos.para == 0u32 && pos.byte_offset == 0u64 && h.anchor.is_empty()
+    }
+    let text = ch.paragraphs[pos.para.to_u64()]
+    if pos.byte_offset > text.len() || !text.is_char_boundary(pos.byte_offset) { return false }
+    h.anchor == anchor_for(text, pos.byte_offset)
+}
+
+priv fn anchor_for(text: str, off: u64) -> str {
+    let from = if off > ANCHOR_BYTES { off - ANCHOR_BYTES } else { 0u64 }
+    while !text.is_char_boundary(from) { from = from + 1u64 }
+    text[from..off].clone()
+}
+
+/// The selected text, or `""` when the selection does not fit the book. The range
+/// is widened inward to UTF-8 boundaries so it can never split a code point.
+pub fn selected_text(book: Book, sel: TextSelection) -> str {
+    if sel.chapter.to_u64() >= book.chapters.len() { return "" }
+    let ch = book.chapters[sel.chapter.to_u64()]
+    if sel.para.to_u64() >= ch.paragraphs.len() { return "" }
+    let text = ch.paragraphs[sel.para.to_u64()]
+    let start = text.floor_char_boundary(std.num.min(sel.start, text.len()))
+    let end = text.floor_char_boundary(std.num.min(sel.end, text.len()))
+    if end <= start { return "" }
+    text[start..end].clone()
 }
