@@ -60,6 +60,88 @@ if (dir) {
   console.log(`ok wasm: abi ${frame.abi}, ${frame.count} quads, ${frame.controls.length} controls, wakeup ${frame.wakeup.kind}`)
   console.log(`   exports: ${names.join(' ')}`)
   console.log(`   labels: ${JSON.stringify(frame.runs.slice(0, 5).map(r => r.text))}`)
+
+  if (ui.hasFileImport) {
+    const enc = new TextEncoder()
+    // Rejecting a PDF surfaces the Milestone 4 notice inside Wasm.
+    assert.equal(ui.importFile('manual.pdf', enc.encode('%PDF-1.7\nhello')), false)
+    frame = ui.step(220)
+    const pdfTexts = frame.runs.map(r => r.text).join(' ')
+    assert.ok(pdfTexts.includes('Milestone 4'), `expected Milestone 4 notice in Wasm frame, got: ${pdfTexts}`)
+
+    // Importing a TXT file parses in Wasm and switches the reader to the new book.
+    assert.equal(ui.importFile('browser-novel.txt', enc.encode('# Browser Imported Novel\n\nFirst paragraph from browser.\n\nSecond paragraph.')), true)
+    frame = ui.step(240)
+    const novelTexts = frame.runs.map(r => r.text).join(' ')
+    assert.ok(novelTexts.includes('Browser Imported Novel'), `expected imported book title in Wasm frame, got: ${novelTexts}`)
+    assert.ok(novelTexts.includes('First paragraph from browser.'), `expected imported paragraph in Wasm frame`)
+
+    // Importing a real EPUB (Stored ZIP) parses via Blood's zip+xml inside Wasm.
+    const crcTable = new Uint32Array(256)
+    for (let i = 0; i < 256; i++) {
+      let c = i
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
+      crcTable[i] = c >>> 0
+    }
+    const crc32 = buf => {
+      let c = 0xffffffff
+      for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8)
+      return (c ^ 0xffffffff) >>> 0
+    }
+    const makeStoredZip = files => {
+      const locals = [], centrals = []
+      let offset = 0
+      for (const [name, content] of files) {
+        const nb = enc.encode(name), db = enc.encode(content), crc = crc32(db)
+        const lh = new Uint8Array(30 + nb.length)
+        const lv = new DataView(lh.buffer)
+        lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true)
+        lv.setUint32(14, crc, true); lv.setUint32(18, db.length, true); lv.setUint32(22, db.length, true)
+        lv.setUint16(26, nb.length, true); lh.set(nb, 30)
+        locals.push(lh, db)
+        const ch = new Uint8Array(46 + nb.length)
+        const cv = new DataView(ch.buffer)
+        cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true)
+        cv.setUint32(16, crc, true); cv.setUint32(20, db.length, true); cv.setUint32(24, db.length, true)
+        cv.setUint16(28, nb.length, true); cv.setUint32(42, offset, true); ch.set(nb, 46)
+        centrals.push(ch)
+        offset += lh.length + db.length
+      }
+      const cdSize = centrals.reduce((a, b) => a + b.length, 0)
+      const eocd = new Uint8Array(22)
+      const ev = new DataView(eocd.buffer)
+      ev.setUint32(0, 0x06054b50, true)
+      ev.setUint16(8, files.length, true); ev.setUint16(10, files.length, true)
+      ev.setUint32(12, cdSize, true); ev.setUint32(16, offset, true)
+      const out = new Uint8Array(offset + cdSize + 22)
+      let at = 0
+      for (const p of [...locals, ...centrals, eocd]) { out.set(p, at); at += p.length }
+      return out
+    }
+    const epubBytes = makeStoredZip([
+      ['mimetype', 'application/epub+zip'],
+      ['META-INF/container.xml', '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'],
+      ['OEBPS/content.opf', '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Wasm EPUB Voyage</dc:title><dc:creator>Ada</dc:creator></metadata><manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>'],
+      ['OEBPS/c1.xhtml', '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch 1</title></head><body><h1>Launch Day</h1><p>Parsed cleanly in WebAssembly.</p></body></html>'],
+    ])
+    assert.equal(ui.importFile('voyage.epub', epubBytes), true)
+    frame = ui.step(260)
+    const epubTexts = frame.runs.map(r => r.text).join(' ')
+    assert.ok(epubTexts.includes('Wasm EPUB Voyage'), `expected EPUB title in Wasm frame, got: ${epubTexts}`)
+    assert.ok(epubTexts.includes('Parsed cleanly in WebAssembly.'), `expected EPUB paragraph in Wasm frame`)
+
+    // Clicking Library -> Open book inside the Blood UI sets takeFilePickerRequest().
+    const libBtn = frame.controls.find(c => c.name === 'Library')
+    assert.ok(libBtn, 'expected Library button control')
+    frame = ui.step(280, 17, 1, Number(libBtn.id & 0xffffffffn), Number(libBtn.id >> 32n))
+    const openBtn = frame.controls.find(c => c.name === 'Open book')
+    assert.ok(openBtn, 'expected Open book button control in Library view')
+    frame = ui.step(300, 17, 1, Number(openBtn.id & 0xffffffffn), Number(openBtn.id >> 32n))
+    assert.equal(ui.takeFilePickerRequest(), true)
+    assert.equal(ui.takeFilePickerRequest(), false)
+    console.log('ok wasm file import (TXT + EPUB + PDF guard + Library picker request)')
+  }
+
   ui.close()
   assert.equal(ui.dead, true)
 }

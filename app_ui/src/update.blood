@@ -196,12 +196,8 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             }
         }
         .RequestOpenBook => {
-            if s.desktop_mode {
-                s.pending_open_picker = true
-                s.status_notice = ""
-            } else {
-                s.status_notice = "Opening local .txt/.epub files is available in the desktop app. Switch between the built-in sample books below."
-            }
+            s.pending_open_picker = true
+            s.status_notice = ""
         }
         .DismissNotice => {
             s.status_notice = ""

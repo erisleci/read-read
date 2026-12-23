@@ -303,24 +303,49 @@ test "exchange metadata captures chapter, para, and spoiler-safe selection only"
     assert !s.history[1].answer.contains(unread)
 }
 
-test "request open book shows preview notice in wasm mode and sets picker flag in desktop mode" {
+test "request open book sets picker flag and import_file_bytes loads books in memory" {
     let w = open_scene()
-    let preview = app_ui.State.default()
-    send(mut w, mut preview, .OpenLibrary)
-    send(mut w, mut preview, .RequestOpenBook)
-    assert !preview.pending_open_picker
-    assert !preview.status_notice.is_empty()
-    assert preview.status_notice.contains("desktop app")
+    let s = app_ui.State.default()
+    send(mut w, mut s, .OpenLibrary)
+    send(mut w, mut s, .RequestOpenBook)
+    assert s.pending_open_picker
+    assert app_ui.take_file_picker_request(mut s)
+    assert !s.pending_open_picker
+    assert !app_ui.take_file_picker_request(mut s)
+
+    // Importing a PDF surfaces the Milestone 4 notice without replacing the current book.
+    let before_id = s.book.id.clone()
+    let pdf_ok = app_ui.import_file_bytes(mut s, std.bytes.of_str("manual.pdf").view_of(), std.bytes.of_str("%PDF-1.7\nhello").view_of())
+    assert !pdf_ok
+    assert s.book.id == before_id
+    assert s.status_notice.contains("Milestone 4")
+    render(mut w, s)
     assert w.rect_of(ui.key("root").child("notice").child("dismiss")).is_some()
-    send(mut w, mut preview, .DismissNotice)
-    assert preview.status_notice.is_empty()
+    send(mut w, mut s, .DismissNotice)
+    assert s.status_notice.is_empty()
+
+    // Importing a valid TXT opens it immediately in the Reader and adds it to the library.
+    let txt_bytes = std.bytes.of_str("# Harbor Fog\n\nFirst line.\n\nSecond line.")
+    let txt_ok = app_ui.import_file_bytes(mut s, std.bytes.of_str("harbor.txt").view_of(), txt_bytes.view_of())
+    assert txt_ok
+    assert s.screen == .Reader
+    assert s.book.title == "Harbor Fog"
+    assert s.library.len() == 3u64
+    send(mut w, mut s, .SelectStart { para: 0u32, at: 0u64 })
+    send(mut w, mut s, .ConfirmHere)
+    send(mut w, mut s, .Recap)
+    assert s.history.len() == 1u64
+
+    // Re-importing the exact same bytes preserves the in-memory horizon and chat history.
+    assert app_ui.import_file_bytes(mut s, std.bytes.of_str("harbor-copy.txt").view_of(), txt_bytes.view_of())
+    assert s.horizon.is_valid(s.book)
+    assert s.horizon.confirmed.para == 0u32
+    assert s.history.len() == 1u64
 
     let desktop = app_ui.State.for_desktop()
     assert desktop.desktop_mode
     desktop.set_notice("Saved to library.")
     assert desktop.status_notice == "Saved to library."
-    render(mut w, desktop)
-    assert w.rect_of(ui.key("root").child("notice").child("dismiss")).is_some()
     send(mut w, mut desktop, .OpenLibrary)
     send(mut w, mut desktop, .RequestOpenBook)
     assert desktop.pending_open_picker

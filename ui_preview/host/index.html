@@ -20,7 +20,12 @@
   #live[data-state=ok]::before { background: #5ac47d }
   #live[data-state=building]::before { background: #e5b454 }
   #live[data-state=error]::before { background: #f07178 }
-  select { font: inherit; color: inherit; background: #1b1b1d; border: 1px solid #333338; border-radius: 5px }
+  select, #open-file { font: inherit; color: inherit; background: #1b1b1d; border: 1px solid #333338; border-radius: 5px }
+  #open-file { padding: 2px 9px; color: #e8e8ec; cursor: pointer }
+  #open-file:hover { background: #26262b; border-color: #4a4a52 }
+  #open-file[hidden] { display: none }
+  #drop-hint { position: absolute; inset: 12px; z-index: 8; display: grid; place-items: center; border: 2px dashed #d9a05b; border-radius: 10px; background: #1c1916d9; color: #f1e8d9; font: 600 15px/1.4 system-ui, sans-serif; pointer-events: none }
+  #drop-hint[hidden] { display: none }
   .overlay { position: absolute; inset: 0; z-index: 10; margin: 0; padding: 20px 24px; overflow: auto; color: #ffd9d8; background: #1d1113; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
   .overlay::before { content: attr(data-title); display: block; margin-bottom: 12px; color: #f07178; font: 600 14px system-ui, sans-serif }
   .overlay[hidden] { display: none }
@@ -32,6 +37,7 @@
     <canvas id="labels" aria-hidden="true"></canvas>
     <div id="access"></div>
   </div>
+  <div id="drop-hint" hidden>Drop .epub, .txt, or .md book to open</div>
   <pre id="error" class="overlay" data-title="Preview stopped" role="alert" hidden></pre>
   <pre id="build-error" class="overlay" data-title="Build failed" role="alert" hidden></pre>
 </div>
@@ -39,6 +45,8 @@
   <span id="app"></span>
   <span id="live" role="status">Connecting</span>
   <span id="status"></span>
+  <button id="open-file" type="button" hidden>Open book…</button>
+  <input id="file-input" type="file" accept=".epub,.txt,.md,.markdown" multiple hidden>
   <span class="grow"></span>
   <span id="stats"></span>
   <span id="counter"></span>

@@ -2,8 +2,10 @@
 import { start } from './host.js'
 
 const $ = id => document.getElementById(id)
-const live = $('live'), surface = $('surface'), size = $('size')
+const live = $('live'), surface = $('surface'), size = $('size'), stage = $('stage')
+const openFileBtn = $('open-file'), fileInput = $('file-input'), dropHint = $('drop-hint')
 const params = new URLSearchParams(location.search)
+let appHandle = null
 
 function setLive(state, text) {
   live.dataset.state = state
@@ -18,6 +20,62 @@ function showBuildError(text) {
 function showRuntimeError(err) {
   $('error').hidden = false
   $('error').textContent = err?.message ?? String(err)
+}
+
+function triggerFilePicker() {
+  if (!appHandle?.hasFileImport || !fileInput) return
+  fileInput.value = ''
+  fileInput.click()
+}
+
+async function importFiles(fileList) {
+  if (!appHandle?.hasFileImport || !fileList?.length) return
+  const statusEl = $('status')
+  for (const file of fileList) {
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      const ok = appHandle.importFile(file.name, bytes)
+      if (statusEl) statusEl.textContent = ok ? `Opened ${file.name}` : `Could not open ${file.name}`
+    } catch (err) {
+      if (statusEl) statusEl.textContent = err?.message ?? `Could not open ${file.name}`
+    }
+  }
+}
+
+if (openFileBtn) openFileBtn.onclick = triggerFilePicker
+if (fileInput) {
+  fileInput.onchange = () => {
+    const files = fileInput.files ? [...fileInput.files] : []
+    fileInput.value = ''
+    if (files.length) importFiles(files)
+  }
+}
+if (stage) {
+  let dragDepth = 0
+  stage.addEventListener('dragenter', e => {
+    if (!appHandle?.hasFileImport || !e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    dragDepth++
+    if (dropHint) dropHint.hidden = false
+  })
+  stage.addEventListener('dragover', e => {
+    if (!appHandle?.hasFileImport || !e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+  })
+  stage.addEventListener('dragleave', e => {
+    if (!appHandle?.hasFileImport) return
+    dragDepth = Math.max(0, dragDepth - 1)
+    if (dragDepth === 0 && dropHint) dropHint.hidden = true
+  })
+  stage.addEventListener('drop', e => {
+    if (!appHandle?.hasFileImport) return
+    e.preventDefault()
+    dragDepth = 0
+    if (dropHint) dropHint.hidden = true
+    const files = e.dataTransfer?.files ? [...e.dataTransfer.files] : []
+    if (files.length) importFiles(files)
+  })
 }
 
 // The surface's ResizeObserver tells Blood about the new size.
@@ -49,7 +107,13 @@ async function boot() {
   else setLive('ok', 'Static build')
   // `render.js` picks WebGPU whenever the browser has it; `?renderer=2d` hides it.
   if (params.get('renderer') === '2d') Object.defineProperty(navigator, 'gpu', { value: undefined })
-  if (info.version > 0) await start({ wasmUrl: `app.wasm?v=${info.version}` })
+  if (info.version > 0) {
+    appHandle = await start({
+      wasmUrl: `app.wasm?v=${info.version}`,
+      onFilePickerRequest: triggerFilePicker,
+    })
+    if (openFileBtn) openFileBtn.hidden = !appHandle.hasFileImport
+  }
 }
 
 // `EventSource` reconnects by itself. The server resends its current state each time, so a page

@@ -194,3 +194,28 @@ pub fn read_surfaces<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [
     let len = out.len()
     r.surface.copy_surfaces(mut out[0u64..len])
 }
+
+/// Passes raw file bytes from the browser host into the app and invalidates the
+/// surface so the next frame redraws the updated state.
+pub fn import_file<S: std.Storable, Msg: std.Storable>(
+    handle: u64,
+    name: [u8],
+    data: [u8],
+    on_file: |mut S, [u8], [u8]| -> bool from { on_file },
+) -> bool {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return false }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let ok = on_file(mut r.state, name, data)
+    r.surface.win.invalidate()
+    ok
+}
+
+/// Polls and clears an optional host file-picker request from the app.
+pub fn take_file_picker_request<S: std.Storable, Msg: std.Storable>(
+    handle: u64,
+    poll: |mut S| -> bool from { poll },
+) -> bool {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return false }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    poll(mut r.state)
+}

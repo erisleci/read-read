@@ -10,6 +10,7 @@ export { ABI_VERSION, HEADER_WORDS, MAX_EDIT_BYTES }
 
 const EMPTY_U8 = new Uint8Array(0)
 const MAX_I32 = 0x7fffffff
+const MAX_IMPORT_BYTES = 64 * 1024 * 1024
 const MAX_U64 = 0xffffffffffffffffn
 const MAX_U64_MS = Number(MAX_U64) / 1e6
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
@@ -193,6 +194,45 @@ export async function openWindow(bytes, width, height, reduced) {
 
   return {
     get dead() { return dead },
+    hasFileImport: typeof e.import_file === 'function',
+    hasFilePickerRequest: typeof e.take_file_picker_request === 'function',
+    takeFilePickerRequest() {
+      if (dead || typeof e.take_file_picker_request !== 'function') return false
+      return guard(() => !!e.take_file_picker_request(handle))
+    },
+    importFile(name, bytes) {
+      if (typeof e.import_file !== 'function') return false
+      const nameBytes = encoder.encode(typeof name === 'string' ? name : 'book')
+      const dataBytes = bytes instanceof Uint8Array
+        ? bytes
+        : bytes instanceof ArrayBuffer
+          ? new Uint8Array(bytes)
+          : ArrayBuffer.isView(bytes)
+            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+            : EMPTY_U8
+      if (dataBytes.byteLength > MAX_IMPORT_BYTES) {
+        throw RangeError(`File exceeds 64 MiB limit (${dataBytes.byteLength} bytes)`)
+      }
+      return guard(() => {
+        const nameAlloc = Math.max(nameBytes.length, 1)
+        const dataAlloc = Math.max(dataBytes.byteLength, 1)
+        let namePtr = 0
+        let dataPtr = 0
+        try {
+          namePtr = alloc(nameAlloc)
+          dataPtr = alloc(dataAlloc)
+          // Acquire views after both allocations in case the second grew Wasm memory.
+          if (nameBytes.length > 0) new Uint8Array(e.memory.buffer, namePtr, nameBytes.length).set(nameBytes)
+          if (dataBytes.byteLength > 0) new Uint8Array(e.memory.buffer, dataPtr, dataBytes.byteLength).set(dataBytes)
+          return !!e.import_file(handle, namePtr, nameBytes.length, dataPtr, dataBytes.byteLength)
+        } finally {
+          if (!dead) {
+            if (dataPtr) e.blood_free(dataPtr, dataAlloc)
+            if (namePtr) e.blood_free(namePtr, nameAlloc)
+          }
+        }
+      })
+    },
     edit(now, id, command, anchor, caret, data = '', basis = undefined) {
       const payload = encoder.encode(data)
       if (payload.length > MAX_EDIT_BYTES) return false

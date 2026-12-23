@@ -257,6 +257,40 @@ pub fn State.set_notice(mut s: State, move notice: str) {
     s.status_notice = notice
 }
 
+/// Imports raw `.txt`, `.md`, or DRM-free `.epub` bytes directly into the
+/// in-memory library (used by the browser preview host). Returns `true` when
+/// a book was opened and `false` when `status_notice` was set to an error.
+pub fn import_file_bytes(mut s: State, name: [u8], data: [u8]) -> bool {
+    let filename = std.text.from_utf8_slice(name) catch { std.Malformed { .. } => "book" }
+    let (book, fmt) = core.load_book_bytes(data, filename) catch {
+        e => {
+            s.set_notice(e.message())
+            return false
+        }
+    }
+    let pos = core.ReadingPos {}
+    let horizon = core.ReadingHorizon { book_id: book.id.clone(), parser_version: core.PARSER_VERSION }
+    let history: Vec<Exchange> = []
+    s.sync_active_to_library()
+    for entry in s.library {
+        if entry.id == book.id {
+            pos = entry.current_pos
+            horizon = entry.horizon.clone()
+            history = entry.history.clone()
+            break
+        }
+    }
+    s.open_loaded_book(move book, fmt.as_str(), "", pos, move horizon, move history)
+    true
+}
+
+/// Polls and clears a pending "Open book" picker request from the UI.
+pub fn take_file_picker_request(mut s: State) -> bool {
+    if !s.pending_open_picker { return false }
+    s.pending_open_picker = false
+    true
+}
+
 pub fn entry_progress_badge(entry: LibraryEntry, is_active: bool) -> str {
     let at = entry.horizon.confirmed
     if !entry.horizon_validated {

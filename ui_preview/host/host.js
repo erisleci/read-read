@@ -823,6 +823,8 @@ export async function start(opts = {}) {
   }
   const captureScroll = opts?.captureScroll !== undefined
     ? !!opts.captureScroll : surface.dataset.captureScroll === 'true'
+  const onFilePickerRequest = typeof opts?.onFilePickerRequest === 'function'
+    ? opts.onFilePickerRequest : null
   const fixedHeight = surface.dataset.height && surface.dataset.height !== 'auto'
     ? posFinite(Number(surface.dataset.height)) : 0
   if (fixedHeight > 0) surface.style.height = `${fixedHeight}px`
@@ -983,6 +985,9 @@ export async function start(opts = {}) {
       frame.pointerFocus = lastInputWasPointer
       paint(frame)
       sync(frame, type === ev.down)
+      if (onFilePickerRequest && !tornDown && !ui.dead && ui.takeFilePickerRequest()) {
+        onFilePickerRequest()
+      }
     } catch (err) {
       failRuntime(err, serial === 0)
       return null
@@ -1250,6 +1255,13 @@ export async function start(opts = {}) {
       accessOverlay.classList.toggle('inspect', e.target.checked)
     })
     teardown.announce = announcer.announce
+    teardown.hasFileImport = ui.hasFileImport
+    teardown.importFile = (name, bytes) => {
+      if (tornDown || ui.dead || !ui.hasFileImport) return false
+      const ok = ui.importFile(name, bytes)
+      send(0)
+      return ok
+    }
     if (!showShapes) applyShapesVis()
     if (!showLabels) applyLabelsVis()
     resize()

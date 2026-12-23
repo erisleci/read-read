@@ -357,6 +357,22 @@ class Builder:
             return f"    {name}(mut s, move msg, move cmds)\n"
         return f"    {name}(mut s, move msg, mut cmds)\n    cmds\n"
 
+    def has_app_fn(self, ws, fn_name):
+        short = re.escape(fn_name.rsplit(".", 1)[-1])
+        pat = re.compile(rf"\bpub\s+fn\s+(?:\w+\.)*{short}\s*\(")
+        for file in ws.files(ws.app):
+            if file.suffix == ".blood" and pat.search(file.read_text(encoding="utf-8")):
+                return True
+        return False
+
+    def optional_exports(self, ws):
+        extra = []
+        if self.has_app_fn(ws, "import_file_bytes"):
+            extra.append("import_file")
+        if self.has_app_fn(ws, "take_file_picker_request"):
+            extra.append("take_file_picker_request")
+        return extra
+
     def shim(self, ws):
         a = self.args
         ns = a.namespace or ws.app.name
@@ -400,6 +416,21 @@ pub fn edit_surface(
 @export("read_surface_{name}")
 pub fn read_surface_{name}(handle: u64, mut out: [{item}]) -> u32 {{
     ui_preview.read_{name}{t}(handle, mut out)
+}}
+"""
+        extra = self.optional_exports(ws)
+        if "import_file" in extra:
+            out += f"""
+@export("import_file")
+pub fn import_file(handle: u64, name: [u8], data: [u8]) -> bool {{
+    ui_preview.import_file{t}(handle, name, data, {ns}.import_file_bytes)
+}}
+"""
+        if "take_file_picker_request" in extra:
+            out += f"""
+@export("take_file_picker_request")
+pub fn take_file_picker_request(handle: u64) -> bool {{
+    ui_preview.take_file_picker_request{t}(handle, {ns}.take_file_picker_request)
 }}
 """
         return out
@@ -461,7 +492,7 @@ pub fn read_surface_{name}(handle: u64, mut out: [{item}]) -> u32 {{
 
         shim = stage / "_shim"
         app = packages[ws.app.name]
-        symbols = ", ".join(blood_str(s) for s in EXPORTS)
+        symbols = ", ".join(blood_str(s) for s in [*EXPORTS, *self.optional_exports(ws)])
         files = {
             shim / "package.blood": f"""Package {{
     name: "{SHIM}"
