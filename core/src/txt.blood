@@ -1,0 +1,231 @@
+namespace core
+
+/// Longest line that can still be a "Chapter ..." heading.
+priv const MAX_HEADING_BYTES: u64 = 120
+
+/// The book being assembled while walking a text file line by line.
+priv struct TxtBuilder {
+    chapters: Vec<Chapter>
+    /// Title of the open chapter; `""` until the first heading.
+    title: str
+    paragraphs: Vec<str>
+    /// The open paragraph: its lines joined with newlines.
+    block: std.bytes.Bytes
+    block_lines: u64
+}
+
+/// Loads plain text or Markdown. Chapters start at `# ` and `## ` headings and at
+/// standalone "Chapter 1", "Part Two", "Prologue" or "Epilogue" lines (a chapter's title may
+/// be on the line below its number); paragraphs are separated by blank lines. Text before the first heading is titled after the book.
+pub fn load_txt_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadError } {
+    if is_pdf(bytes) { fail .PdfUnsupported }
+    let text = std.bytes.to_str(without_bom(bytes)) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    let b = TxtBuilder { chapters: [], title: "", paragraphs: [], block: std.bytes.Bytes.new(), block_lines: 0 }
+    let book_title = ""
+    let started = false
+    let in_fence = false
+    let at: u64 = 0
+    while at < text.len() {
+        let end = line_end(text, at)
+        let line: view str = text[at..end]
+        at = after_line_end(text, end)
+        if is_blank(line) {
+            end_block(mut b)
+            continue
+        }
+        // A "# comment" inside a fenced code block is not a heading.
+        if is_fence(line) { in_fence = !in_fence }
+        let level = if in_fence { 0 } else { markdown_level(line) }
+        if level == 0 {
+            if b.block_lines > 0 { b.block.push_byte('\n') }
+            b.block.push_str(line)
+            b.block_lines += 1
+        } else {
+            end_block(mut b)
+            let heading = markdown_heading(line, level)
+            if heading.is_empty() { continue }
+            if level > 2 {
+                b.paragraphs.push(heading)
+            } else {
+                if !started && level == 1 && !is_chapter_heading(heading) { book_title = heading.clone() }
+                start_chapter(mut b, move heading)
+            }
+        }
+        started = true
+    }
+    end_block(mut b)
+    start_chapter(mut b, "")
+    if b.chapters.is_empty() { fail .EmptyInput }
+    if book_title.is_empty() { book_title = title_or_untitled(fallback_title) }
+    for ch in mut b.chapters {
+        if ch.title.is_empty() { ch.title = book_title.clone() }
+    }
+    Book { id: content_book_id(bytes), title: book_title, author: "", chapters: b.chapters }
+}
+
+/// Closes the open paragraph, which may turn out to be a chapter heading.
+priv fn end_block(mut b: TxtBuilder) {
+    if b.block_lines == 0 { return }
+    let raw = std.mem.replace(mut b.block, std.bytes.Bytes.new()).into_str_lossy()
+    let text = clean_text(raw)
+    let lines = b.block_lines
+    b.block_lines = 0
+    if text.is_empty() { return }
+    if lines == 1 && is_chapter_heading(text) || lines == 2 && is_two_line_heading(raw) {
+        start_chapter(mut b, move text)
+    } else {
+        b.paragraphs.push(text)
+    }
+}
+
+/// Files the open chapter, unless it has no text, and opens one called `title`.
+priv fn start_chapter(mut b: TxtBuilder, move title: str) {
+    let old = std.mem.replace(mut b.title, move title)
+    if b.paragraphs.is_empty() { return }
+    let paragraphs = std.mem.replace(mut b.paragraphs, [])
+    b.chapters.push(Chapter { title: old, paragraphs })
+}
+
+priv fn line_end(s: str, from: u64) -> u64 {
+    std.bytes.find_byte2(s, from, s.len(), '\n', '\r')
+}
+
+/// The start of the next line, where `end` is at a LF, CR, CRLF or the end of the text.
+priv fn after_line_end(s: str, end: u64) -> u64 {
+    if end >= s.len() { return s.len() }
+    if s.byte(end) == '\r' && end + 1 < s.len() && s.byte(end + 1) == '\n' { end + 2 } else { end + 1 }
+}
+
+priv fn is_blank(line: str) -> bool {
+    line.trim_view().is_empty()
+}
+
+priv fn is_fence(line: str) -> bool {
+    let t = line.trim_view()
+    t.starts_with("```") || t.starts_with("~~~")
+}
+
+/// 1 to 6 for a Markdown `#` heading line, 0 for anything else.
+priv fn markdown_level(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == '#' { n += 1 }
+    if n == 0 || n > 6 { return 0 }
+    if n == line.len() || line.byte(n) == ' ' || line.byte(n) == '\t' { n } else { 0 }
+}
+
+/// The heading's text without its `#` marks, including an optional closing run.
+priv fn markdown_heading(line: str, level: u64) -> str {
+    let text = clean_text(line[level..])
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '#' { end -= 1 }
+    if end == 0 { return "" }
+    if end == text.len() || text.byte(end - 1) != ' ' { return text }
+    text[..end - 1].clone()
+}
+
+/// Whether a line standing on its own announces a chapter. A number has to follow
+/// "Chapter" or "Part", so "Part of me wanted to leave." stays a paragraph; a line
+/// in capitals ("PART THE FIRST") is taken at its word.
+priv fn is_chapter_heading(line: str) -> bool {
+    if line.len() > MAX_HEADING_BYTES { return false }
+    let (word, rest) = split_word(line)
+    match word {
+        "Prologue" | "PROLOGUE" | "Epilogue" | "EPILOGUE" => rest.is_empty() || is_separator_start(rest)
+        "Chapter" | "CHAPTER" | "Part" | "PART" => {
+            if rest.is_empty() || is_separator_start(rest) { return false }
+            if !has_lowercase(line) { return true }
+            let (number, tail) = split_word(rest)
+            if number == "the" || number == "The" {
+                let (ordinal, after) = split_word(tail)
+                return is_ordinal(ordinal) && is_heading_tail(after)
+            }
+            is_chapter_number(number) && is_heading_tail(tail)
+        }
+        _ => false
+    }
+}
+
+/// Whether a two-line block is a chapter number with its title below it, the way Project
+/// Gutenberg prints "CHAPTER I." over "Down the Rabbit-Hole".
+priv fn is_two_line_heading(block: str) -> bool {
+    let split = block.find("\n") ?? block.len()
+    let number = clean_text(block[..split])
+    let title = clean_text(block[split..])
+    if title.is_empty() || number.split(" ").len() != 2 { return false }
+    is_chapter_heading(number) && is_title_like(title) && number.len() + title.len() < MAX_HEADING_BYTES
+}
+
+/// The leading run of letters and digits, and what follows it without leading spaces.
+priv fn split_word(s: str) -> (str, str) {
+    let n: u64 = 0
+    while n < s.len() && (is_ascii_letter(s.byte(n)) || is_ascii_digit(s.byte(n)) || s.byte(n) >= 0x80) {
+        if is_dash_at(s, n) { break }
+        n += 1
+    }
+    (s[..n].clone(), s[n..].trim_start())
+}
+
+/// Whether an en dash, em dash or horizontal bar starts at byte `i`.
+priv fn is_dash_at(s: str, i: u64) -> bool {
+    i + 2 < s.len() && s.byte(i) == 0xE2 && s.byte(i + 1) == 0x80 && s.byte(i + 2) >= 0x93 && s.byte(i + 2) <= 0x95
+}
+
+priv fn is_separator_start(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = s.byte(0)
+    b == '.' || b == ':' || b == '-' || b == ')' || is_dash_at(s, 0)
+}
+
+/// Whether what follows the chapter number is nothing, a separator, or a title rather
+/// than the rest of a sentence such as "Part one of the plan failed."
+priv fn is_heading_tail(tail: str) -> bool {
+    tail.is_empty() || is_separator_start(tail) || is_title_like(tail)
+}
+
+/// Whether non-empty `text` reads as a title: no lowercase start, no sentence ending.
+priv fn is_title_like(text: str) -> bool {
+    let first = text.byte(0)
+    let last = text.byte(text.len() - 1)
+    !(first >= 'a' && first <= 'z') && first != ',' && first != ';' && last != '.' && last != ',' && last != ';'
+}
+
+priv fn has_lowercase(s: str) -> bool { std.text.upper(s) != s }
+
+priv fn is_chapter_number(word: str) -> bool {
+    if word.is_empty() { return false }
+    let digits: u64 = 0
+    while digits < word.len() && is_ascii_digit(word.byte(digits)) { digits += 1 }
+    // "12", and "12a" as some editions number inserted chapters.
+    if digits > 0 { return digits + 1 >= word.len() }
+    is_roman_numeral(word) || is_number_word(std.text.lower(word))
+}
+
+priv fn is_roman_numeral(word: str) -> bool {
+    let upper = is_roman_digit(word.byte(0) | 0x20) && word.byte(0) < 'a'
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if !is_roman_digit(b | 0x20) || (b < 'a') != upper { return false }
+    }
+    true
+}
+
+priv fn is_roman_digit(lower: u8) -> bool {
+    lower == 'i' || lower == 'v' || lower == 'x' || lower == 'l' || lower == 'c' || lower == 'd' || lower == 'm'
+}
+
+priv fn is_number_word(w: str) -> bool {
+    match w {
+        "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten" => true
+        "eleven" | "twelve" | "thirteen" | "fourteen" | "fifteen" | "sixteen" | "seventeen" | "eighteen" | "nineteen" => true
+        "twenty" | "thirty" | "forty" | "fifty" | "sixty" | "seventy" | "eighty" | "ninety" => true
+        _ => false
+    }
+}
+
+priv fn is_ordinal(word: str) -> bool {
+    match std.text.lower(word) {
+        "first" | "second" | "third" | "fourth" | "fifth" | "sixth" | "seventh" | "eighth" | "ninth" | "tenth" => true
+        "eleventh" | "twelfth" | "last" | "final" => true
+        _ => false
+    }
+}

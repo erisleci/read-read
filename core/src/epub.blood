@@ -1,0 +1,368 @@
+namespace core
+
+/// A `<manifest>` item: one file of the publication.
+priv struct ManifestItem {
+    href: str
+    media_type: str
+}
+
+priv struct SpineRef {
+    idref: str
+    linear: bool
+}
+
+/// What the package document (OPF) says about the book.
+priv struct Package {
+    title: str
+    authors: Vec<str>
+    items: std.SecureMap<str, ManifestItem>
+    spine: Vec<SpineRef>
+}
+
+/// A chapter file to read: its path in the archive and how strictly to parse it.
+priv struct ContentDoc {
+    entry: u64
+    path: str
+    markup: Markup
+}
+
+/// Loads a DRM-free EPUB 2 or 3 in its reading order. Encrypted books are refused; fonts
+/// obfuscated with the two standard schemes are fine, since the text is not affected.
+pub fn load_epub_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadError } {
+    if is_pdf(bytes) { fail .PdfUnsupported }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes, opts) catch { e => fail zip_load_error(e) }
+    refuse_drm(archive, opts)?
+    let opf_path = package_path(archive, opts)?
+    let opf = read_named(archive, opf_path, opts)?
+    let digest = std.crypto.sha256(bytes)
+    // Ids come from the file, so the map is keyed by the file's own digest.
+    let key: [u8; 16] = [0u8; 16]
+    for i in 0..16 { key[i] = digest[i] }
+    let pkg = parse_package(opf, std.crypto.SipKey.from_bytes(key)) catch { BadXml { .. } => fail not_well_formed(opf_path) }
+    let chapters: Vec<Chapter> = []
+    for doc in reading_order(archive, pkg, opf_path)? {
+        let data = read_entry(archive, doc.entry, opts)?
+        let text = read_chapter(data, doc.markup) catch { BadXml { .. } => fail not_well_formed(doc.path) }
+        if text.paragraphs.is_empty() { continue }
+        let number = chapters.len() + 1
+        let title = if text.title.is_empty() { "Chapter $number" } else { text.title.clone() }
+        chapters.push(Chapter { title, paragraphs: text.paragraphs.clone() })
+    }
+    if chapters.is_empty() { fail .MalformedEpub { reason: "it has no readable text" } }
+    let title = if pkg.title.is_empty() { title_or_untitled(fallback_title) } else { pkg.title.clone() }
+    Book { id: content_book_id(bytes), title, author: std.text.join(pkg.authors, ", "), chapters }
+}
+
+priv fn malformed(reason: str) -> LoadError { LoadError.MalformedEpub { reason: reason.clone() } }
+
+priv fn drm(reason: str) -> LoadError { LoadError.DrmProtected { reason: reason.clone() } }
+
+priv fn not_well_formed(path: str) -> LoadError { malformed("$path is not well-formed XML") }
+
+priv fn zip_load_error(e: zip.Error) -> LoadError {
+    match e {
+        .Unsupported { feature } => match feature {
+            .Encrypted => drm("ZIP archive has encrypted entries")
+            _ => malformed("the ZIP archive uses an unsupported feature")
+        }
+        .Truncated | .Malformed | .Overlap => malformed("the ZIP archive is corrupted")
+        .SizeMismatch | .CrcMismatch => malformed("a file in the ZIP archive is corrupted")
+        .InvalidName { .. } => malformed("the ZIP archive has an invalid file name")
+        .DuplicateEntry => malformed("the ZIP archive has duplicate files")
+        .TooManyEntries { .. } => malformed("the ZIP archive has too many files")
+        .ArchiveTooLarge { .. } | .EntryTooLarge { .. } | .AggregateTooLarge { .. } | .InflatedTooLarge { .. } => malformed("the ZIP archive is too large")
+        .Missing => malformed("a file is missing from the ZIP archive")
+    }
+}
+
+priv fn read_entry(archive: zip.Archive, index: u64, opts: zip.Options) -> Vec<u8> fails { LoadError } {
+    let raw = archive.bytes_at(index, opts) catch { e => fail zip_load_error(e) }
+    utf8_markup(move raw)
+}
+
+priv fn read_named(archive: zip.Archive, path: str, opts: zip.Options) -> Vec<u8> fails { LoadError } {
+    let .Some(index) = archive.find(path) else { fail malformed("$path is missing") }
+    read_entry(archive, index, opts)?
+}
+
+/// XML may be stored as UTF-16, which starts with a byte order mark; the scanner reads
+/// UTF-8. Anything that does not convert is passed on for the scanner to refuse.
+priv fn utf8_markup(move raw: Vec<u8>) -> Vec<u8> {
+    let little = raw.view_of().starts_with(b"\xFF\xFE")
+    if !little && !raw.view_of().starts_with(b"\xFE\xFF") || raw.len() % 2 != 0 { return raw }
+    let units: Vec<u16> = Vec.with_capacity(raw.len() / 2)
+    let i: u64 = 2
+    while i < raw.len() {
+        units.push(if little { std.bytes.load_u16_le(raw, i) } else { std.bytes.load_u16_be(raw, i) })
+        i += 2
+    }
+    let text = std.sys.utf16_to_utf8(units) catch { std.sys.Utf16Invalid { .. } => return raw }
+    std.bytes.of_str(text)
+}
+
+/// Fails if any part of the book other than its fonts is encrypted. The archive index is
+/// case-sensitive, so every entry name is compared to catch "meta-inf/Encryption.XML".
+priv fn refuse_drm(archive: zip.Archive, opts: zip.Options) fails { LoadError } {
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let name = std.text.lower(entries[i].path.replace("\\", "/"))
+        if !name.starts_with("meta-inf/") { continue }
+        if name == "meta-inf/rights.xml" { fail drm("it carries a rights file (META-INF/rights.xml)") }
+        if name.ends_with(".lcpl") { fail drm("it carries a Readium LCP license") }
+        if name != "meta-inf/encryption.xml" { continue }
+        let data = read_entry(archive, i, opts) catch { _ => fail drm("META-INF/encryption.xml cannot be read") }
+        let only_fonts = only_fonts_obfuscated(data) catch { BadXml { .. } => fail drm("META-INF/encryption.xml is malformed") }
+        if !only_fonts { fail drm("the book's content is encrypted") }
+    }
+}
+
+/// Whether an `encryption.xml` lists nothing except obfuscated fonts. Anything it does
+/// not recognise counts as encryption: no entries at all, a second reference, a key.
+priv fn only_fonts_obfuscated(data: [u8]) -> bool fails { BadXml } {
+    let w = xml_walk(data, .Xml)
+    let count: u64 = 0
+    let algorithm = ""
+    let uri = ""
+    while xml_next(mut w)? is .Some(t) {
+        let level = w.open.len()
+        if t.kind is .EmptyTag { level += 1 }
+        let buf = w.scan.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let name = local_name(t, buf)
+                if level == 1 {
+                    if name != "encryption" { return false }
+                } else if level == 2 {
+                    if name != "encrypteddata" { return false }
+                    count += 1
+                    algorithm = ""
+                    uri = ""
+                    if t.kind is .EmptyTag { return false }
+                } else if name == "encrypteddata" || name == "encryptedkey" || name == "ciphervalue" {
+                    return false
+                } else if name == "encryptionmethod" && level == 3 {
+                    if !algorithm.is_empty() { return false }
+                    algorithm = attr_value(t, buf, "Algorithm")
+                } else if name == "cipherreference" {
+                    if !uri.is_empty() { return false }
+                    uri = attr_value(t, buf, "URI")
+                }
+            }
+            .EndTag => if level == 1 && !(is_font_obfuscation(algorithm) && is_font_path(uri)) { return false }
+            .Text | .Cdata | .Comment | .Pi | .Declaration => {}
+        }
+    }
+    count > 0
+}
+
+priv fn is_font_obfuscation(algorithm: str) -> bool {
+    algorithm == "http://www.idpf.org/2008/embedding" || algorithm == "http://ns.adobe.com/pdf/enc#RC"
+}
+
+priv fn is_font_path(uri: str) -> bool {
+    // A query or fragment could hide the real file name: "chapter1.xhtml#.ttf".
+    if uri.contains("#") || uri.contains("?") { return false }
+    let path = std.text.lower(uri)
+    path.ends_with(".ttf") || path.ends_with(".otf") || path.ends_with(".woff") || path.ends_with(".woff2")
+}
+
+/// The archive path of the package document named by `META-INF/container.xml`.
+priv fn package_path(archive: zip.Archive, opts: zip.Options) -> str fails { LoadError } {
+    let data = read_named(archive, "META-INF/container.xml", opts)?
+    let href = first_rootfile(data) catch { BadXml { .. } => fail not_well_formed("META-INF/container.xml") }
+    if href.is_empty() { fail malformed("META-INF/container.xml names no package document") }
+    let (_, path) = locate(archive, "", href)?
+    path
+}
+
+/// The `full-path` of the first rootfile that is a package document, or `""`.
+priv fn first_rootfile(data: [u8]) -> str fails { BadXml } {
+    let w = xml_walk(data, .Xml)
+    let found = ""
+    while xml_next(mut w)? is .Some(t) {
+        if !(t.kind is .StartTag | .EmptyTag) || !found.is_empty() { continue }
+        let buf = w.scan.buffer()
+        if local_name(t, buf) != "rootfile" { continue }
+        let media_type = attr_value(t, buf, "media-type")
+        if media_type.is_empty() || media_type == "application/oebps-package+xml" { found = attr_value(t, buf, "full-path") }
+    }
+    found
+}
+
+/// Finds the entry `href` points to, relative to the directory `base`. Some books forget to
+/// escape names, so an undecoded name is tried when the decoded one does not exist.
+priv fn locate(archive: zip.Archive, base: str, href: str) -> (u64, str) fails { LoadError } {
+    let hash = href.find("#") ?? href.len()
+    let target = href[..hash].clone()
+    let .Some(decoded) = percent_decode(target) else { fail malformed("\"$href\" is not a valid file reference") }
+    let path = resolve_path(base, decoded)?
+    if archive.find(path) is .Some(i) { return (i, path) }
+    let literal = resolve_path(base, target)?
+    if archive.find(literal) is .Some(i) { return (i, literal) }
+    fail malformed("$path is missing")
+}
+
+/// Joins `target` to the directory `base`, resolving `.` and `..`. A leading slash means the
+/// top of the archive, and leaving the archive is refused.
+priv fn resolve_path(base: str, target: str) -> str fails { LoadError } {
+    let parts: Vec<str> = []
+    if !target.starts_with("/") && !base.is_empty() { parts = base.split("/") }
+    for part in target.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if parts.is_empty() { fail malformed("\"$target\" points outside the archive") }
+            parts.truncate(parts.len() - 1)
+        } else {
+            parts.push(part.clone())
+        }
+    }
+    std.text.join(parts, "/")
+}
+
+/// The directory part of an archive path, without a trailing slash.
+priv fn directory_of(path: str) -> str {
+    let slash = path.rfind("/") ?? 0
+    path[..slash].clone()
+}
+
+/// `s` with `%XX` escapes decoded, or `.None` if the result is not UTF-8. A `%` that does
+/// not start an escape stays.
+priv fn percent_decode(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            if std.enc.hex_nibble(s.byte(i + 1)) is .Some(hi) {
+                if std.enc.hex_nibble(s.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(hi * 16 + lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    let text = out.into_str() catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+@derive(Copy, Eq)
+priv enum PackageSection {
+    Other
+    Metadata
+    Manifest
+    Spine
+}
+
+/// The metadata element whose text is being collected.
+@derive(Copy, Eq)
+priv enum PackageField {
+    None
+    Title
+    Creator
+}
+
+priv fn parse_package(data: [u8], key: std.crypto.SipKey) -> Package fails { BadXml } {
+    let w = xml_walk(data, .Xml)
+    let pkg = Package { title: "", authors: [], items: std.SecureMap.with_key<str, ManifestItem>(key), spine: [] }
+    let section = PackageSection.Other
+    let field = PackageField.None
+    let field_level: u64 = 0
+    let text = std.bytes.Bytes.new()
+    while xml_next(mut w)? is .Some(t) {
+        let level = w.open.len()
+        if t.kind is .EmptyTag { level += 1 }
+        let buf = w.scan.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let name = local_name(t, buf)
+                if level == 2 {
+                    section = package_section(name)
+                } else if section == .Metadata && field == .None && t.kind is .StartTag {
+                    field = package_field(name)
+                    field_level = level
+                    text.clear()
+                } else if section == .Manifest && name == "item" {
+                    let id = attr_value(t, buf, "id")
+                    if !pkg.items.contains(id) {
+                        let media_type = std.text.lower(attr_value(t, buf, "media-type"))
+                        pkg.items.insert(id, ManifestItem { href: attr_value(t, buf, "href"), media_type })
+                    }
+                } else if section == .Spine && name == "itemref" {
+                    let linear = !attr_value(t, buf, "linear").eq_ignore_ascii_case("no")
+                    pkg.spine.push(SpineRef { idref: attr_value(t, buf, "idref"), linear })
+                }
+            }
+            .EndTag => {
+                if level < 2 { section = .Other }
+                if field != .None && level < field_level {
+                    let value = clean_text(std.text.from_utf8_lossy(text))
+                    if field == .Title && pkg.title.is_empty() { pkg.title = value } else if field == .Creator && !value.is_empty() && !pkg.authors.contains(value) { pkg.authors.push(value) }
+                    field = .None
+                }
+            }
+            .Text => if field != .None { push_decoded(mut text, t.content(buf)) }
+            .Cdata => if field != .None { text.push_bytes(t.content(buf)) }
+            .Comment | .Pi | .Declaration => {}
+        }
+    }
+    pkg
+}
+
+priv fn package_section(name: str) -> PackageSection {
+    match name {
+        "metadata" => .Metadata
+        "manifest" => .Manifest
+        "spine" => .Spine
+        _ => .Other
+    }
+}
+
+priv fn package_field(name: str) -> PackageField {
+    match name {
+        "title" => .Title
+        "creator" => .Creator
+        _ => .None
+    }
+}
+
+/// The chapter files in spine order, each once. Auxiliary (`linear="no"`) documents are
+/// left out unless the spine has nothing else.
+priv fn reading_order(archive: zip.Archive, pkg: Package, opf_path: str) -> Vec<ContentDoc> fails { LoadError } {
+    if pkg.spine.is_empty() { fail malformed("its reading order (spine) is empty") }
+    let base = directory_of(opf_path)
+    let main: Vec<ContentDoc> = []
+    let auxiliary: Vec<ContentDoc> = []
+    // One flag per archive entry: a file that is listed again is not read again.
+    let seen: Vec<bool> = [false for _ in archive.entries()]
+    for r in pkg.spine {
+        let .Some(item) = pkg.items.get_view(r.idref) else {
+            let id = r.idref.clone()
+            fail malformed("the spine refers to \"$id\", which is not in the manifest")
+        }
+        let .Some(markup) = content_markup(item) else { continue }
+        let (entry, path) = locate(archive, base, item.href)?
+        if seen[entry] { continue }
+        seen[entry] = true
+        let doc = ContentDoc { entry, path, markup }
+        if r.linear { main.push(doc) } else { auxiliary.push(doc) }
+    }
+    if main.is_empty() { auxiliary } else { main }
+}
+
+/// How to parse a manifest item, or `.None` if it is not a text document.
+priv fn content_markup(item: ManifestItem) -> Option<Markup> {
+    let semi = item.media_type.find(";") ?? item.media_type.len()
+    match item.media_type[..semi].trim() {
+        "application/xhtml+xml" => .Some(.Xhtml)
+        "text/html" | "text/x-oeb1-document" => .Some(.Html)
+        "" | "application/xml" | "text/xml" => {
+            let hash = item.href.find("#") ?? item.href.len()
+            let path = std.text.lower(item.href[..hash])
+            if path.ends_with(".xhtml") || path.ends_with(".html") || path.ends_with(".htm") { .Some(.Xhtml) } else { .None }
+        }
+        _ => .None
+    }
+}

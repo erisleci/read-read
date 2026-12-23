@@ -1,0 +1,549 @@
+namespace core.loader_tests
+
+priv const SENTINEL: str = "SPOILER_SENTINEL_ZX81"
+
+priv const XHTML: str = "application/xhtml+xml"
+
+priv const CONTAINER: str = "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+
+// --- helpers ---
+
+priv fn load(bytes: [u8], filename: str) -> Result<(core.Book, core.BookFormat), core.LoadError> {
+    try core.load_book_bytes(bytes, filename)
+}
+
+priv fn load_error(bytes: [u8], filename: str) -> Option<core.LoadError> {
+    match load(bytes, filename) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.clone())
+    }
+}
+
+priv fn is_malformed(bytes: [u8]) -> bool { load_error(bytes, "b.epub") is .Some(.MalformedEpub { .. }) }
+
+priv fn is_drm(bytes: [u8]) -> bool { load_error(bytes, "b.epub") is .Some(.DrmProtected { .. }) }
+
+priv fn is_pdf_refusal(bytes: [u8], filename: str) -> bool { load_error(bytes, filename) is .Some(.PdfUnsupported) }
+
+/// `load_error` as the sentence the reader sees, or `""` if the book loads.
+priv fn refusal(bytes: [u8], filename: str) -> str {
+    if load_error(bytes, filename) is .Some(e) { e.message() } else { "" }
+}
+
+priv fn txt(text: str) -> core.Book fails { core.LoadError } { core.load_txt_bytes(text, "Fallback")? }
+
+/// Chapter titles joined with "|".
+priv fn titles(book: core.Book) -> str {
+    let all: Vec<str> = [ch.title.clone() for ch in book.chapters]
+    std.text.join(all, "|")
+}
+
+/// The paragraphs of chapter `i` joined with "|".
+priv fn paras(book: core.Book, i: u64) -> str { std.text.join(book.chapters[i].paragraphs, "|") }
+
+priv fn page(body: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><!DOCTYPE html><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Head Title</title></head><body>$body</body></html>"
+}
+
+priv fn item(id: str, href: str, media_type: str) -> str {
+    "<item id=\"$id\" href=\"$href\" media-type=\"$media_type\"/>"
+}
+
+priv fn package(manifest: str, spine: str) -> str {
+    "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>The &amp; Book</dc:title><dc:creator id=\"a\">Ann Author</dc:creator><meta property=\"role\">aut</meta><dc:creator>Bob &#201;crivain</dc:creator></metadata><manifest>$manifest</manifest><spine>$spine</spine></package>"
+}
+
+priv struct File {
+    path: str
+    text: str
+}
+
+priv fn zip_of(files: [File], method: zip.Method) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    a.put("mimetype", "application/epub+zip", .Stored)?
+    for f in files { a.put(f.path, f.text, method)? }
+    a.to_bytes()
+}
+
+/// An EPUB with `chapters` as c1.xhtml, c2.xhtml, ... in order, and `extra` files.
+priv fn epub_with(chapters: [str], extra: [File]) -> Vec<u8> fails { zip.Error } {
+    let files: Vec<File> = [File { path: "META-INF/container.xml", text: CONTAINER.clone() }]
+    let manifest = ""
+    let spine = ""
+    for i in 0..chapters.len() {
+        let n = i + 1
+        manifest.push(item("c$n", "c$n.xhtml", XHTML))
+        spine.push("<itemref idref=\"c$n\"/>")
+        files.push(File { path: "OEBPS/c$n.xhtml", text: chapters[i].clone() })
+    }
+    files.push(File { path: "OEBPS/content.opf", text: package(manifest, spine) })
+    for f in extra { files.push(File { path: f.path.clone(), text: f.text.clone() }) }
+    zip_of(files, .Deflated)?
+}
+
+/// An EPUB whose only chapter has `body`.
+priv fn epub_body(body: str) -> Vec<u8> fails { zip.Error } { epub_with([page(body)], [])? }
+
+/// An EPUB with a hand-written manifest and spine, and one good chapter file c1.xhtml.
+priv fn epub_opf(manifest: str, spine: str) -> Vec<u8> fails { zip.Error } {
+    zip_of([
+        File { path: "META-INF/container.xml", text: CONTAINER.clone() },
+        File { path: "OEBPS/content.opf", text: package(manifest, spine) },
+        File { path: "OEBPS/c1.xhtml", text: page("<p>One.</p>") },
+    ], .Stored)?
+}
+
+priv fn epub_encrypted(encryption: str) -> Vec<u8> fails { zip.Error } {
+    epub_with([page("<p>One.</p>")], [File { path: "META-INF/encryption.xml", text: encryption.clone() }])?
+}
+
+priv fn encryption(algorithm: str, uri: str) -> str {
+    "<encryption xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" xmlns:enc=\"http://www.w3.org/2001/04/xmlenc#\"><enc:EncryptedData><enc:EncryptionMethod Algorithm=\"$algorithm\"/><enc:CipherData><enc:CipherReference URI=\"$uri\"/></enc:CipherData></enc:EncryptedData></encryption>"
+}
+
+priv const IDPF: str = "http://www.idpf.org/2008/embedding"
+
+priv const ADOBE: str = "http://ns.adobe.com/pdf/enc#RC"
+
+priv const AES: str = "http://www.w3.org/2001/04/xmlenc#aes256-cbc"
+
+// --- formats, errors and ids ---
+
+test "BookFormat names round trip" {
+    assert core.BookFormat.Txt.as_str() == "txt" && core.BookFormat.Epub.as_str() == "epub"
+    for s in ["txt", "MD", "Markdown"] { assert core.BookFormat.from_str(s) == .Some(.Txt) }
+    assert core.BookFormat.from_str("EPUB") == .Some(.Epub)
+    assert core.BookFormat.from_str("pdf") == .None && core.BookFormat.from_str("") == .None
+}
+
+test "LoadError messages say what is wrong" {
+    let pdf = core.LoadError.PdfUnsupported.message()
+    assert pdf.contains("not yet available") && pdf.contains("Milestone 4")
+    let drm = core.LoadError.DrmProtected { reason: "locked by ACME" }.message()
+    assert drm.contains("DRM-protected") && drm.contains("not supported") && drm.contains("locked by ACME")
+    assert core.LoadError.MalformedEpub { reason: "why" }.message().contains("why")
+    assert core.LoadError.UnsupportedFormat { hint: "why" }.message().contains("why")
+}
+
+test "content_book_id is the SHA-256 of the exact bytes" {
+    assert core.content_book_id("abc") == "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert core.content_book_id(b"") == "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let raw = "\u{FEFF}Hello.\r\n"
+    let a = core.load_txt_bytes(raw, "A")?
+    let b = core.load_txt_bytes(raw, "B")?
+    assert a.id == core.content_book_id(raw) && a.id == b.id
+    assert a.id != core.load_txt_bytes("Hello.\n", "A")?.id
+    let e = epub_body("<p>One.</p>")?
+    assert core.load_epub_bytes(e, "x")?.id == core.content_book_id(e)
+}
+
+// --- text ---
+
+test "plain text splits into clean paragraphs" {
+    let book = txt("  First line\nof   the\tfirst. \n\n\n \t \nSecond one.\n")?
+    assert book.title == "Fallback" && book.author == ""
+    assert titles(book) == "Fallback"
+    assert paras(book, 0) == "First line of the first.|Second one."
+    assert core.load_txt_bytes("x", "  ")?.title == "Untitled"
+}
+
+test "BOM, CRLF and CR line endings are normalized" {
+    let book = txt("\u{FEFF}# Tide\r\n\r\nOne\r\ntwo.\r\rThree.\r\n\r\nFour é.")?
+    assert book.title == "Tide"
+    assert paras(book, 0) == "One two.|Three.|Four é."
+}
+
+test "Markdown headings start chapters" {
+    let book = txt("# The Tide\n\n## One\nText right after.\n\nMore.\n## Two ##\n\nLast.\n\n### Deeper\n\nEnd.\n\n## Empty\n\n")?
+    assert book.title == "The Tide"
+    assert titles(book) == "One|Two"
+    assert paras(book, 0) == "Text right after.|More."
+    assert paras(book, 1) == "Last.|Deeper|End."
+
+    let intro = txt("# The Tide\n\nA preface.\n\n# One\n\nText.")?
+    assert intro.title == "The Tide" && titles(intro) == "The Tide|One"
+}
+
+test "a Markdown chapter heading is not taken for the book title" {
+    let book = txt("# Chapter 1\n\nText.\n\n# Chapter 2\n\nMore.")?
+    assert book.title == "Fallback" && titles(book) == "Chapter 1|Chapter 2"
+}
+
+test "hashes that are not headings stay in the text" {
+    let book = txt("#hashtag one\n\n```\n# comment\n```\n\nEnd.")?
+    assert titles(book) == "Fallback"
+    assert paras(book, 0) == "#hashtag one|``` # comment ```|End."
+}
+
+test "classic chapter headings start chapters" {
+    let book = txt("Front.\n\nPrologue\n\nP.\n\nPART ONE\n\nChapter 1\n\nA.\n\nCHAPTER II. The Sea\n\nB.\n\nChapter Three: Home\n\nC.\n\nPart 4 The End\n\nD.\n\nChapter Twenty-One\n\nE.\n\nPART THE LAST\n\nF.\n\nEPILOGUE\n\nG.")?
+    assert titles(book) == "Fallback|Prologue|Chapter 1|CHAPTER II. The Sea|Chapter Three: Home|Part 4 The End|Chapter Twenty-One|PART THE LAST|EPILOGUE"
+    assert paras(book, 2) == "A." && paras(book, 8) == "G."
+}
+
+test "a chapter title may be on the line below the number" {
+    let book = txt("CHAPTER I.\nDown the Rabbit-Hole\n\nA.\n\nChapter 2\nThe Pool\n\nB.\n\nChapter 3\nIt rained.\n\nPart 4\nof it\n\nCHAPTER I. One\nCHAPTER II. Two")?
+    assert titles(book) == "CHAPTER I. Down the Rabbit-Hole|Chapter 2 The Pool"
+    assert paras(book, 0) == "A."
+    assert paras(book, 1) == "B.|Chapter 3 It rained.|Part 4 of it|CHAPTER I. One CHAPTER II. Two"
+}
+
+test "prose that begins like a heading stays prose" {
+    let prose = "Part of me wanted to leave.|Part one of the plan had failed.|Chapter after chapter, he read on.|Part I played badly.|Prologue to a disaster|Chapter 1 and then more lines"
+    let book = txt("${prose.replace("|", "\n\n")}\n\nChapter 2\nis in a paragraph.")?
+    assert book.chapters.len() == 1
+    assert paras(book, 0) == "$prose|Chapter 2 is in a paragraph."
+}
+
+test "text without paragraphs is empty input" {
+    for s in ["", " \r\n\t\n ", "\u{FEFF}", "# Title only\n\n## Chapter\n", "Chapter 1\n\nChapter 2", "\u{A0}\n\n\u{2003}"] {
+        assert load_error(s, "a.txt") == .Some(.EmptyInput)
+    }
+}
+
+test "invalid UTF-8 is refused" {
+    assert load_error(b"caf\xE9 au lait", "a.txt") == .Some(.InvalidUtf8)
+    assert load_error(b"\xEF\xBB\xBFok \xED\xA0\x80", "a.md") == .Some(.InvalidUtf8)
+}
+
+// --- EPUB structure ---
+
+test "EPUB metadata, spine order and relative paths" {
+    let manifest = std.text.join([
+        item("two", "Text/Chapter%202.xhtml", XHTML),
+        item("one", "../Shared/./x/../Chapter%201.xhtml#start", XHTML),
+        item("notes", "notes.xhtml", XHTML),
+        item("pic", "cover.svg", "image/svg+xml"),
+        item("three", "Text/50%.html", "text/html"),
+    ], "")
+    let spine = "<itemref idref=\"pic\"/><itemref idref=\"one\"/><itemref idref=\"notes\" linear=\"no\"/><itemref idref=\"two\" linear=\"yes\"/><itemref idref=\"three\"/><itemref idref=\"one\"/>"
+    let files = [
+        File { path: "META-INF/container.xml", text: CONTAINER.clone() },
+        File { path: "OEBPS/content.opf", text: package(manifest, spine) },
+        File { path: "OEBPS/Text/Chapter 2.xhtml", text: page("<h1>Two</h1><p>B.</p>") },
+        File { path: "Shared/Chapter 1.xhtml", text: page("<h1>One</h1><p>A.</p>") },
+        File { path: "OEBPS/notes.xhtml", text: page("<p>Notes.</p>") },
+        File { path: "OEBPS/Text/50%.html", text: "<html><body><H2>Three</H2><p>C<br>D<p>E</body></html>" },
+    ]
+    for method in [zip.Method.Stored, zip.Method.Deflated] {
+        let raw = zip_of(files, method)?
+        let (book, format) = core.load_book_bytes(raw, "ignored.epub")?
+        assert format == .Epub && book.id == core.content_book_id(raw)
+        assert book.title == "The & Book" && book.author == "Ann Author, Bob Écrivain"
+        assert titles(book) == "One|Two|Three"
+        assert paras(book, 0) == "A." && paras(book, 1) == "B." && paras(book, 2) == "C|D|E"
+    }
+}
+
+test "a spine with only auxiliary documents is still readable" {
+    let raw = epub_opf(item("a", "c1.xhtml", XHTML), "<itemref idref=\"a\" linear=\"no\"/>")?
+    assert paras(core.load_epub_bytes(raw, "x")?, 0) == "One."
+}
+
+test "a missing title falls back to the file name" {
+    let opf = "<package><metadata/><manifest>${item("a", "a.xhtml", XHTML)}</manifest><spine><itemref idref=\"a\"/></spine></package>"
+    let files = [
+        File { path: "META-INF/container.xml", text: "<container><rootfiles><rootfile full-path=\"book.opf\"/></rootfiles></container>" },
+        File { path: "book.opf", text: opf },
+        File { path: "a.xhtml", text: "<html><body><p>Hi.</p></body></html>" },
+    ]
+    let raw = zip_of(files, .Stored)?
+    let (book, _) = core.load_book_bytes(raw, "/home/me/the_long-night.EPUB")?
+    assert book.title == "the long night" && book.author == ""
+    assert titles(book) == "Chapter 1"
+    assert core.load_epub_bytes(raw, "")?.title == "Untitled"
+}
+
+test "UTF-16 chapters are read" {
+    let text = "<html><body><p>Zoë — ok</p></body></html>"
+    let raw: Vec<u8> = b"\xFF\xFE"
+    for u in std.utf16.utf8_to_utf16(text) {
+        raw.push(u.to_u8())
+        raw.push((u >> 8).to_u8())
+    }
+    let a = zip.Archive.from_bytes(epub_body("<p>x</p>")?)?
+    a.put("OEBPS/c1.xhtml", raw, .Deflated)?
+    assert paras(core.load_epub_bytes(a.to_bytes(), "x")?, 0) == "Zoë — ok"
+}
+
+// --- chapter text ---
+
+test "entities are decoded once" {
+    let body = "<p>Salt &amp; sea&mdash;&ldquo;caf&eacute;&rdquo; &#8217;tis &#x2014; &#X2014; &hellip;&copy;&trade; &lt;b&gt;</p><p>10&nbsp;km&nbsp; &nbsp;away</p><p>&amp;nbsp; &bogus; A&B; &;</p><p>&#147;old&#148; quotes, &#0; stays</p><p>AT&T &amp; co</p>"
+    let book = core.load_epub_bytes(epub_body(body)?, "x")?
+    assert book.chapters[0].paragraphs.len() == 5
+    let p = book.chapters[0].paragraphs
+    assert p[0] == "Salt & sea—“café” ’tis — — …©™ <b>"
+    assert p[1] == "10\u{A0}km away"
+    assert p[2] == "&nbsp; &bogus; A&B; &;"
+    assert p[3] == "“old” quotes, &#0; stays"
+    assert p[4] == "AT&T & co"
+}
+
+test "scripts, styles and the head never reach the text" {
+    let raw = "<html><head><title>From Head</title><style>p { color: red }</style><script>var a = 1;</script></head><body><script><![CDATA[ if (a < b) steal(); ]]></script><style>x</style><p>Seen<svg><title>pic</title><text>art</text></svg>.</p><noscript><p>enable js</p></noscript><script src=\"x.js\"/><p>After.</p><nav hidden=\"hidden\"><p>12</p></nav></body></html>"
+    let book = core.load_epub_bytes(epub_with([raw], [])?, "x")?
+    assert titles(book) == "From Head"
+    assert paras(book, 0) == "Seen.|After."
+}
+
+test "inline tags keep words whole and apart" {
+    let body = "<p>\n  The <em>quick</em>\n\t<span>br<b>ow</b>n</span> <a href=\"#n\">fox</a><sup>1</sup>, <i>日本語</i> naïve<!-- note --> 🦊 co&shy;op.\n</p><p><![CDATA[1 < 2 &amp; 3]]></p>"
+    let book = core.load_epub_bytes(epub_body(body)?, "x")?
+    assert paras(book, 0) == "The quick brown fox1, 日本語 naïve 🦊 coop.|1 < 2 &amp; 3"
+}
+
+test "block elements separate paragraphs" {
+    let body = "<section>Loose<p>A<br/>B</p><blockquote>C<div>D</div>E</blockquote><ul><li>F</li><li>G</li></ul><table><tr><td>H</td><td>I</td></tr><tr><td>J</td></tr></table><dl><dt>K</dt><dd>L</dd></dl><pre>M\n  N</pre><p> &nbsp; </p><p/><figure><img src=\"x\" alt=\"no\"/><figcaption>O</figcaption></figure></section>"
+    let book = core.load_epub_bytes(epub_body(body)?, "x")?
+    assert paras(book, 0) == "Loose|A|B|C|D|E|F|G|H I|J|K|L|M N|O"
+}
+
+test "chapter titles come from headings, then the head, then the number" {
+    let bare = "<html><body><p>No title.</p></body></html>"
+    let raw = epub_with([
+        page("<h1><img src=\"x\"/></h1><h2>Chapter 1<br/>The <em>Boy</em></h2><h3>Sub</h3><p>A.</p>"),
+        page("<p>Epigraph.</p><h3>Late</h3><p>B.</p>"),
+        page("<h4>Minor</h4><p>C.</p>"),
+        page("<img src=\"cover.jpg\"/>"),
+        page("<h1>Part One</h1>"),
+        bare,
+    ], [])?
+    let book = core.load_epub_bytes(raw, "x")?
+    assert titles(book) == "Chapter 1 The Boy|Late|Head Title|Part One|Chapter 5"
+    assert paras(book, 0) == "Sub|A."
+    assert paras(book, 1) == "Epigraph.|Late|B."
+    assert paras(book, 2) == "Minor|C."
+    assert paras(book, 3) == "Part One"
+}
+
+// --- damaged EPUBs ---
+
+test "corrupted ZIP bytes are malformed" {
+    let good = epub_body("<p>One.</p>")?
+    assert load_error(good, "b.epub") == .None
+    assert is_malformed(good.view_of()[..good.len() / 2])
+    assert is_malformed(good.view_of()[..good.len() - 5])
+    assert is_malformed(b"")
+    assert is_malformed("just text")
+    assert is_malformed(b"PK\x03\x04garbage that is no archive at all")
+
+    // Flip one byte of a stored chapter: the CRC no longer matches.
+    let stored = epub_opf(item("a", "c1.xhtml", XHTML), "<itemref idref=\"a\"/>")?
+    let at = std.bytes.rfind(stored, b"One.") ?? 0
+    assert at > 0
+    stored[at] = 'X'
+    assert is_malformed(stored)
+}
+
+test "every truncation of an EPUB fails cleanly" {
+    let good = epub_body("<p>One.</p>")?
+    for n in 0..good.len() { assert is_malformed(good.view_of()[..n]) }
+}
+
+test "missing or broken EPUB parts are malformed" {
+    assert refusal(zip_of([], .Stored)?, "b.epub").contains("META-INF/container.xml is missing")
+    for c in ["", "<container>", "<container/>", "not xml", "<container><rootfiles></container></rootfiles>"] {
+        assert is_malformed(zip_of([File { path: "META-INF/container.xml", text: c.clone() }], .Stored)?)
+    }
+    let no_opf = zip_of([File { path: "META-INF/container.xml", text: CONTAINER.clone() }], .Stored)?
+    assert refusal(no_opf, "b.epub").contains("OEBPS/content.opf is missing")
+    for opf in ["", "<package>", "<package><spine></package>", "<package/>", "<package><metadata a=1/></package>"] {
+        let raw = zip_of([
+            File { path: "META-INF/container.xml", text: CONTAINER.clone() },
+            File { path: "OEBPS/content.opf", text: opf.clone() },
+        ], .Stored)?
+        assert is_malformed(raw)
+    }
+}
+
+test "broken chapters are malformed, but a bare br is not" {
+    for c in ["", "<html><body><p>cut off", "<html><body><p>x</b></p></body></html>", "<html><body><p>a < b</p></body></html>", "<html><p>x</p></html>tail"] {
+        assert is_malformed(epub_with([c.clone()], [])?)
+    }
+    assert paras(core.load_epub_bytes(epub_body("<p>a<br>b</p><hr>")?, "x")?, 0) == "a|b"
+}
+
+test "endless nesting is refused" {
+    assert is_malformed(epub_body("<b>".repeat(100000))?)
+}
+
+test "paths outside the archive are refused" {
+    for href in ["../../etc/passwd", "%2e%2e/%2E%2E/etc/passwd", "..%2F..%2Fetc%2Fpasswd", "a/../../../c1.xhtml"] {
+        let raw = epub_opf(item("a", href, XHTML), "<itemref idref=\"a\"/>")?
+        assert refusal(raw, "b.epub").contains("points outside the archive")
+    }
+    let container = CONTAINER.replace("OEBPS/content.opf", "../content.opf")
+    assert refusal(zip_of([File { path: "META-INF/container.xml", text: container }], .Stored)?, "b.epub").contains("points outside the archive")
+    assert is_malformed(epub_opf(item("a", "c1%FF.xhtml", XHTML), "<itemref idref=\"a\"/>")?)
+}
+
+test "an EPUB without a readable spine is malformed" {
+    let one = item("a", "c1.xhtml", XHTML)
+    assert load_error(epub_opf(one, "<itemref idref=\"a\"/>")?, "b.epub") == .None
+    assert is_malformed(epub_opf(one, "")?)
+    assert is_malformed(epub_opf(one, "<itemref idref=\"nope\"/>")?)
+    assert is_malformed(epub_opf(item("a", "gone.xhtml", XHTML), "<itemref idref=\"a\"/>")?)
+    assert is_malformed(epub_opf(item("a", "c1.xhtml", "image/png"), "<itemref idref=\"a\"/>")?)
+    assert is_malformed(epub_body("<p> </p><div/>")?)
+}
+
+// --- DRM ---
+
+test "encrypted content is refused as DRM" {
+    for uri in ["OEBPS/c1.xhtml", "OEBPS/content.opf", "OEBPS/c1.xhtml#.ttf", "OEBPS/c1.xhtml?.ttf", ""] {
+        assert is_drm(epub_encrypted(encryption(IDPF, uri))?)
+        assert is_drm(epub_encrypted(encryption(AES, uri))?)
+    }
+    assert is_drm(epub_encrypted(encryption(AES, "OEBPS/font.ttf"))?)
+    assert is_drm(epub_encrypted(encryption("", "OEBPS/font.ttf"))?)
+    // One harmless font does not excuse the encrypted chapter next to it.
+    let font = encryption(IDPF, "OEBPS/font.ttf")
+    let chapter = encryption(AES, "OEBPS/c1.xhtml")
+    let from = chapter.find("<enc:EncryptedData>")?
+    let to = chapter.find("</encryption>")?
+    assert is_drm(epub_encrypted(font.replace("</encryption>", "${chapter[from..to]}</encryption>"))?)
+    let key = "<enc:EncryptedKey><enc:EncryptionMethod Algorithm=\"$IDPF\"/></enc:EncryptedKey></encryption>"
+    assert is_drm(epub_encrypted(font.replace("</encryption>", key))?)
+}
+
+test "an unreadable encryption.xml is refused as DRM" {
+    let cut = encryption(IDPF, "OEBPS/font.ttf").replace("</encryption>", "")
+    for x in ["", " ", "junk", "<encryption>", "<encryption/>", "<encryption></encryption>", "<other/>", cut] {
+        assert is_drm(epub_encrypted(x)?)
+    }
+    let no_method = "<encryption><EncryptedData><CipherData><CipherReference URI=\"a.ttf\"/></CipherData></EncryptedData></encryption>"
+    assert is_drm(epub_encrypted(no_method)?)
+}
+
+test "rights files are refused as DRM in any letter case" {
+    for path in ["META-INF/rights.xml", "meta-inf/RIGHTS.XML", "META-INF/lcp.lcpl", "META-INF/license.lcpl", "META-INF/Encryption.xml"] {
+        assert is_drm(epub_with([page("<p>One.</p>")], [File { path: path.clone(), text: "<rights/>" }])?)
+    }
+    assert load_error(epub_with([page("<p>One.</p>")], [File { path: "OEBPS/rights.xml", text: "<rights/>" }])?, "b.epub") == .None
+}
+
+test "encrypted ZIP entries are refused as DRM" {
+    let raw = epub_body("<p>One.</p>")?
+    let central = std.bytes.find(raw, 0, raw.len(), b"PK\x01\x02")
+    raw[6] = raw[6] | 1
+    raw[central + 8] = raw[central + 8] | 1
+    let want = core.LoadError.DrmProtected { reason: "ZIP archive has encrypted entries" }
+    assert load_error(raw, "b.epub") == .Some(want)
+}
+
+test "obfuscated fonts do not make a book DRM-protected" {
+    for uri in ["OEBPS/font.ttf", "OEBPS/Font%20Bold.OTF", "OEBPS/f.woff", "OEBPS/f.woff2"] {
+        for algorithm in [IDPF, ADOBE] {
+            let raw = epub_encrypted(encryption(algorithm, uri))?
+            assert load_error(raw, "b.epub") == .None
+            assert paras(core.load_epub_bytes(raw, "x")?, 0) == "One."
+        }
+    }
+}
+
+// --- format detection ---
+
+test "PDF files are refused by content and by name" {
+    for name in ["a.pdf", "a.txt", "a.epub", "a.docx", "a", ""] { assert is_pdf_refusal("%PDF-1.7\n...", name) }
+    for name in ["a.pdf", "A.PDF", "dir/x.y.Pdf"] {
+        assert is_pdf_refusal("plain text", name)
+        assert is_pdf_refusal(epub_body("<p>One.</p>")?, name)
+    }
+    assert refusal("%PDF-1.7", "a.txt").contains("Milestone 4")
+    assert (try core.load_txt_bytes("%PDF-1.7", "a")) is .Err(.PdfUnsupported)
+    assert (try core.load_epub_bytes("%PDF-1.7", "a")) is .Err(.PdfUnsupported)
+}
+
+test "the format follows the content, then the extension" {
+    let raw = epub_body("<p>One.</p>")?
+    for name in ["a.epub", "a.EPUB", "a.txt", "a", "a.zip.bak"] {
+        assert load(raw, name) is .Ok((_, .Epub))
+    }
+    for name in ["a.txt", "a.TXT", "a.md", "a.markdown", "a", "", "a.xyz"] {
+        assert load("Hello.", name) is .Ok((_, .Txt))
+    }
+}
+
+test "other formats are refused by extension or binary content" {
+    for name in ["a.mobi", "a.AZW3", "a.png", "a.html", "a.rtf"] {
+        assert load_error("Hello.", name) is .Some(.UnsupportedFormat { .. })
+    }
+    // A Word file is a ZIP archive too, but not a damaged EPUB.
+    assert load_error(zip_of([], .Stored)?, "a.docx") is .Some(.UnsupportedFormat { .. })
+    assert load_error(b"MZ\x00\x01 binary", "a.txt") is .Some(.UnsupportedFormat { .. })
+}
+
+test "titles are made from file names" {
+    let cases = [
+        ("/books/moby-dick.txt", "moby dick"),
+        ("C:\\Books\\The_Old_Sea.md", "The Old Sea"),
+        ("Melville - Moby-Dick.txt", "Melville - Moby-Dick"),
+        ("Vol. 2", "Vol. 2"),
+        ("notes.v1.txt", "notes.v1"),
+        ("__--.txt", "Untitled"),
+        (".txt", "Untitled"),
+        ("dir/", "Untitled"),
+        ("", "Untitled"),
+    ]
+    for c in cases {
+        let (book, _) = core.load_book_bytes("Text.", c.0)?
+        assert book.title == c.1
+    }
+}
+
+// --- spoilers ---
+
+priv fn assert_no_sentinel(ctx: core.SpoilerContext) {
+    assert !ctx.allowed_excerpt.contains("SPOILER")
+    assert !ctx.selected_text.contains("SPOILER")
+    assert !ctx.chapter_title.contains("SPOILER")
+    assert !ctx.horizon_note.contains("SPOILER")
+    assert !ctx.book_title.contains("SPOILER")
+}
+
+/// Every position up to the start of the sentinel paragraph (chapter 1, paragraph 1)
+/// keeps the sentinels after it out, whatever is selected and however much is allowed.
+priv fn assert_spoiler_safe(book: core.Book) {
+    assert book.chapters.len() == 3
+    assert book.chapters[1].paragraphs[1].contains(SENTINEL) && book.chapters[2].title.contains(SENTINEL)
+    for chapter in 0u32..2u32 {
+        for para in 0u32..2u32 {
+            let len = book.chapters[chapter.to_u64()].paragraphs[para.to_u64()].len()
+            let last = if chapter == 1 && para == 1 { 0 } else { len }
+            for off in 0..last + 1 {
+                let h = core.ReadingHorizon.at(book, core.ReadingPos { chapter, para, byte_offset: off })
+                assert h.is_valid(book)
+                assert_no_sentinel(core.build_spoiler_safe_context(book, h, .None, 100000))
+                for c in 0u32..3u32 {
+                    let sel = core.TextSelection { chapter: c, para: 1, start: 0, end: 1000 }
+                    assert_no_sentinel(core.build_spoiler_safe_context(book, h, .Some(sel), 40))
+                }
+            }
+        }
+    }
+    let read = core.ReadingHorizon.at(book, core.ReadingPos { chapter: 1, para: 1 })
+    let ctx = core.build_spoiler_safe_context(book, read, .None, 100000)
+    assert ctx.allowed_excerpt == "Früh one.\n\nTwo.\n\nThree — known."
+    assert ctx.chapter_title == "Middle"
+}
+
+test "a parsed text book never leaks unread text" {
+    let text = "# T\n\n## Start\n\nFrüh one.\n\nTwo.\n\n## Middle\n\nThree — known.\n\n$SENTINEL dies.\n\n## $SENTINEL\n\n$SENTINEL\n\n$SENTINEL"
+    let book = core.load_txt_bytes(text, "x")?
+    assert_spoiler_safe(book)
+    let h = core.ReadingHorizon.at(book, core.ReadingPos { chapter: 0, para: 1, byte_offset: 2 })
+    assert !h.is_valid(core.load_txt_bytes("$text ", "x")?)
+}
+
+test "a parsed EPUB never leaks unread text" {
+    let raw = epub_with([
+        page("<h1>Start</h1><p>Fr&uuml;h one.</p><p>Two.</p>"),
+        page("<h1>Middle</h1><p>Three &mdash; known.</p><p><b>$SENTINEL</b> dies.</p>"),
+        page("<h1>$SENTINEL</h1><p>$SENTINEL</p><p>$SENTINEL</p>"),
+    ], [])?
+    let book = core.load_epub_bytes(raw, "x")?
+    assert_spoiler_safe(book)
+    let h = core.ReadingHorizon.at(book, core.ReadingPos { chapter: 0, para: 1, byte_offset: 2 })
+    assert h.is_valid(core.load_epub_bytes(raw, "other title")?)
+}

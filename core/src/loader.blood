@@ -1,0 +1,179 @@
+namespace core
+
+/// A book file format the loaders can read.
+@derive(Copy, Eq)
+pub enum BookFormat {
+    Txt
+    Epub
+}
+
+/// Why a file could not be turned into a `Book`.
+@derive(Eq)
+pub enum LoadError {
+    EmptyInput
+    InvalidUtf8
+    PdfUnsupported
+    DrmProtected { reason: str }
+    MalformedEpub { reason: str }
+    UnsupportedFormat { hint: str }
+}
+
+/// The stable name stored next to a book: `"txt"` or `"epub"`.
+pub fn BookFormat.as_str(f: BookFormat) -> str {
+    match f {
+        .Txt => "txt"
+        .Epub => "epub"
+    }
+}
+
+/// The format for a stored name or file extension (without the dot), ignoring ASCII case.
+pub fn BookFormat.from_str(s: str) -> Option<BookFormat> {
+    match std.text.lower(s) {
+        "txt" | "md" | "markdown" => .Some(.Txt)
+        "epub" => .Some(.Epub)
+        _ => .None
+    }
+}
+
+/// A sentence that can be shown to the reader as is.
+pub fn LoadError.message(e: LoadError) -> str {
+    match e {
+        .EmptyInput => "This file has no readable text."
+        .InvalidUtf8 => "This text file is not valid UTF-8. Save it as UTF-8 and try again."
+        .PdfUnsupported => "PDF support is not yet available. It arrives in Milestone 4."
+        .DrmProtected { reason } => "Encrypted or DRM-protected EPUBs are not supported: $reason."
+        .MalformedEpub { reason } => "This EPUB is damaged or incomplete: $reason."
+        .UnsupportedFormat { hint } => "This file format is not supported: $hint."
+    }
+}
+
+/// The identity of a book file: `"sha256:"` and the lowercase hex digest of its exact bytes.
+pub fn content_book_id(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let id = "sha256:"
+    id.push(std.enc.hex_str(digest))
+    id
+}
+
+/// Loads a book of any supported format. The content decides where it can: a PDF is
+/// refused and a ZIP is read as an EPUB whatever the file is called.
+pub fn load_book_bytes(bytes: [u8], filename: str) -> (Book, BookFormat) fails { LoadError } {
+    let name = base_name(filename)
+    let (stem, ext) = split_extension(name)
+    if is_pdf(bytes) || ext == "pdf" { fail .PdfUnsupported }
+    if unsupported_extension(ext) {
+        fail .UnsupportedFormat { hint: ".$ext files cannot be opened; use a DRM-free EPUB, TXT or Markdown file" }
+    }
+    let title = title_from_stem(stem)
+    if ext == "epub" || is_zip(bytes) {
+        return (load_epub_bytes(bytes, title)?, .Epub)
+    }
+    if std.bytes.find_byte_opt(bytes, 0).is_some() {
+        fail .UnsupportedFormat { hint: "it contains binary data, not UTF-8 text" }
+    }
+    (load_txt_bytes(bytes, title)?, .Txt)
+}
+
+priv fn is_pdf(bytes: [u8]) -> bool { bytes.starts_with(b"%PDF-") }
+
+priv fn is_zip(bytes: [u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
+}
+
+/// Extensions of known formats that are neither text nor EPUB. Some of these are ZIP or
+/// text files inside, so they have to be refused by name.
+priv fn unsupported_extension(ext: str) -> bool {
+    match ext {
+        "mobi" | "azw" | "azw3" | "azw4" | "kfx" | "prc" | "pdb" | "lit" | "lrf" | "fb2" | "djvu" | "ibooks" | "acsm" => true
+        "cbz" | "cbr" | "cb7" | "cbt" => true
+        "doc" | "docx" | "odt" | "rtf" | "pages" | "xls" | "xlsx" | "ods" | "ppt" | "pptx" | "odp" => true
+        "htm" | "html" | "xhtml" | "xml" => true
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "svg" | "heic" | "avif" => true
+        "mp3" | "m4a" | "m4b" | "ogg" | "wav" | "flac" | "mp4" | "mkv" | "mov" | "webm" => true
+        "zip" | "gz" | "tgz" | "tar" | "bz2" | "xz" | "7z" | "rar" => true
+        "exe" | "dll" | "so" | "bin" | "iso" | "dmg" | "apk" | "jar" => true
+        _ => false
+    }
+}
+
+priv fn base_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { from = i + 1 }
+    }
+    path[from..].clone()
+}
+
+/// Splits `name` into its stem and lowercase extension. Only a short alphanumeric suffix
+/// with a letter in it is an extension, so "Vol. 2" and "Mr. Smith goes" stay whole.
+priv fn split_extension(name: str) -> (str, str) {
+    let whole = name.trim()
+    let dot = whole.rfind(".") ?? whole.len()
+    if dot + 1 >= whole.len() || whole.len() - dot > 9 { return (whole, "") }
+    let has_letter = false
+    for i in dot + 1..whole.len() {
+        let b = whole.byte(i)
+        if is_ascii_letter(b) { has_letter = true } else if !is_ascii_digit(b) { return (whole, "") }
+    }
+    if !has_letter { return (whole, "") }
+    let ext = std.text.lower(whole[dot + 1..])
+    let stem = whole[..dot].clone()
+    (stem, ext)
+}
+
+/// A readable title from a file name: underscores become spaces, and so do hyphens when
+/// they are the only separators ("moby-dick", but not "Melville - Moby-Dick").
+priv fn title_from_stem(stem: str) -> str {
+    let spaced = stem.replace("_", " ")
+    if !stem.contains(" ") { spaced = spaced.replace("-", " ") }
+    title_or_untitled(spaced)
+}
+
+priv fn title_or_untitled(title: str) -> str {
+    let t = clean_text(title)
+    if t.is_empty() { "Untitled" } else { t }
+}
+
+priv fn is_ascii_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// `bytes` without a leading UTF-8 byte order mark.
+priv fn without_bom(bytes: [u8]) -> [u8] from { bytes } {
+    if bytes.starts_with(b"\xEF\xBB\xBF") { bytes[3..] } else { bytes }
+}
+
+/// Trims `s` and turns every run of whitespace into one space. A single no-break space
+/// between words is kept, because it is there to stop a line break. Soft hyphens and
+/// stray byte order marks are invisible layout hints and are dropped.
+priv fn clean_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    // The pending whitespace run: 0 for none, otherwise the code point to write for it.
+    let gap: u32 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        let n = d.len
+        if c == 0xAD || c == 0xFEFF {
+            i += n
+            continue
+        }
+        if is_space_char(c) {
+            let keep = gap == 0 && (c == 0xA0 || c == 0x202F || c == 0x2007)
+            gap = if keep { c } else { 0x20 }
+        } else {
+            if gap != 0 && !out.is_empty() { let _ = out.push_scalar(gap) }
+            gap = 0
+            out.push_str_range(s, i, n)
+        }
+        i += n
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_space_char(c: std.text.Char) -> bool {
+    if c < 0x80 { return c == 0x20 || (c >= 9 && c <= 13) }
+    std.text.is_whitespace(c)
+}

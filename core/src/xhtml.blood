@@ -1,0 +1,395 @@
+namespace core
+
+/// How forgiving the XML walk is. EPUB metadata has to be well formed. Chapters are XHTML,
+/// where a bare `<br>` is let through, or real HTML, where end tags may be missing.
+@derive(Copy, Eq)
+priv enum Markup {
+    Xml
+    Xhtml
+    Html
+}
+
+/// The document is not well formed; `at` is the byte offset where that showed.
+@derive(Copy)
+priv struct BadXml { at: u64 }
+
+/// A token scanner that also checks that tags nest and that there is one root.
+priv struct XmlWalk {
+    scan: xml.Scanner
+    markup: Markup
+    /// Qualified names of the open elements.
+    open: Vec<str>
+    roots: u64
+}
+
+priv const MAX_XML_DEPTH: u64 = 1024
+
+priv fn xml_walk(data: [u8], markup: Markup) -> XmlWalk {
+    let scan = xml.Scanner.new()
+    scan.push(without_bom(data))
+    scan.finish()
+    XmlWalk { scan, markup, open: [], roots: 0 }
+}
+
+/// The next token, with `w.open` already updated for it. Void HTML elements always arrive
+/// as an `EmptyTag`, and end tags that close nothing do not arrive at all.
+priv fn xml_next(mut w: XmlWalk) -> Option<xml.Token> fails { BadXml } {
+    loop {
+        let at = w.scan.offset()
+        let step = w.scan.next() catch { _ => fail BadXml { at } }
+        let .Token(t) = step else {
+            if w.markup != .Html && (!w.open.is_empty() || w.roots != 1) { fail BadXml { at } }
+            return .None
+        }
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if w.open.is_empty() {
+                    w.roots += 1
+                    if w.roots > 1 && w.markup != .Html { fail BadXml { at } }
+                }
+                let name = tag_name(w, t)
+                if t.kind is .EmptyTag || (w.markup != .Xml && is_void_element(name)) {
+                    return .Some(xml.Token { kind: .EmptyTag, ..t })
+                }
+                if w.markup == .Html && closes_itself(name) && !w.open.is_empty() && w.open[w.open.len() - 1] == name {
+                    w.open.truncate(w.open.len() - 1)
+                }
+                if w.open.len() >= MAX_XML_DEPTH { fail BadXml { at } }
+                w.open.push(name)
+                return .Some(t)
+            }
+            .EndTag => {
+                let name = tag_name(w, t)
+                if w.markup != .Xml && is_void_element(name) { continue }
+                let depth = w.open.len()
+                if w.markup == .Html {
+                    while depth > 0 && w.open[depth - 1] != name { depth -= 1 }
+                    if depth == 0 { continue }
+                } else if depth == 0 || w.open[depth - 1] != name {
+                    fail BadXml { at }
+                }
+                w.open.truncate(depth - 1)
+                return .Some(t)
+            }
+            .Text | .Cdata => {
+                if w.open.is_empty() && w.markup != .Html && !std.bytes.trim_ascii(t.content(w.scan.buffer())).is_empty() {
+                    fail BadXml { at }
+                }
+                return .Some(t)
+            }
+            .Comment | .Pi | .Declaration => return .Some(t)
+        }
+    }
+}
+
+/// The name tags are matched by: exact in XML, lowercase in HTML.
+priv fn tag_name(w: XmlWalk, t: xml.Token) -> str {
+    let name = std.text.from_utf8_lossy(t.qualified(w.scan.buffer()))
+    if w.markup == .Html { std.text.lower(name) } else { name }
+}
+
+/// The element's name without its namespace prefix, in lowercase.
+priv fn local_name(t: xml.Token, buf: [u8]) -> str {
+    std.text.lower(std.text.from_utf8_lossy(t.local(buf)))
+}
+
+/// The decoded and trimmed value of the attribute with local name `name`, or `""`.
+priv fn attr_value(t: xml.Token, buf: [u8], name: str) -> str {
+    if t.attr(buf, name) is .Some(a) { decode_entities(a.raw_value(buf)).trim() } else { "" }
+}
+
+priv fn is_void_element(name: str) -> bool {
+    match name {
+        "br" | "hr" | "img" | "wbr" | "meta" | "link" | "input" | "col" | "area" | "base" | "embed" | "param" | "source" | "track" => true
+        _ => false
+    }
+}
+
+/// HTML elements whose end tag is implied by the next sibling of the same kind.
+priv fn closes_itself(name: str) -> bool {
+    match name {
+        "p" | "li" | "dt" | "dd" | "tr" | "td" | "th" => true
+        _ => false
+    }
+}
+
+/// The readable part of one content document.
+priv struct ChapterText {
+    /// The first `h1`, `h2` or `h3`, else the document's `<title>`, else `""`.
+    title: str
+    paragraphs: Vec<str>
+}
+
+/// What the walk over a chapter is collecting. The `_at` fields hold the depth outside the
+/// element they are about, so the element is over once the walk is back at that depth.
+priv struct ChapterReader {
+    text: std.bytes.Bytes
+    paragraphs: Vec<str>
+    heading: str
+    doc_title: str
+    skip_at: Option<u64>
+    head_at: Option<u64>
+    title_at: Option<u64>
+    heading_at: Option<u64>
+    /// Whether the open heading may become the chapter title.
+    ranks_as_title: bool
+}
+
+/// Extracts the paragraphs and title of an XHTML or HTML document. The heading used as the
+/// title is left out of the paragraphs when it comes first, since the reader shows it above
+/// them, but a page with nothing except a heading keeps it as its text.
+priv fn read_chapter(data: [u8], markup: Markup) -> ChapterText fails { BadXml } {
+    let w = xml_walk(data, markup)
+    let r = ChapterReader {
+        text: std.bytes.Bytes.new(), paragraphs: [], heading: "", doc_title: "",
+        skip_at: .None, head_at: .None, title_at: .None, heading_at: .None, ranks_as_title: false,
+    }
+    while xml_next(mut w)? is .Some(t) {
+        let buf = w.scan.buffer()
+        let depth = w.open.len()
+        match t.kind {
+            .StartTag => chapter_open(mut r, local_name(t, buf), t.attr(buf, "hidden").is_some(), .Some(depth - 1))
+            .EmptyTag => chapter_open(mut r, local_name(t, buf), false, .None)
+            .EndTag => chapter_close(mut r, local_name(t, buf), depth)
+            .Text => if collects_text(r) { push_decoded(mut r.text, t.content(buf)) }
+            .Cdata => if collects_text(r) { r.text.push_bytes(t.content(buf)) }
+            .Comment | .Pi | .Declaration => {}
+        }
+    }
+    end_text(mut r)
+    if r.paragraphs.is_empty() && !r.heading.is_empty() { r.paragraphs.push(r.heading.clone()) }
+    ChapterText { title: if r.heading.is_empty() { r.doc_title } else { r.heading }, paragraphs: r.paragraphs }
+}
+
+priv fn collects_text(r: ChapterReader) -> bool {
+    r.skip_at.is_none() && (r.head_at.is_none() || r.title_at.is_some())
+}
+
+/// `outside` is the depth around the element, or `.None` when it has no content.
+priv fn chapter_open(mut r: ChapterReader, name: str, hidden: bool, outside: Option<u64>) {
+    if r.skip_at.is_some() { return }
+    if hidden || is_skipped_element(name) {
+        r.skip_at = outside
+        return
+    }
+    if name == "body" { r.head_at = .None }
+    if r.head_at.is_some() {
+        if name == "title" {
+            r.text.clear()
+            r.title_at = outside
+        }
+        return
+    }
+    if name == "head" {
+        end_text(mut r)
+        r.head_at = outside
+        return
+    }
+    if r.heading_at.is_none() && is_heading_element(name) && outside.is_some() {
+        end_text(mut r)
+        r.heading_at = outside
+        r.ranks_as_title = name == "h1" || name == "h2" || name == "h3"
+        return
+    }
+    chapter_break(mut r, name)
+}
+
+priv fn chapter_close(mut r: ChapterReader, name: str, depth: u64) {
+    if r.skip_at is .Some(at) {
+        if depth <= at { r.skip_at = .None }
+        return
+    }
+    if r.head_at is .Some(head) {
+        if r.title_at is .Some(at) && depth <= at {
+            if r.doc_title.is_empty() { r.doc_title = take_text(mut r) }
+            r.title_at = .None
+        }
+        if depth <= head { r.head_at = .None }
+        return
+    }
+    if r.heading_at is .Some(at) && depth <= at {
+        end_heading(mut r)
+        return
+    }
+    chapter_break(mut r, name)
+}
+
+/// Ends the paragraph at a block element. Inside a heading a break is only a space, so
+/// that "Chapter 1<br/>The Boy" stays one title; cells of a table row are kept apart.
+priv fn chapter_break(mut r: ChapterReader, name: str) {
+    if name == "td" || name == "th" {
+        r.text.push_byte(' ')
+    } else if is_block_element(name) {
+        if r.heading_at.is_some() { r.text.push_byte(' ') } else { end_text(mut r) }
+    }
+}
+
+priv fn end_heading(mut r: ChapterReader) {
+    r.heading_at = .None
+    let text = take_text(mut r)
+    if text.is_empty() { return }
+    if r.ranks_as_title && r.heading.is_empty() {
+        r.heading = text.clone()
+        if r.paragraphs.is_empty() { return }
+    }
+    r.paragraphs.push(text)
+}
+
+priv fn end_text(mut r: ChapterReader) {
+    if r.heading_at.is_some() {
+        end_heading(mut r)
+        return
+    }
+    let text = take_text(mut r)
+    if !text.is_empty() { r.paragraphs.push(text) }
+}
+
+priv fn take_text(mut r: ChapterReader) -> str {
+    let raw = std.mem.replace(mut r.text, std.bytes.Bytes.new())
+    clean_text(raw.into_str_lossy())
+}
+
+priv fn is_skipped_element(name: str) -> bool {
+    match name {
+        "script" | "style" | "svg" | "noscript" | "template" => true
+        _ => false
+    }
+}
+
+priv fn is_heading_element(name: str) -> bool {
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => true
+        _ => false
+    }
+}
+
+priv fn is_block_element(name: str) -> bool {
+    match name {
+        "p" | "div" | "br" | "hr" | "li" | "ul" | "ol" | "dl" | "dt" | "dd" | "blockquote" | "pre" | "address" => true
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hgroup" | "body" | "section" | "article" | "aside" | "main" => true
+        "header" | "footer" | "nav" | "figure" | "figcaption" | "details" | "summary" | "center" => true
+        "table" | "caption" | "thead" | "tbody" | "tfoot" | "tr" => true
+        _ => false
+    }
+}
+
+/// `raw` with XML, HTML and numeric character references decoded, once: `&amp;nbsp;` is
+/// the text "&nbsp;". References that mean nothing stay as they are written.
+priv fn decode_entities(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    push_decoded(mut out, raw)
+    out.into_str_lossy()
+}
+
+/// Longest reference looked at, `&` and `;` included.
+priv const MAX_ENTITY_BYTES: u64 = 32
+
+priv fn push_decoded(mut out: std.bytes.Bytes, raw: [u8]) {
+    let i: u64 = 0
+    while i < raw.len() {
+        let amp = std.bytes.find_byte(raw, i, raw.len(), '&')
+        out.push_bytes(raw[i..amp])
+        if amp == raw.len() { return }
+        let limit = std.num.min(raw.len(), amp + MAX_ENTITY_BYTES)
+        let semi = std.bytes.find_byte(raw, amp, limit, ';')
+        if semi == limit {
+            out.push_byte('&')
+            i = amp + 1
+            continue
+        }
+        let code = entity_code(raw[amp + 1..semi])
+        if code != 0 {
+            let _ = out.push_scalar(code)
+            i = semi + 1
+        } else {
+            // One of XML's own five, or an unknown name that has to stay verbatim. Decode
+            // up to the next `&`, so that "a &b &amp;" does not lose its real reference.
+            let next = std.bytes.find_byte(raw, amp + 1, semi + 1, '&')
+            xml.decode_into(raw[amp..next], mut out)
+            i = next
+        }
+    }
+}
+
+/// The code point for the HTML or numeric reference between `&` and `;`, or 0.
+priv fn entity_code(name: [u8]) -> u32 {
+    if name.len() == 0 { return 0 }
+    if name[0] == '#' { return numeric_code(name[1..]) }
+    let key = std.text.from_utf8_lossy(name)
+    for i in 0..LATIN1_NAMES.len() {
+        if LATIN1_NAMES[i] == key { return 160 + i.to_u32() }
+    }
+    for i in 0..SYMBOL_NAMES.len() {
+        if SYMBOL_NAMES[i] == key { return SYMBOL_CODES[i] }
+    }
+    0
+}
+
+/// The code point for `8212` or `x2014`, or 0 when it is not a character. As in HTML,
+/// 128 to 159 mean Windows-1252, which old books use for quotes and dashes.
+priv fn numeric_code(digits: [u8]) -> u32 {
+    let hex = digits.len() > 0 && (digits[0] | 0x20) == 'x'
+    let from: u64 = if hex { 1 } else { 0 }
+    if from >= digits.len() { return 0 }
+    let base: u32 = if hex { 16 } else { 10 }
+    let v: u32 = 0
+    for i in from..digits.len() {
+        let d: u32 = if std.enc.hex_nibble(digits[i]) is .Some(x) { x.to_u32() } else { 255 }
+        if d >= base { return 0 }
+        v = v * base + d
+        if v > 0x10FFFF { return 0 }
+    }
+    if v >= 0x80 && v < 0xA0 { return WINDOWS_1252[(v - 0x80).to_u64()] }
+    let is_char = v == 9 || v == 10 || v == 13 || (v >= 0x20 && v < 0xD800) || (v >= 0xE000 && v != 0xFFFE && v != 0xFFFF)
+    if is_char { v } else { 0 }
+}
+
+priv const WINDOWS_1252: [u32; 32] = [
+    0x20ac, 0, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152,
+    0, 0x17d, 0, 0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161,
+    0x203a, 0x153, 0, 0x17e, 0x178,
+]
+
+/// HTML names for U+00A0 to U+00FF, in order.
+priv const LATIN1_NAMES: [str; 96] = [
+    "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf",
+    "laquo", "not", "shy", "reg", "macr", "deg", "plusmn", "sup2", "sup3", "acute", "micro", "para",
+    "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest", "Agrave",
+    "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute", "Ecirc",
+    "Euml", "Igrave", "Iacute", "Icirc", "Iuml", "ETH", "Ntilde", "Ograve", "Oacute", "Ocirc",
+    "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute", "THORN",
+    "szlig", "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil", "egrave",
+    "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml", "eth", "ntilde", "ograve",
+    "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave", "uacute", "ucirc", "uuml",
+    "yacute", "thorn", "yuml",
+]
+
+/// HTML names for characters past Latin-1; `SYMBOL_CODES` holds their code points.
+priv const SYMBOL_NAMES: [str; 152] = [
+    "OElig", "oelig", "Scaron", "scaron", "Yuml", "fnof", "circ", "tilde", "Alpha", "Beta", "Gamma",
+    "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa", "Lambda", "Mu", "Nu", "Xi",
+    "Omicron", "Pi", "Rho", "Sigma", "Tau", "Upsilon", "Phi", "Chi", "Psi", "Omega", "alpha",
+    "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu",
+    "nu", "xi", "omicron", "pi", "rho", "sigmaf", "sigma", "tau", "upsilon", "phi", "chi", "psi",
+    "omega", "thetasym", "upsih", "piv", "ensp", "emsp", "thinsp", "zwnj", "zwj", "lrm", "rlm",
+    "ndash", "mdash", "lsquo", "rsquo", "sbquo", "ldquo", "rdquo", "bdquo", "dagger", "Dagger",
+    "bull", "hellip", "permil", "prime", "Prime", "lsaquo", "rsaquo", "oline", "frasl", "euro",
+    "image", "weierp", "real", "trade", "alefsym", "larr", "uarr", "rarr", "darr", "harr", "crarr",
+    "lArr", "uArr", "rArr", "dArr", "hArr", "forall", "part", "exist", "empty", "nabla", "isin",
+    "notin", "ni", "prod", "sum", "minus", "lowast", "radic", "prop", "infin", "ang", "and", "or",
+    "cap", "cup", "int", "there4", "sim", "cong", "asymp", "ne", "equiv", "le", "ge", "sub", "sup",
+    "nsub", "sube", "supe", "oplus", "otimes", "perp", "sdot", "lceil", "rceil", "lfloor", "rfloor",
+    "lang", "rang", "loz", "spades", "clubs", "hearts", "diams",
+]
+
+priv const SYMBOL_CODES: [u32; 152] = [
+    338, 339, 352, 353, 376, 402, 710, 732, 913, 914, 915, 916, 917, 918, 919, 920, 921, 922, 923,
+    924, 925, 926, 927, 928, 929, 931, 932, 933, 934, 935, 936, 937, 945, 946, 947, 948, 949, 950,
+    951, 952, 953, 954, 955, 956, 957, 958, 959, 960, 961, 962, 963, 964, 965, 966, 967, 968, 969,
+    977, 978, 982, 8194, 8195, 8201, 8204, 8205, 8206, 8207, 8211, 8212, 8216, 8217, 8218, 8220,
+    8221, 8222, 8224, 8225, 8226, 8230, 8240, 8242, 8243, 8249, 8250, 8254, 8260, 8364, 8465, 8472,
+    8476, 8482, 8501, 8592, 8593, 8594, 8595, 8596, 8629, 8656, 8657, 8658, 8659, 8660, 8704, 8706,
+    8707, 8709, 8711, 8712, 8713, 8715, 8719, 8721, 8722, 8727, 8730, 8733, 8734, 8736, 8743, 8744,
+    8745, 8746, 8747, 8756, 8764, 8773, 8776, 8800, 8801, 8804, 8805, 8834, 8835, 8836, 8838, 8839,
+    8853, 8855, 8869, 8901, 8968, 8969, 8970, 8971, 9001, 9002, 9674, 9824, 9827, 9829, 9830,
+]
