@@ -1,0 +1,269 @@
+namespace desktop.tests
+
+priv fn temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let t = std.time.wall_ns()
+    let dir = "/tmp/read_read_desktop_${prefix}_$t"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn make_minimal_epub_bytes(title: str, author: str, chapter_title: str, p1: str, p2: str) -> Vec<u8> {
+    let arch = zip.Archive.new()
+    let container = """
+<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+"""
+    let opf = """
+<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>$title</dc:title>
+    <dc:creator>$author</dc:creator>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>
+"""
+    let ch1 = """
+<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>$chapter_title</title></head>
+  <body>
+    <h1>$chapter_title</h1>
+    <p>$p1</p>
+    <p>$p2</p>
+  </body>
+</html>
+"""
+    let _ = try arch.put("mimetype", std.bytes.of_str("application/epub+zip").view_of(), .Stored)
+    let _ = try arch.put("META-INF/container.xml", std.bytes.of_str(container).view_of(), .Deflated)
+    let _ = try arch.put("OEBPS/content.opf", std.bytes.of_str(opf).view_of(), .Deflated)
+    let _ = try arch.put("OEBPS/ch1.xhtml", std.bytes.of_str(ch1).view_of(), .Deflated)
+    arch.to_bytes()
+}
+
+test "parse_cli_args handles db flag, help, and book paths" {
+    let a = try desktop.parse_cli_args(["--db", "/tmp/lib.db", "book1.epub", "book2.txt"])
+    assert a.is_ok()
+    if a is .Ok(cli) {
+        assert cli.db_path == .Some("/tmp/lib.db")
+        assert cli.open_paths.len() == 2u64
+        assert cli.open_paths[0] == "book1.epub"
+        assert cli.open_paths[1] == "book2.txt"
+        assert !cli.show_help
+    }
+
+    let b = try desktop.parse_cli_args(["--db=/tmp/other.db", "--help"])
+    assert b.is_ok()
+    if b is .Ok(cli) {
+        assert cli.db_path == .Some("/tmp/other.db")
+        assert cli.show_help
+    }
+
+    assert (try desktop.parse_cli_args(["--db"])).is_err()
+    assert (try desktop.parse_cli_args(["--unknown"])).is_err()
+}
+
+test "desktop imports TXT, persists progress and chat, and restores on restart" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("txt_roundtrip")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let txt_path = "$dir/story.txt"
+        let db_path = "$dir/library.db"
+        let content = "# Starlight Harbor\n\nChapter 1\n\nFirst paragraph read.\n\nSecond paragraph ZZ_PARA_SECRET.\n\nChapter 2\n\nUnread chapter ZZ_CHAPTER_SECRET."
+        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str(content))
+
+        // Session 1: import via CLI arg, confirm horizon, ask AI, and persist.
+        let expected_id = core.content_book_id(std.bytes.of_str(content).view_of())
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [txt_path.clone()])
+            assert state.book.id == expected_id
+            assert state.book.title == "Starlight Harbor"
+            assert state.screen == .Reader
+
+            // Confirm paragraph 0 of chapter 0, then ask a question.
+            app_ui.on(mut state, .SelectStart { para: 0u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .InputChanged { value: "What happened?" }, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .Send, mut ui.Cmds.new<app_ui.Msg>())
+            assert state.history.len() == 1u64
+
+            // Browse to chapter 1 (must NOT move horizon) and flush to SQLite.
+            app_ui.on(mut state, .NextChapter, mut ui.Cmds.new<app_ui.Msg>())
+            let _ = session.step_effects(mut store, mut state)
+            let _ = session.flush_dirty(mut store, mut state)
+        }
+
+        // Session 2: reopen DB without CLI args and verify full state restoration.
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.book.id == expected_id
+            assert state.book.title == "Starlight Harbor"
+            assert state.chapter == 1u32
+            assert state.horizon.confirmed.chapter == 0u32
+            assert state.horizon.confirmed.para == 0u32
+            assert state.horizon.is_valid(state.book)
+            assert state.history.len() == 1u64
+            assert state.history[0].question == "What happened?"
+            assert !state.history[0].answer.contains("ZZ_PARA_SECRET")
+            assert !state.history[0].answer.contains("ZZ_CHAPTER_SECRET")
+        }
+    }
+}
+
+test "desktop file picker imports EPUB and handles unsupported platform cleanly" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("epub_picker")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let epub_path = "$dir/voyage.epub"
+        let epub_bytes = make_minimal_epub_bytes(
+            "The Glass Compass",
+            "Ada Voss",
+            "Departure",
+            "Morning fog curled over the pier.",
+            "SPOILER_SECRET_TOKEN in the hull.",
+        )
+        let _ = try std.sys.Fs.write(epub_path, epub_bytes)
+
+        let store = try { storage.Store.open_memory()? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+
+        // Simulate user clicking "Open book" and selecting the EPUB in the native picker.
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([epub_path.clone()]))
+        app_ui.on(mut state, .OpenLibrary, mut ui.Cmds.new<app_ui.Msg>())
+        app_ui.on(mut state, .RequestOpenBook, mut ui.Cmds.new<app_ui.Msg>())
+        assert state.pending_open_picker
+        let changed = session.step_effects(mut store, mut state)
+        assert changed
+        assert !state.pending_open_picker
+        assert state.book.title == "The Glass Compass"
+        assert state.book.author == "Ada Voss"
+        assert state.screen == .Reader
+
+        // Simulate unsupported platform file picker error -> clean notice, no crash.
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Unsupported))
+        app_ui.on(mut state, .RequestOpenBook, mut ui.Cmds.new<app_ui.Msg>())
+        let changed2 = session.step_effects(mut store, mut state)
+        assert changed2
+        assert state.status_notice.contains("not supported")
+    }
+}
+
+test "desktop cleanly rejects PDFs and resets horizon if book file changes on disk" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("pdf_and_changed")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let pdf_path = "$dir/manual.pdf"
+        let _ = try std.sys.Fs.write(pdf_path, std.bytes.of_str("%PDF-1.7\nhello"))
+
+        let store = try { storage.Store.open_memory()? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [pdf_path])
+        assert state.status_notice.contains("Milestone 4")
+
+        // Import a TXT file, confirm a horizon, then modify the file on disk before reopening.
+        let txt_path = "$dir/mutable.txt"
+        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("Original opening line.\n\nOriginal second line."))
+        assert session.import_file(mut store, mut state, txt_path).is_ok()
+        let old_id = state.book.id.clone()
+        app_ui.on(mut state, .SelectStart { para: 0u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
+        app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
+        let _ = session.flush_dirty(mut store, mut state)
+
+        // Overwrite the file on disk with different content.
+        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("Completely rewritten text.\n\nDifferent second line."))
+
+        // Re-hydrate from the same DB: horizon MUST be reset for safety!
+        let session2 = desktop.HostSession.new()
+        let state2 = session2.hydrate(mut store, [])
+        assert state2.book.id != old_id
+        assert (state2.horizon.confirmed == core.ReadingPos {})
+        assert state2.status_notice.contains("changed on disk")
+    }
+}
+
+test "desktop lazy-loads saved library books on switch and preserves per-book state" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("lazy_library")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let txt_path = "$dir/alpha.txt"
+        let epub_path = "$dir/beta.epub"
+        let db_path = "$dir/library.db"
+        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("# Alpha Book\n\nAlpha para 1.\n\nAlpha para 2."))
+        let epub_bytes = make_minimal_epub_bytes(
+            "Beta Book",
+            "B. Author",
+            "Beta Ch 1",
+            "Beta para 1.",
+            "Beta para 2.",
+        )
+        let _ = try std.sys.Fs.write(epub_path, epub_bytes)
+
+        let alpha_id = core.content_book_id(std.bytes.of_str("# Alpha Book\n\nAlpha para 1.\n\nAlpha para 2.").view_of())
+        let beta_id = core.content_book_id(epub_bytes.view_of())
+
+        // Session 1: import Alpha, confirm para 0 & ask; then import Beta, confirm para 1 & ask.
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert session.import_file(mut store, mut state, txt_path).is_ok()
+            app_ui.on(mut state, .SelectStart { para: 0u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .Recap, mut ui.Cmds.new<app_ui.Msg>())
+            let _ = session.step_effects(mut store, mut state)
+
+            assert session.import_file(mut store, mut state, epub_path).is_ok()
+            app_ui.on(mut state, .SelectStart { para: 1u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .InputChanged { value: "About Beta?" }, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .Send, mut ui.Cmds.new<app_ui.Msg>())
+            let _ = session.step_effects(mut store, mut state)
+            let _ = session.flush_dirty(mut store, mut state)
+        }
+
+        // Session 2: hydrate restores one book and leaves the other lazy in library; switching loads it.
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            let other_id = if state.book.id == beta_id { alpha_id.clone() } else { beta_id.clone() }
+            let other_ix: Option<u64> = .None
+            for i in 0..state.library.len() {
+                if state.library[i].id == other_id {
+                    assert state.library[i].loaded_book.is_none()
+                    other_ix = .Some(i)
+                }
+            }
+            let .Some(ix) = other_ix else { assert false; return }
+
+            app_ui.on(mut state, .OpenLibrary, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .SelectBook { index: ix }, mut ui.Cmds.new<app_ui.Msg>())
+            assert state.pending_load_book_id == .Some(other_id.clone())
+            assert session.step_effects(mut store, mut state)
+            assert state.book.id == other_id
+            assert state.screen == .Reader
+            assert state.horizon.is_valid(state.book)
+            assert state.history.len() == 1u64
+        }
+    }
+}
