@@ -13,6 +13,17 @@ priv struct TxtBuilder {
     block: std.bytes.Bytes
     block_lines: u64
     block_fenced: bool
+    headings: Vec<TxtHeading>
+}
+
+/// A heading for the table of contents, at the place its text starts.
+priv struct TxtHeading {
+    title: str
+    /// 1 for `#` and parts, 2 for `##` and chapters, 3 for `###`.
+    level: u64
+    kind: TocKind
+    chapter: u64
+    para: u64
 }
 
 /// Loads plain text or Markdown. Chapters start at `# ` and `## ` headings and at
@@ -23,7 +34,7 @@ pub fn load_txt_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadErro
     if bytes.len() > MAX_BOOK_FILE_BYTES { fail .FileTooLarge { limit_bytes: MAX_BOOK_FILE_BYTES } }
     let text = std.bytes.to_str(without_bom(bytes)) catch { std.Malformed { .. } => fail .InvalidUtf8 }
     if text.len() > MAX_TEXT_BYTES { fail .FileTooLarge { limit_bytes: MAX_TEXT_BYTES } }
-    let b = TxtBuilder { chapters: [], title: "", paragraphs: [], block: std.bytes.Bytes.new(), block_lines: 0, block_fenced: false }
+    let b = TxtBuilder { chapters: [], title: "", paragraphs: [], block: std.bytes.Bytes.new(), block_lines: 0, block_fenced: false, headings: [] }
     let book_title = ""
     let started = false
     let in_fence = false
@@ -51,10 +62,14 @@ pub fn load_txt_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadErro
             let heading = markdown_heading(line, level)
             if heading.is_empty() { continue }
             if level > 2 {
+                if level == 3 { note_heading(mut b, heading, level, markdown_kind(heading, level)) }
                 b.paragraphs.push(heading)
             } else {
-                if !started && level == 1 && !is_chapter_heading(heading) { book_title = heading.clone() }
-                start_chapter(mut b, move heading)
+                // The book's own title is not listed, or everything would nest under it.
+                let is_title = !started && level == 1 && !is_chapter_heading(heading)
+                if is_title { book_title = heading.clone() }
+                start_chapter(mut b, heading.clone())
+                if !is_title { note_heading(mut b, heading, level, markdown_kind(heading, level)) }
             }
         }
         started = true
@@ -66,7 +81,52 @@ pub fn load_txt_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadErro
     for ch in mut b.chapters {
         if ch.title.is_empty() { ch.title = book_title.clone() }
     }
-    Book { id: content_book_id(bytes), title: book_title, author: "", chapters: b.chapters }
+    let book = Book { id: content_book_id(bytes), title: book_title, author: "", chapters: b.chapters }
+    book.toc = txt_toc(book, b.headings)
+    book
+}
+
+/// Files a heading at the start of what comes next in the open chapter.
+priv fn note_heading(mut b: TxtBuilder, title: str, level: u64, kind: TocKind) {
+    b.headings.push(TxtHeading { title: title.clone(), level, kind, chapter: b.chapters.len(), para: b.paragraphs.len() })
+}
+
+priv fn is_part_heading(heading: str) -> bool {
+    let (word, _) = split_word(heading)
+    word.eq_ignore_ascii_case("part")
+}
+
+/// What a Markdown heading is. `##` counts as a section until `txt_toc` knows what it is in.
+priv fn markdown_kind(heading: str, level: u64) -> TocKind {
+    if is_chapter_heading(heading) { return if is_part_heading(heading) { .Part } else { .Chapter } }
+    if level == 1 { .Chapter } else { .Section }
+}
+
+/// The nested table of contents for `headings`, or the plain chapter list without any.
+priv fn txt_toc(book: Book, headings: Vec<TxtHeading>) -> Vec<TocEntry> {
+    if headings.is_empty() { return chapter_toc(book) }
+    let toc: Vec<TocEntry> = []
+    let levels: Vec<u64> = []
+    let scopes: Vec<TocScope> = []
+    // Text before the first chapter heading is a chapter without a heading of its own.
+    if headings[0].chapter > 0 || headings[0].level > 2 {
+        let kind = if book.chapters.len() > 1 { TocKind.Front } else { TocKind.Chapter }
+        toc.push(toc_start(book.chapters[0].title, 0, 0, next_depth(mut scopes, 2, true), kind))
+        levels.push(2)
+    }
+    for h in headings {
+        // A last heading with no text after it leads nowhere.
+        if h.chapter >= book.chapters.len() { continue }
+        toc.push(toc_start(h.title, h.chapter.to_u32(), h.para.to_u32(), next_depth(mut scopes, h.level, true), h.kind))
+        levels.push(h.level)
+    }
+    finish_toc(mut toc, book.chapters.len())
+    for i in 0..toc.len() {
+        if levels[i] != 2 || toc[i].kind != .Section { continue }
+        let parent = toc[i].parent
+        if parent == TOC_ROOT || toc[parent.to_u64()].kind == .Part { toc[i].kind = .Chapter }
+    }
+    toc
 }
 
 /// Closes the open paragraph, which may turn out to be a chapter heading.
@@ -83,7 +143,8 @@ priv fn end_block(mut b: TxtBuilder) {
         // Ignore repeated page running headers (e.g. "Chapter 1: ..." on every page
         // of PDF-extracted text) instead of splitting each page into a new chapter.
         if !b.title.is_empty() && text.eq_ignore_ascii_case(b.title) { return }
-        start_chapter(mut b, move text)
+        start_chapter(mut b, text.clone())
+        if is_part_heading(text) { note_heading(mut b, text, 1, .Part) } else { note_heading(mut b, text, 2, .Chapter) }
     } else {
         b.paragraphs.push(text)
     }

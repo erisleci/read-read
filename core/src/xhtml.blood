@@ -113,11 +113,42 @@ priv fn closes_itself(name: str) -> bool {
     }
 }
 
+/// The element's `epub:type`, a space-separated list, or `""`.
+priv fn epub_type(t: xml.Token, buf: [u8]) -> str {
+    if t.attr_qualified(buf, "epub:type") is .Some(a) { decode_entities(a.raw_value(buf)) } else { "" }
+}
+
+/// The role named by the first `epub:type` token that has one.
+priv fn kind_of_type(types: str) -> Option<TocKind> {
+    for word in types.split_whitespace() {
+        match std.text.lower(word) {
+            "part" => return .Some(.Part)
+            "chapter" => return .Some(.Chapter)
+            "frontmatter" | "preface" | "foreword" | "dedication" | "titlepage" | "copyright-page" | "toc" => return .Some(.Front)
+            "backmatter" | "appendix" | "index" | "glossary" | "colophon" | "bibliography" | "afterword" => return .Some(.Back)
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// A heading inside a chapter: `text` is paragraph `para` of it.
+pub struct XhtmlHeading {
+    level: u8
+    para: u32
+    text: str
+}
+
 /// The readable part of one content document.
 priv struct ChapterText {
     /// The first `h1`, `h2` or `h3`, else the document's `<title>`, else `""`.
     title: str
     paragraphs: Vec<str>
+    /// The paragraph each `id` (or `<a name>`) is in or, between paragraphs, comes before.
+    anchors: std.SecureMap<str, u32>
+    /// The `h1` to `h3` headings that are paragraphs, except those in asides and navs.
+    headings: Vec<XhtmlHeading>
+    kind: TocKind
 }
 
 /// What the walk over a chapter is collecting. The `_at` fields hold the depth outside the
@@ -131,26 +162,48 @@ priv struct ChapterReader {
     head_at: Option<u64>
     title_at: Option<u64>
     heading_at: Option<u64>
-    /// Whether the open heading may become the chapter title.
-    ranks_as_title: bool
+    /// 1 to 6 for the open heading. Levels up to 3 may become the chapter title.
+    heading_level: u8
+    headings: Vec<XhtmlHeading>
+    /// Set inside an `aside` or `nav`, whose headings are not part of the outline.
+    aside_at: Option<u64>
+    kind: Option<TocKind>
 }
 
 /// Extracts the paragraphs and title of an XHTML or HTML document. The heading used as the
 /// title is left out of the paragraphs when it comes first, since the reader shows it above
-/// them, but a page with nothing except a heading keeps it as its text.
-priv fn read_chapter(data: [u8], markup: Markup) -> ChapterText fails { BadXml } {
+/// them, but a page with nothing except a heading keeps it as its text. `key` is for the map
+/// of ids, which come from the file.
+priv fn read_chapter(data: [u8], markup: Markup, key: std.crypto.SipKey) -> ChapterText fails { BadXml } {
     let w = xml_walk(data, markup)
     let r = ChapterReader {
         text: std.bytes.Bytes.new(), paragraphs: [], heading: "", doc_title: "",
-        skip_at: .None, head_at: .None, title_at: .None, heading_at: .None, ranks_as_title: false,
+        skip_at: .None, head_at: .None, title_at: .None, heading_at: .None, heading_level: 0,
+        headings: [], aside_at: .None, kind: .None,
     }
+    let anchors = std.SecureMap.with_key<str, u32>(key)
     while xml_next(mut w)? is .Some(t) {
         let buf = w.scan.buffer()
         let depth = w.open.len()
         match t.kind {
-            .StartTag => chapter_open(mut r, local_name(t, buf), t.attr(buf, "hidden").is_some(), .Some(depth - 1))
-            .EmptyTag => chapter_open(mut r, local_name(t, buf), false, .None)
-            .EndTag => chapter_close(mut r, local_name(t, buf), depth)
+            .StartTag | .EmptyTag => {
+                let name = local_name(t, buf)
+                let starts = t.kind is .StartTag
+                chapter_open(mut r, name, starts && t.attr(buf, "hidden").is_some(), if starts { .Some(depth - 1) } else { .None })
+                // The element's own text is still to come, so what ended before it is filed.
+                if r.head_at.is_none() {
+                    note_anchor(mut anchors, attr_value(t, buf, "id"), r.paragraphs.len())
+                    if name == "a" { note_anchor(mut anchors, attr_value(t, buf, "name"), r.paragraphs.len()) }
+                    // Past the first paragraph a type is about a section, not the document.
+                    if r.kind.is_none() && r.paragraphs.is_empty() && (name == "body" || name == "section" || name == "div") {
+                        r.kind = kind_of_type(epub_type(t, buf))
+                    }
+                }
+            }
+            .EndTag => {
+                chapter_close(mut r, local_name(t, buf), depth)
+                if r.aside_at is .Some(at) && depth <= at { r.aside_at = .None }
+            }
             .Text => if collects_text(r) { push_decoded(mut r.text, t.content(buf)) }
             .Cdata => if collects_text(r) { r.text.push_bytes(t.content(buf)) }
             .Comment | .Pi | .Declaration => {}
@@ -158,7 +211,20 @@ priv fn read_chapter(data: [u8], markup: Markup) -> ChapterText fails { BadXml }
     }
     end_text(mut r)
     if r.paragraphs.is_empty() && !r.heading.is_empty() { r.paragraphs.push(r.heading.clone()) }
-    ChapterText { title: if r.heading.is_empty() { r.doc_title } else { r.heading }, paragraphs: r.paragraphs }
+    let count = r.paragraphs.len()
+    let places = anchors.values_view_mut()
+    for para in mut places {
+        if para.to_u64() >= count { para = if count == 0 { 0 } else { (count - 1).to_u32() } }
+    }
+    ChapterText {
+        title: if r.heading.is_empty() { r.doc_title } else { r.heading }, paragraphs: r.paragraphs,
+        anchors, headings: r.headings, kind: r.kind ?? .Section,
+    }
+}
+
+/// Records where `id` is. The first of several elements with one id counts.
+priv fn note_anchor(mut anchors: std.SecureMap<str, u32>, id: str, para: u64) {
+    if !id.is_empty() && !anchors.contains(id) { anchors.insert(id.clone(), para.to_u32()) }
 }
 
 priv fn collects_text(r: ChapterReader) -> bool {
@@ -188,9 +254,10 @@ priv fn chapter_open(mut r: ChapterReader, name: str, hidden: bool, outside: Opt
     if r.heading_at.is_none() && is_heading_element(name) && outside.is_some() {
         end_text(mut r)
         r.heading_at = outside
-        r.ranks_as_title = name == "h1" || name == "h2" || name == "h3"
+        r.heading_level = name.byte(1) - '0'
         return
     }
+    if r.aside_at.is_none() && (name == "aside" || name == "nav") { r.aside_at = outside }
     chapter_break(mut r, name)
 }
 
@@ -230,9 +297,12 @@ priv fn end_heading(mut r: ChapterReader) {
     if text.is_empty() { return }
     // Only promote a heading before the first readable paragraph: a later heading
     // could spoil unread text if lifted into `chapter.title`.
-    if r.ranks_as_title && r.heading.is_empty() && r.paragraphs.is_empty() {
+    if r.heading_level <= 3 && r.heading.is_empty() && r.paragraphs.is_empty() {
         r.heading = text.clone()
         return
+    }
+    if r.heading_level <= 3 && r.aside_at.is_none() {
+        r.headings.push(XhtmlHeading { level: r.heading_level, para: r.paragraphs.len().to_u32(), text: text.clone() })
     }
     r.paragraphs.push(text)
 }

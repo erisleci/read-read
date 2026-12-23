@@ -1,0 +1,327 @@
+namespace core.toc_tests
+
+priv const SENTINEL: str = "SPOILER_SENTINEL_TOC"
+
+priv const XHTML: str = "application/xhtml+xml"
+
+priv const NCX: str = "application/x-dtbncx+xml"
+
+// --- helpers ---
+
+priv struct File {
+    path: str
+    text: str
+}
+
+priv fn page(body: str) -> str {
+    "<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>T</title></head><body>$body</body></html>"
+}
+
+/// An EPUB whose spine is `chapters` as OEBPS/Text/c1.xhtml and so on. `manifest` is added to
+/// theirs, `spine_attrs` goes on the spine element and `extra` files are relative to OEBPS.
+priv fn epub(chapters: [str], manifest: str, spine_attrs: str, extra: [File]) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    a.put("META-INF/container.xml", "<container><rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>", .Stored)?
+    let items = manifest.clone()
+    let refs = ""
+    for i in 0..chapters.len() {
+        let n = i + 1
+        items.push("<item id=\"c$n\" href=\"Text/c$n.xhtml\" media-type=\"$XHTML\"/>")
+        refs.push("<itemref idref=\"c$n\"/>")
+        a.put("OEBPS/Text/c$n.xhtml", chapters[i], .Stored)?
+    }
+    a.put("OEBPS/content.opf", "<package><metadata/><manifest>$items</manifest><spine$spine_attrs>$refs</spine></package>", .Stored)?
+    for f in extra { a.put("OEBPS/${f.path}", f.text, .Stored)? }
+    a.to_bytes()
+}
+
+priv const NAV_ITEM: str = "<item id=\"nav\" href=\"nav/toc.xhtml\" media-type=\"application/xhtml+xml\" properties=\"scripted nav\"/>"
+
+priv const NCX_ITEM: str = "<item id=\"ncx\" href=\"ncx/toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>"
+
+priv fn nav_file(list: str) -> File {
+    let landmarks = "<nav epub:type=\"landmarks\"><ol><li><a href=\"../Text/c1.xhtml\">Landmark</a></li></ol></nav>"
+    let pages = "<nav epub:type=\"page-list\"><ol><li><a href=\"../Text/c1.xhtml\">Page 1</a></li></ol></nav>"
+    File { path: "nav/toc.xhtml", text: page("$landmarks<nav epub:type=\"toc\" hidden=\"\"><h1>Contents</h1>$list</nav>$pages") }
+}
+
+priv fn ncx_file(points: str) -> File {
+    let pages = "<pageList><pageTarget><navLabel><text>1</text></navLabel><content src=\"../Text/c1.xhtml\"/></pageTarget></pageList>"
+    File { path: "ncx/toc.ncx", text: "<ncx><docTitle><text>Doc</text></docTitle><navMap>$points</navMap>$pages</ncx>" }
+}
+
+/// An NCX entry with `inside` nested in it.
+priv fn point(title: str, src: str, inside: str) -> str {
+    "<navPoint><navLabel><text>$title</text></navLabel><content src=\"$src\"/>$inside</navPoint>"
+}
+
+priv fn with_nav(chapters: [str], list: str) -> core.Book fails { zip.Error, core.LoadError } {
+    core.load_epub_bytes(epub(chapters, NAV_ITEM, "", [nav_file(list)])?, "x")?
+}
+
+priv fn with_ncx(chapters: [str], points: str) -> core.Book fails { zip.Error, core.LoadError } {
+    core.load_epub_bytes(epub(chapters, NCX_ITEM, " toc=\"ncx\"", [ncx_file(points)])?, "x")?
+}
+
+priv fn kind_letter(k: core.TocKind) -> str {
+    match k {
+        .Section => "s"
+        .Part => "P"
+        .Chapter => "C"
+        .Front => "F"
+        .Back => "B"
+    }
+}
+
+/// The entries as "depth kind title chapter.para-end_chapter.end_para", joined with "|".
+priv fn outline(book: core.Book) -> str {
+    let all: Vec<str> = []
+    for e in book.toc {
+        all.push("${e.depth}${kind_letter(e.kind)} ${e.title} ${e.chapter}.${e.para}-${e.end_chapter}.${e.end_para}")
+    }
+    std.text.join(all, "|")
+}
+
+/// Checks everything the reader relies on about any table of contents.
+priv fn assert_consistent(book: core.Book) {
+    let n = book.toc.len()
+    for i in 0..n {
+        let e = book.toc[i]
+        assert !e.title.is_empty() && e.title.len() <= 240 && e.depth < 16
+        assert e.chapter.to_u64() < book.chapters.len()
+        assert e.para.to_u64() < book.chapters[e.chapter.to_u64()].paragraphs.len()
+        let start = core.ReadingPos { chapter: e.chapter, para: e.para }
+        assert start.is_before(core.ReadingPos { chapter: e.end_chapter, para: e.end_para })
+        if e.parent == core.TOC_ROOT {
+            assert e.depth == 0
+        } else {
+            let p = book.toc[e.parent.to_u64()]
+            assert e.parent.to_u64() < i && i < p.subtree_end.to_u64() && p.depth + 1 == e.depth
+        }
+        let end = i + 1
+        while end < n && book.toc[end].depth > e.depth { end += 1 }
+        assert e.subtree_end.to_u64() == end
+        let next = end
+        while next < n && !start.is_before(core.ReadingPos { chapter: book.toc[next].chapter, para: book.toc[next].para }) { next += 1 }
+        if next < n {
+            assert e.end_chapter == book.toc[next].chapter && e.end_para == book.toc[next].para
+        } else {
+            assert e.end_chapter.to_u64() == book.chapters.len() && e.end_para == 0
+        }
+    }
+}
+
+priv fn assert_outline(book: core.Book, want: str) {
+    assert_consistent(book)
+    assert outline(book) == want
+}
+
+priv fn one() -> str { page("<h1>One</h1><p>A.</p><h2 id=\"s1\">First</h2><p>B.</p><h3 id=\"s2\">Deep</h3><p>C.</p>") }
+
+priv fn two() -> str { page("<h1>Two</h1><p>D.</p>") }
+
+/// What the chapters say without any navigation file.
+priv const HEADINGS_ONLY: str = "0C One 0.0-1.0|1s First 0.1-1.0|2s Deep 0.3-1.0|0C Two 1.0-2.0"
+
+// --- flat fallback ---
+
+test "chapter_toc lists every chapter with its extent" {
+    let book = core.sample_book()
+    assert_consistent(book)
+    assert book.toc.len() == 3 && book.toc[1].title == "The Harbourmaster's Ledger"
+    assert book.toc[1].chapter == 1 && book.toc[1].end_chapter == 2 && book.toc[1].subtree_end == 2
+    assert core.sample_book_observatory().toc.len() == 2
+    assert core.chapter_toc(core.Book { id: "", title: "", author: "", chapters: [] }).is_empty()
+}
+
+// --- nav and NCX ---
+
+test "an EPUB 3 nav nests by its lists and resolves against its own directory" {
+    let list = "<ol><li><a href=\"../Text/c1.xhtml\">One\n <b>&amp;</b> only</a><ol><li><a href=\"../Text/c1.xhtml#s1\">First</a><ol><li><a href=\"../Text/c1.xhtml#s2\">Deep</a></li></ol></li></ol></li><li><span>2.</span> <a href=\"../Text/c2.xhtml\">Two</a></li></ol>"
+    let book = with_nav([one(), two()], list)?
+    assert_outline(book, "0s One & only 0.0-1.0|1s First 0.1-1.0|2s Deep 0.3-1.0|0s 2. Two 1.0-2.0")
+    assert book.toc[0].parent == core.TOC_ROOT && book.toc[2].parent == 1 && book.toc[0].subtree_end == 3
+}
+
+test "an EPUB 2 NCX nests by its points" {
+    let points = "${point("One", "../Text/c1.xhtml", point("First", "../Text/c1.xhtml#s1", ""))}${point("Two &#8212; end", "../Text/c2.xhtml", "")}"
+    let want = "0s One 0.0-1.0|1s First 0.1-1.0|0s Two — end 1.0-2.0"
+    assert_outline(with_ncx([one(), two()], points)?, want)
+    // Without the spine's toc attribute, or with a wrong one, the media type finds the file.
+    for attrs in ["", " toc=\"gone\"", " toc=\"c1\""] {
+        let raw = epub([one(), two()], NCX_ITEM, attrs, [ncx_file(points)])?
+        assert_outline(core.load_epub_bytes(raw, "x")?, want)
+    }
+}
+
+test "the fuller source wins and takes missing top-level entries from the other" {
+    let list = "<ol><li><a href=\"../Text/c1.xhtml\">Nav One</a></li><li><a href=\"../Text/c2.xhtml\">Two</a></li><li><a href=\"../Text/c3.xhtml\">Three</a></li></ol>"
+    let points = "${point("One", "../Text/c1.xhtml", "${point("First", "../Text/c1.xhtml#s1", "")}${point("Deep", "../Text/c1.xhtml#s2", "")}")}${point("Three", "../Text/c3.xhtml", "")}"
+    let files = [nav_file(list), ncx_file(points)]
+    let raw = epub([one(), two(), page("<p>E.</p>")], "$NAV_ITEM$NCX_ITEM", " toc=\"ncx\"", files)?
+    assert_outline(core.load_epub_bytes(raw, "x")?, "0s One 0.0-1.0|1s First 0.1-0.3|1s Deep 0.3-1.0|0s Two 1.0-2.0|0s Three 2.0-3.0")
+
+    // Entries before and after everything else, and only top-level ones.
+    let few = point("Zero", "../Text/c1.xhtml", point("Hidden", "../Text/c1.xhtml#s1", ""))
+    let last = point("Last", "../Text/c3.xhtml", "")
+    let nested = "<ol><li><a href=\"../Text/c2.xhtml\">Two</a><ol><li><a href=\"../Text/c2.xhtml#x\">Two again</a></li><li><a href=\"../Text/c2.xhtml#y\">Thrice</a></li><li><a href=\"../Text/c2.xhtml#z\">Four</a></li></ol></li></ol>"
+    let both = epub([one(), page("<p>D.</p><p id=\"x\">E.</p><p id=\"y\">F.</p><p id=\"z\">G.</p>"), two()], "$NAV_ITEM$NCX_ITEM", "", [nav_file(nested), ncx_file("$few$last")])?
+    assert_outline(core.load_epub_bytes(both, "x")?, "0s Zero 0.0-1.0|0s Two 1.0-2.0|1s Two again 1.1-1.2|1s Thrice 1.2-1.3|1s Four 1.3-2.0|0s Last 2.0-3.0")
+}
+
+test "fragments find ids, wrappers, old anchors and percent-encoded names" {
+    let body = "<p id=\"p0\">A <span id=\"mid\">b</span>.</p><div id=\"wrap\"><div><h2>Boxed</h2></div></div><p>C.</p><a name=\"old\"></a><p>D.</p><p id=\"sec é 1\">E.</p><p id=\"dup\">F.</p><p id=\"dup\">G.</p><div id=\"end\"></div>"
+    let cases = [("p0", 0u32), ("mid", 0u32), ("wrap", 1u32), ("old", 3u32), ("sec%20%C3%A9%201", 4u32), ("sec é 1", 4u32), ("dup", 5u32), ("end", 6u32), ("nope", 0u32), ("", 0u32)]
+    for c in cases {
+        let nav = with_nav([page(body)], "<ol><li><a href=\"../Text/c1.xhtml#${c.0}\">X</a></li></ol>")?
+        let ncx = with_ncx([page(body)], point("X", "../Text/c1.xhtml#${c.0}", ""))?
+        assert nav.toc.len() == 1 && nav.toc[0].title == "X" && nav.toc[0].para == c.1
+        assert ncx.toc.len() == 1 && ncx.toc[0].title == "X" && ncx.toc[0].para == c.1
+    }
+}
+
+test "ids in the head are not places and a lifted title is the first paragraph" {
+    let doc = "<html><head id=\"h\"><title id=\"t\">T</title></head><body><h1 id=\"title\">One</h1><p>A.</p><p id=\"t\">B.</p></body></html>"
+    let book = with_nav([doc], "<ol><li><a href=\"../Text/c1.xhtml#title\">One</a><ol><li><a href=\"../Text/c1.xhtml#t\">B</a></li></ol></li></ol>")?
+    assert book.chapters[0].title == "One" && book.chapters[0].paragraphs.len() == 2
+    assert_outline(book, "0s One 0.0-1.0|1s B 0.1-1.0")
+}
+
+test "a label without a link starts at its first usable child" {
+    let list = "<ol><li><span>Group</span><ol><li><a href=\"gone.xhtml\">Gone</a></li><li><span>Inner</span><ol><li><a href=\"../Text/c2.xhtml\">Two</a></li></ol></li></ol></li><li><span>Nothing</span></li></ol>"
+    assert_outline(with_nav([one(), two()], list)?, "0s Group 1.0-2.0|1s Inner 1.0-2.0|2s Two 1.0-2.0")
+}
+
+test "entries that lead nowhere are dropped and their children move up" {
+    let list = "<ol><li><a href=\"../Text/c1.xhtml\">One</a></li><li><a href=\"gone.xhtml\">Gone</a><ol><li><a href=\"../Text/c2.xhtml\">Two</a></li></ol></li><li><a href=\"https://example.com/\">Web</a></li><li><a href=\"../../../etc/passwd\">Out</a></li><li><a href=\"../content.opf\">Opf</a></li><li><a href=\"../Text/c2.xhtml\"> </a></li></ol>"
+    assert_outline(with_nav([one(), two()], list)?, "0s One 0.0-1.0|0s Two 1.0-2.0")
+}
+
+test "links into documents without text lead to the next chapter" {
+    let blank = page("<section epub:type=\"part\"><img src=\"x.png\"/></section>")
+    let list = "<ol><li><a href=\"../Text/c1.xhtml#q\">Part I</a></li><li><a href=\"../Text/c2.xhtml\">One</a></li><li><a href=\"../Text/c3.xhtml\">Plate</a></li></ol>"
+    let book = with_nav([blank, one(), page("<img src=\"y.png\"/>")], list)?
+    assert book.chapters.len() == 1
+    assert_outline(book, "0P Part I 0.0-1.0|1s One 0.0-1.0|1s Plate 0.0-1.0")
+}
+
+test "a childless part adopts what follows up to the next part or the back matter" {
+    let part = page("<div epub:type=\"part\"><h1>Part</h1></div>")
+    let chapter = page("<section epub:type=\"bodymatter chapter\"><h1>C</h1><p>A.</p><p id=\"s\">B.</p></section>")
+    let docs = [page("<section epub:type=\"preface\"><p>P.</p></section>"), part.clone(), chapter.clone(), chapter.clone(), part, chapter.clone(), page("<section epub:type=\"index\"><p>I.</p></section>"), chapter]
+    let points = ""
+    let names = ["Preface", "Part I", "Ch 1", "Ch 2", "Part II", "Ch 3", "Index", "After"]
+    for i in 0..names.len() {
+        let href = "../Text/c${i + 1}.xhtml"
+        points.push(point(names[i], href, if i == 2 { point("Sec", "$href#s", "") } else { "" }))
+    }
+    let want = "0F Preface 0.0-1.0|0P Part I 1.0-4.0|1C Ch 1 2.0-3.0|2s Sec 2.1-3.0|1C Ch 2 3.0-4.0|0P Part II 4.0-6.0|1C Ch 3 5.0-6.0|0B Index 6.0-7.0|0C After 7.0-8.0"
+    assert_outline(with_ncx(docs, points)?, want)
+
+    // A part that already has children is left alone.
+    let list = "<ol><li epub:type=\"part\"><a href=\"../Text/c1.xhtml\">Part I</a><ol><li><a href=\"../Text/c1.xhtml#s1\">First</a></li></ol></li><li><a href=\"../Text/c2.xhtml\">Two</a></li></ol>"
+    assert_outline(with_nav([one(), two()], list)?, "0P Part I 0.0-1.0|1s First 0.1-1.0|0s Two 1.0-2.0")
+}
+
+test "a broken or empty navigation file never stops the book from loading" {
+    let good = "<nav epub:type=\"toc\"><ol><li><a href=\"../Text/c1.xhtml\">X</a>"
+    for text in ["", "junk", "<html>", page("<p>No nav.</p>"), page("<nav epub:type=\"toc\"></nav>"), page("<nav epub:type=\"toc\"><ol><li></li></ol></nav>"), "<html xmlns:epub=\"e\"><body>$good", page("<nav><ol><li><a href=\"../Text/c1.xhtml\">X</a></li></ol></nav>")] {
+        let raw = epub([one(), two()], NAV_ITEM, "", [File { path: "nav/toc.xhtml", text: text.clone() }])?
+        assert_outline(core.load_epub_bytes(raw, "x")?, HEADINGS_ONLY)
+    }
+    for text in ["", "junk", "<ncx>", "<ncx/>", "<ncx><navMap/></ncx>", "<ncx><navMap><navPoint></navMap></ncx>", "<ncx><navMap><navPoint/><navPoint><navLabel><text/></navLabel><content/></navPoint></navMap></ncx>", "<ncx><navMap><navPoint><navLabel><text>x<navMap/><navPoint></navPoint></text></navLabel></navPoint></navMap></ncx>"] {
+        let raw = epub([one(), two()], NCX_ITEM, " toc=\"ncx\"", [File { path: "ncx/toc.ncx", text: text.clone() }])?
+        assert_outline(core.load_epub_bytes(raw, "x")?, HEADINGS_ONLY)
+    }
+    // Listed in the manifest but missing from the archive, and not listed at all.
+    assert_outline(core.load_epub_bytes(epub([one(), two()], "$NAV_ITEM$NCX_ITEM", " toc=\"ncx\"", [])?, "x")?, HEADINGS_ONLY)
+    assert_outline(core.load_epub_bytes(epub([one(), two()], "", "", [])?, "x")?, HEADINGS_ONLY)
+
+    // A damaged nav leaves the NCX in charge.
+    let files = [File { path: "nav/toc.xhtml", text: "<html>" }, ncx_file(point("Only", "../Text/c2.xhtml", ""))]
+    assert_outline(core.load_epub_bytes(epub([one(), two()], "$NAV_ITEM$NCX_ITEM", "", files)?, "x")?, "0s Only 1.0-2.0")
+}
+
+test "headings in asides and navs are not listed" {
+    let doc = page("<h1>One</h1><p>A.</p><aside><h2>Box</h2><p>B.</p></aside><nav><h2>Links</h2></nav><h2>Real</h2><h4>Minor</h4><p>C.</p>")
+    let book = core.load_epub_bytes(epub([doc], "", "", [])?, "x")?
+    assert std.text.join(book.chapters[0].paragraphs, "|") == "A.|Box|B.|Links|Real|Minor|C."
+    assert_outline(book, "0C One 0.0-1.0|1s Real 0.4-1.0")
+}
+
+test "huge navigation files are cut to size" {
+    let deep = ""
+    for i in 0..40u64 { deep.push("<ol><li><a href=\"../Text/c1.xhtml\">D$i</a>") }
+    for _i in 0..40u64 { deep.push("</li></ol>") }
+    let nested = with_nav([one()], deep)?
+    assert nested.toc.len() == 40 && nested.toc[15].depth == 15 && nested.toc[39].depth == 15
+    assert_consistent(nested)
+
+    let long = with_nav([one()], "<ol><li><a href=\"../Text/c1.xhtml\">x${"é".repeat(500)}</a></li></ol>")?
+    assert long.toc[0].title == "x${"é".repeat(119)}"
+
+    let many = "<li><a href=\"../Text/c1.xhtml\">N</a></li>".repeat(10050)
+    assert with_nav([one()], "<ol>$many</ol>")?.toc.len() == 10000
+    assert with_ncx([one()], point("N", "../Text/c1.xhtml", "").repeat(10050))?.toc.len() == 10000
+}
+
+// --- text and Markdown ---
+
+priv fn txt(text: str) -> core.Book fails { core.LoadError } { core.load_txt_bytes(text, "Fallback")? }
+
+test "Markdown headings nest and the book title does not wrap them" {
+    let book = txt("# The Tide\n\n## One\n\nA.\n\n### Deep\n\nB.\n\n## Two\n\nC.\n\n## Empty\n")?
+    assert book.title == "The Tide" && book.chapters.len() == 2
+    assert_outline(book, "0C One 0.0-1.0|1s Deep 0.1-1.0|0C Two 1.0-2.0")
+
+    let intro = txt("# The Tide\n\nHello.\n\n### Note\n\nN.\n\n# Book\n\nA.\n\n## Scene\n\nB.")?
+    assert_outline(intro, "0F The Tide 0.0-1.0|1s Note 0.1-1.0|0C Book 1.0-3.0|1s Scene 2.0-3.0")
+
+    let parts = txt("# Part One\n\n## Dawn\n\nA.\n\n# Part Two\n\nB.\n\n### Bit\n\nC.")?
+    assert_outline(parts, "0P Part One 0.0-1.0|1C Dawn 0.0-1.0|0P Part Two 1.0-2.0|1s Bit 1.1-2.0")
+}
+
+test "plain text parts hold chapters" {
+    let text = "Front.\n\nPART ONE\n\nChapter 1: Sea\n\nA.\n\nChapter 1: Sea\n\nB.\n\nChapter 2\n\nC.\n\nPart Two\n\nChapter 3\n\nD."
+    let book = txt(text)?
+    assert book.chapters.len() == 4
+    assert_outline(book, "0F Fallback 0.0-1.0|0P PART ONE 1.0-3.0|1C Chapter 1: Sea 1.0-2.0|1C Chapter 2 2.0-3.0|0P Part Two 3.0-4.0|1C Chapter 3 3.0-4.0")
+}
+
+test "text without headings has one entry" {
+    assert_outline(txt("Just text.\n\nMore.")?, "0C Fallback 0.0-1.0")
+    assert_outline(txt("# Title\n\nJust text.")?, "0C Title 0.0-1.0")
+    assert_outline(txt("Text.\n\n```\n# not one\n```")?, "0C Fallback 0.0-1.0")
+}
+
+// --- spoilers ---
+
+/// Every position of the first chapter gives the assistant nothing from later headings.
+priv fn assert_hides_later_entries(book: core.Book) {
+    assert outline(book).contains(SENTINEL)
+    let paragraphs = book.chapters[0].paragraphs
+    for para in 0..2u64 {
+        for off in 0..paragraphs[para].len() + 1 {
+            let h = core.ReadingHorizon.at(book, core.ReadingPos { chapter: 0, para: para.to_u32(), byte_offset: off })
+            assert h.is_valid(book)
+            for c in 0u32..2u32 {
+                let sel = core.TextSelection { chapter: c, para: 2, start: 0, end: 1000 }
+                let ctx = core.build_spoiler_safe_context(book, h, .Some(sel), 100000)
+                for s in [ctx.book_title, ctx.chapter_title, ctx.selected_text, ctx.allowed_excerpt, ctx.horizon_note] {
+                    assert !s.contains("SPOILER")
+                }
+            }
+        }
+    }
+}
+
+test "contents entries and headings never reach the assistant" {
+    let docs = [
+        page("<h1>Start</h1><p>A.</p><p>B.</p><h2 id=\"x\">$SENTINEL</h2><p>C.</p>"),
+        page("<h1>$SENTINEL</h1><p>D.</p>"),
+    ]
+    let list = "<ol><li><a href=\"../Text/c1.xhtml\">Start</a><ol><li><a href=\"../Text/c1.xhtml#x\">$SENTINEL</a></li></ol></li><li><a href=\"../Text/c2.xhtml\">$SENTINEL</a></li></ol>"
+    assert_hides_later_entries(with_nav(docs, list)?)
+    assert_hides_later_entries(core.load_epub_bytes(epub(docs, "", "", [])?, "x")?)
+    assert_hides_later_entries(txt("## Start\n\nA.\n\nB.\n\n### $SENTINEL\n\nC.\n\n## $SENTINEL\n\nD.")?)
+}

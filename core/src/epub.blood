@@ -17,6 +17,10 @@ priv struct Package {
     authors: Vec<str>
     items: std.SecureMap<str, ManifestItem>
     spine: Vec<SpineRef>
+    /// The EPUB 3 navigation document.
+    nav: Option<ManifestItem>
+    /// EPUB 2 NCX files to try, best first.
+    ncx: Vec<str>
 }
 
 /// A chapter file to read: its path in the archive and how strictly to parse it.
@@ -40,14 +44,21 @@ pub fn load_epub_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadErr
     // Ids come from the file, so the map is keyed by the file's own digest.
     let key: [u8; 16] = [0u8; 16]
     for i in 0..16 { key[i] = digest[i] }
-    let pkg = parse_package(opf, std.crypto.SipKey.from_bytes(key)) catch { BadXml { .. } => fail not_well_formed(opf_path) }
+    let sip = std.crypto.SipKey.from_bytes(key)
+    let pkg = parse_package(opf, sip) catch { BadXml { .. } => fail not_well_formed(opf_path) }
     let docs = reading_order(archive, pkg, opf_path)?
     verify_obfuscated_fonts(archive, pkg, opf_path, docs.view_of(), obfuscated_uris.view_of())?
     let chapters: Vec<Chapter> = []
+    let spine = SpineMap { docs: [], by_entry: [NO_DOC for _ in archive.entries()] }
     let extracted_bytes: u64 = 0u64
     for doc in docs {
         let data = read_entry(archive, doc.entry, opts)?
-        let text = read_chapter(data, doc.markup) catch { BadXml { .. } => fail not_well_formed(doc.path) }
+        let text = read_chapter(data, doc.markup, sip) catch { BadXml { .. } => fail not_well_formed(doc.path) }
+        spine.by_entry[doc.entry] = spine.docs.len().to_u32()
+        spine.docs.push(SpineDoc {
+            chapter: chapters.len().to_u32(), has_text: !text.paragraphs.is_empty(), kind: text.kind,
+            anchors: text.anchors, headings: text.headings,
+        })
         if text.paragraphs.is_empty() { continue }
         for p in text.paragraphs {
             extracted_bytes += p.len()
@@ -58,8 +69,13 @@ pub fn load_epub_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadErr
         chapters.push(Chapter { title, paragraphs: text.paragraphs.clone() })
     }
     if chapters.is_empty() { fail .MalformedEpub { reason: "it has no readable text" } }
+    // Documents without text after the last chapter count as part of it.
+    for d in mut spine.docs {
+        if d.chapter.to_u64() >= chapters.len() { d.chapter = (chapters.len() - 1).to_u32() }
+    }
+    let toc = epub_toc(archive, opts, pkg, opf_path, spine, chapters, sip)
     let title = if pkg.title.is_empty() { title_or_untitled(fallback_title) } else { pkg.title.clone() }
-    Book { id: content_book_id(bytes), title, author: std.text.join(pkg.authors, ", "), chapters }
+    Book { id: content_book_id(bytes), title, author: std.text.join(pkg.authors, ", "), chapters, toc }
 }
 
 priv fn malformed(reason: str) -> LoadError { LoadError.MalformedEpub { reason: reason.clone() } }
@@ -323,7 +339,8 @@ priv enum PackageField {
 
 priv fn parse_package(data: [u8], key: std.crypto.SipKey) -> Package fails { BadXml } {
     let w = xml_walk(data, .Xml)
-    let pkg = Package { title: "", authors: [], items: std.SecureMap.with_key<str, ManifestItem>(key), spine: [] }
+    let pkg = Package { title: "", authors: [], items: std.SecureMap.with_key<str, ManifestItem>(key), spine: [], nav: .None, ncx: [] }
+    let toc_id = ""
     let section = PackageSection.Other
     let field = PackageField.None
     let field_level: u64 = 0
@@ -337,16 +354,17 @@ priv fn parse_package(data: [u8], key: std.crypto.SipKey) -> Package fails { Bad
                 let name = local_name(t, buf)
                 if level == 2 {
                     section = package_section(name)
+                    if section == .Spine { toc_id = attr_value(t, buf, "toc") }
                 } else if section == .Metadata && field == .None && t.kind is .StartTag {
                     field = package_field(name)
                     field_level = level
                     text.clear()
                 } else if section == .Manifest && name == "item" {
                     let id = attr_value(t, buf, "id")
-                    if !pkg.items.contains(id) {
-                        let media_type = std.text.lower(attr_value(t, buf, "media-type"))
-                        pkg.items.insert(id, ManifestItem { href: attr_value(t, buf, "href"), media_type })
-                    }
+                    let entry = ManifestItem { href: attr_value(t, buf, "href"), media_type: std.text.lower(attr_value(t, buf, "media-type")) }
+                    if pkg.nav.is_none() && has_token(attr_value(t, buf, "properties"), "nav") { pkg.nav = .Some(entry.clone()) }
+                    if entry.media_type == "application/x-dtbncx+xml" { pkg.ncx.push(entry.href.clone()) }
+                    if !pkg.items.contains(id) { pkg.items.insert(id, entry) }
                 } else if section == .Spine && name == "itemref" {
                     let linear = !attr_value(t, buf, "linear").eq_ignore_ascii_case("no")
                     pkg.spine.push(SpineRef { idref: attr_value(t, buf, "idref"), linear })
@@ -364,6 +382,11 @@ priv fn parse_package(data: [u8], key: std.crypto.SipKey) -> Package fails { Bad
             .Cdata => if field != .None { text.push_bytes(t.content(buf)) }
             .Comment | .Pi | .Declaration => {}
         }
+    }
+    if pkg.items.get_view(toc_id) is .Some(item) {
+        let named: Vec<str> = [item.href.clone()]
+        named.append_move(std.mem.replace(mut pkg.ncx, []))
+        pkg.ncx = named
     }
     pkg
 }

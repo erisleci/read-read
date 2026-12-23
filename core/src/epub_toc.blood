@@ -1,0 +1,364 @@
+namespace core
+
+/// An entry of a nav document or NCX, as written there.
+priv struct NavPoint {
+    title: str
+    /// `""` for a label that links nowhere itself.
+    href: str
+    depth: u64
+    kind: TocKind
+}
+
+/// What became of one spine document.
+priv struct SpineDoc {
+    /// Its chapter, or the next one when it had no text of its own.
+    chapter: u32
+    has_text: bool
+    kind: TocKind
+    anchors: std.SecureMap<str, u32>
+    headings: Vec<XhtmlHeading>
+}
+
+/// A navigation entry whose target was found in the book.
+priv struct TocLink {
+    title: str
+    depth: u8
+    chapter: u32
+    para: u32
+    kind: TocKind
+    /// Index of the spine document it links to, or `NO_DOC` when it only shares the target
+    /// of an entry inside it.
+    doc: u32
+}
+
+/// Where a link leads.
+@derive(Copy)
+priv struct LinkTarget {
+    chapter: u32
+    para: u32
+    doc: u32
+}
+
+priv const NO_DOC: u32 = std.u32.MAX
+
+/// The spine documents, and which of them each archive entry is.
+priv struct SpineMap {
+    docs: Vec<SpineDoc>
+    by_entry: Vec<u32>
+}
+
+/// The book's table of contents. The EPUB 3 nav document and the EPUB 2 NCX complement each
+/// other; a book with neither (or only broken ones) gets its chapters and their headings.
+priv fn epub_toc(
+    archive: zip.Archive,
+    opts: zip.Options,
+    pkg: Package,
+    opf_path: str,
+    spine: SpineMap,
+    chapters: Vec<Chapter>,
+    key: std.crypto.SipKey,
+) -> Vec<TocEntry> {
+    let base = directory_of(opf_path)
+    let nav: Vec<TocLink> = []
+    if pkg.nav is .Some(item) {
+        nav = read_links(archive, opts, spine, base, item.href, .Some(content_markup(item) ?? .Xhtml))
+    }
+    let ncx: Vec<TocLink> = []
+    for href in pkg.ncx {
+        if ncx.is_empty() { ncx = read_links(archive, opts, spine, base, href, .None) }
+    }
+    let links = if ncx.len() > nav.len() { merge_links(ncx, nav, key) } else { merge_links(nav, ncx, key) }
+    let toc = if links.is_empty() { spine_toc(spine, chapters) } else { linked_toc(links, spine) }
+    adopt_into_parts(mut toc)
+    finish_toc(mut toc, chapters.len())
+    toc
+}
+
+/// The usable entries of the navigation file `href`: a nav document in the given markup, or
+/// an NCX for `.None`. A missing or damaged file has none, since the text is still readable.
+priv fn read_links(
+    archive: zip.Archive,
+    opts: zip.Options,
+    spine: SpineMap,
+    base: str,
+    href: str,
+    markup: Option<Markup>,
+) -> Vec<TocLink> {
+    let .Ok((entry, path)) = try locate(archive, base, href) else { return [] }
+    let .Ok(data) = try read_entry(archive, entry, opts) else { return [] }
+    let parsed = if markup is .Some(m) { try parse_nav(data, m) } else { try parse_ncx(data) }
+    let .Ok(points) = parsed else { return [] }
+    resolve_points(archive, spine, directory_of(path), entry, points)
+}
+
+/// Finds the targets of `points`, whose links are relative to `base` and to the navigation
+/// file itself at `entry`. Entries that lead nowhere are dropped, their children kept.
+priv fn resolve_points(archive: zip.Archive, spine: SpineMap, base: str, entry: u64, points: Vec<NavPoint>) -> Vec<TocLink> {
+    let targets: Vec<Option<LinkTarget>> = []
+    // Links into one file come in runs, so the last file looked up is remembered.
+    let file = ""
+    let doc = spine.by_entry[entry]
+    for p in points {
+        if p.href.is_empty() {
+            targets.push(.None)
+            continue
+        }
+        let hash = p.href.find("#") ?? p.href.len()
+        if p.href[..hash] != file {
+            file = p.href[..hash].clone()
+            let at = if file.is_empty() { entry } else if (try locate(archive, base, file)) is .Ok((found, _)) { found } else { spine.by_entry.len() }
+            doc = if at < spine.by_entry.len() { spine.by_entry[at] } else { NO_DOC }
+        }
+        let fragment = if hash < p.href.len() { p.href[hash + 1..].clone() } else { "" }
+        targets.push(if doc == NO_DOC { .None } else { .Some(target_in(spine, doc, fragment)) })
+    }
+    // A label without a link starts where the first usable entry inside it does.
+    let i = points.len()
+    while i > 0 {
+        i -= 1
+        if !points[i].href.is_empty() { continue }
+        let j = i + 1
+        while j < points.len() && points[j].depth > points[i].depth {
+            if targets[j] is .Some(t) {
+                targets[i] = .Some(LinkTarget { doc: NO_DOC, ..t })
+                break
+            }
+            j += 1
+        }
+    }
+    let links: Vec<TocLink> = []
+    let scopes: Vec<TocScope> = []
+    for k in 0..points.len() {
+        let p = points[k]
+        let kept = targets[k].is_some() && !p.title.is_empty()
+        let depth = next_depth(mut scopes, p.depth, kept)
+        if kept && targets[k] is .Some(t) {
+            links.push(TocLink { title: p.title.clone(), depth, chapter: t.chapter, para: t.para, kind: p.kind, doc: t.doc })
+        }
+    }
+    links
+}
+
+/// The place `fragment` names in spine document `doc`. As in a browser, a fragment that does
+/// not exist leads to the start of the document.
+priv fn target_in(spine: SpineMap, doc: u32, fragment: str) -> LinkTarget {
+    let d = spine.docs[doc.to_u64()]
+    let para: u32 = 0
+    if d.has_text && !fragment.is_empty() {
+        para = d.anchors.get_cloned(percent_decode(fragment) ?? fragment.clone()) ?? d.anchors.get_cloned(fragment) ?? 0
+    }
+    LinkTarget { chapter: d.chapter, para, doc }
+}
+
+priv fn link_position(l: TocLink) -> u64 { (l.chapter.to_u64() << 32) | l.para.to_u64() }
+
+/// `main` with the top-level entries of `other` that it lacks, each at its place in the text.
+priv fn merge_links(main: Vec<TocLink>, other: Vec<TocLink>, key: std.crypto.SipKey) -> Vec<TocLink> {
+    let places = std.SecureMap.with_key<u64, bool>(key)
+    let names = std.SecureMap.with_key<str, bool>(key)
+    for l in main {
+        places.insert(link_position(l), true)
+        names.insert("${l.chapter}:${l.title}", true)
+    }
+    let missing: Vec<TocLink> = []
+    for l in other {
+        if l.depth != 0 || main.len() + missing.len() >= MAX_TOC_ENTRIES { continue }
+        // The two files may point at the same heading in slightly different ways.
+        let name = "${l.chapter}:${l.title}"
+        if places.contains(link_position(l)) || names.contains(name) { continue }
+        places.insert(link_position(l), true)
+        names.insert(name, true)
+        missing.push(l.clone())
+    }
+    missing.sort_by_key { l => link_position(l) }
+    let merged: Vec<TocLink> = []
+    let next: u64 = 0
+    for l in main {
+        while next < missing.len() && link_position(missing[next]) < link_position(l) {
+            merged.push(TocLink { depth: l.depth, ..missing[next].clone() })
+            next += 1
+        }
+        merged.push(l.clone())
+    }
+    while next < missing.len() {
+        merged.push(missing[next].clone())
+        next += 1
+    }
+    merged
+}
+
+/// Entries for `links`. The first link into a document stands for the document, so it takes
+/// the document's kind unless the navigation file gave it one.
+priv fn linked_toc(links: Vec<TocLink>, spine: SpineMap) -> Vec<TocEntry> {
+    let toc: Vec<TocEntry> = []
+    let seen: Vec<bool> = [false for _ in spine.docs]
+    for l in links {
+        let kind = l.kind
+        if l.doc != NO_DOC && !seen[l.doc.to_u64()] {
+            seen[l.doc.to_u64()] = true
+            if kind == .Section { kind = spine.docs[l.doc.to_u64()].kind }
+        }
+        toc.push(toc_start(l.title, l.chapter, l.para, l.depth, kind))
+    }
+    toc
+}
+
+/// Entries for every chapter in spine order, with its headings below it.
+priv fn spine_toc(spine: SpineMap, chapters: Vec<Chapter>) -> Vec<TocEntry> {
+    let toc: Vec<TocEntry> = []
+    for d in spine.docs {
+        if !d.has_text { continue }
+        let scopes: Vec<TocScope> = []
+        let kind = if d.kind == .Section { TocKind.Chapter } else { d.kind }
+        toc.push(toc_start(chapters[d.chapter.to_u64()].title, d.chapter, 0, next_depth(mut scopes, 0, true), kind))
+        for h in d.headings {
+            if toc.len() >= MAX_TOC_ENTRIES { break }
+            toc.push(toc_start(h.text, d.chapter, h.para, next_depth(mut scopes, h.level.to_u64(), true), .Section))
+        }
+    }
+    toc
+}
+
+/// Whether the space-separated `list` has the token `want`, ignoring ASCII case.
+priv fn has_token(list: str, want: str) -> bool {
+    for word in list.split_whitespace() {
+        if word.eq_ignore_ascii_case(want) { return true }
+    }
+    false
+}
+
+/// An open `<li>`; `outside` is the depth around it.
+@derive(Copy)
+priv struct NavItem {
+    outside: u64
+    kind: TocKind
+    /// The entry it holds, once its label has started.
+    point: Option<u64>
+}
+
+/// The entries of `<nav epub:type="toc">` in preorder; landmarks and page lists are ignored.
+/// The nav may be `hidden`, which only keeps it off the page.
+priv fn parse_nav(data: [u8], markup: Markup) -> Vec<NavPoint> fails { BadXml } {
+    let w = xml_walk(data, markup)
+    let points: Vec<NavPoint> = []
+    let nav_at: Option<u64> = .None
+    let lists: Vec<u64> = []
+    let items: Vec<NavItem> = []
+    let label_at: Option<u64> = .None
+    let text = std.bytes.Bytes.new()
+    while xml_next(mut w)? is .Some(t) {
+        let buf = w.scan.buffer()
+        let depth = w.open.len()
+        if t.kind is .StartTag | .EndTag {
+            // Depth around the element that opened or closed. In HTML one tag may close several.
+            let outside = if t.kind is .StartTag { depth - 1 } else { depth }
+            if label_at is .Some(at) && at >= outside {
+                label_at = .None
+                let i = points.len() - 1
+                points[i].title = toc_title("${points[i].title} ${std.text.from_utf8_lossy(text)}")
+                text.clear()
+            }
+            while !items.is_empty() && items[items.len() - 1].outside >= outside { items.truncate(items.len() - 1) }
+            while !lists.is_empty() && lists[lists.len() - 1] >= outside { lists.truncate(lists.len() - 1) }
+            if nav_at is .Some(at) && at >= outside {
+                if !points.is_empty() { return points }
+                nav_at = .None
+            }
+        }
+        match t.kind {
+            .StartTag => {
+                let name = local_name(t, buf)
+                if nav_at.is_none() {
+                    if name == "nav" && has_token(epub_type(t, buf), "toc") { nav_at = .Some(depth - 1) }
+                } else if name == "ol" || name == "ul" {
+                    lists.push(depth - 1)
+                } else if name == "li" {
+                    items.push(NavItem { outside: depth - 1, kind: kind_of_type(epub_type(t, buf)) ?? .Section, point: .None })
+                } else if (name == "a" || name == "span") && label_at.is_none() && !items.is_empty() && !lists.is_empty() {
+                    let href = if name == "a" { attr_value(t, buf, "href") } else { "" }
+                    let last = items.len() - 1
+                    if items[last].point is .Some(i) {
+                        // "<span>1.</span> <a>Title</a>" is one label in two pieces.
+                        if i + 1 == points.len() && points[i].href.is_empty() && !href.is_empty() {
+                            points[i].href = href
+                            label_at = .Some(depth - 1)
+                        }
+                    } else {
+                        if points.len() >= MAX_TOC_ENTRIES { return points }
+                        let kind = kind_of_type(epub_type(t, buf)) ?? items[last].kind
+                        items[last].point = .Some(points.len())
+                        points.push(NavPoint { title: "", href, depth: lists.len() - 1, kind })
+                        label_at = .Some(depth - 1)
+                    }
+                }
+            }
+            .EmptyTag => if label_at.is_some() {
+                let name = local_name(t, buf)
+                if name == "br" { text.push_byte(' ') } else if name == "img" { text.push_str(attr_value(t, buf, "alt")) }
+            }
+            .Text => if label_at.is_some() { push_decoded(mut text, t.content(buf)) }
+            .Cdata => if label_at.is_some() { text.push_bytes(t.content(buf)) }
+            .EndTag | .Comment | .Pi | .Declaration => {}
+        }
+    }
+    points
+}
+
+/// The entries of an NCX `<navMap>` in preorder; page lists are ignored.
+priv fn parse_ncx(data: [u8]) -> Vec<NavPoint> fails { BadXml } {
+    let w = xml_walk(data, .Xml)
+    let points: Vec<NavPoint> = []
+    let in_map = false
+    // Indexes of the open navPoints.
+    let open: Vec<u64> = []
+    let in_label = false
+    let in_text = false
+    let text = std.bytes.Bytes.new()
+    while xml_next(mut w)? is .Some(t) {
+        let buf = w.scan.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let name = local_name(t, buf)
+                let has_body = t.kind is .StartTag
+                if name == "navmap" {
+                    in_map = has_body
+                } else if in_map && name == "navpoint" && has_body {
+                    if points.len() >= MAX_TOC_ENTRIES { return points }
+                    points.push(NavPoint { title: "", href: "", depth: open.len(), kind: .Section })
+                    open.push(points.len() - 1)
+                } else if !open.is_empty() {
+                    let i = open[open.len() - 1]
+                    if name == "navlabel" {
+                        in_label = has_body
+                    } else if name == "text" && in_label && has_body {
+                        in_text = true
+                        text.clear()
+                    } else if name == "content" && points[i].href.is_empty() {
+                        points[i].href = attr_value(t, buf, "src")
+                    }
+                }
+            }
+            .EndTag => {
+                let name = local_name(t, buf)
+                if name == "navmap" {
+                    in_map = false
+                } else if name == "navpoint" && !open.is_empty() {
+                    open.truncate(open.len() - 1)
+                    in_label = false
+                    in_text = false
+                } else if name == "navlabel" {
+                    in_label = false
+                } else if name == "text" && in_text {
+                    in_text = false
+                    // Later labels repeat the title in other languages.
+                    let i = open[open.len() - 1]
+                    if points[i].title.is_empty() { points[i].title = toc_title(std.text.from_utf8_lossy(text)) }
+                }
+            }
+            .Text => if in_text { push_decoded(mut text, t.content(buf)) }
+            .Cdata => if in_text { text.push_bytes(t.content(buf)) }
+            .Comment | .Pi | .Declaration => {}
+        }
+    }
+    points
+}

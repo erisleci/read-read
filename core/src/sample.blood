@@ -6,7 +6,9 @@ pub fn sample_book() -> Book {
     chapters.push(Chapter { title: "The Lamp on Gull Stair", paragraphs: sample_chapter_one() })
     chapters.push(Chapter { title: "The Harbourmaster's Ledger", paragraphs: sample_chapter_two() })
     chapters.push(Chapter { title: "Low Water", paragraphs: sample_chapter_three() })
-    Book { id: "sample-tidewright", title: "The Tidewright's Daughter", author: "read-read sample", chapters }
+    let book = Book { id: "sample-tidewright", title: "The Tidewright's Daughter", author: "read-read sample", chapters }
+    book.toc = chapter_toc(book)
+    book
 }
 
 /// A second short built-in sample so the Library view and book switching can be
@@ -32,7 +34,9 @@ pub fn sample_book_observatory() -> Book {
             "She took the brass key from her pocket and turned it over in the lamplight. The crossed compasses were not an observatory emblem at all; they were the mark of the surveyor's office that had sealed the quarry tunnel thirty years before.",
         ],
     })
-    Book { id: "sample-observatory", title: "Letters from the Glass Observatory", author: "read-read sample", chapters }
+    let book = Book { id: "sample-observatory", title: "Letters from the Glass Observatory", author: "read-read sample", chapters }
+    book.toc = chapter_toc(book)
+    book
 }
 
 /// Built-in sample books always available in the Library (including Wasm preview).

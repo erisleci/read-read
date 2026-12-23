@@ -16,11 +16,53 @@ pub struct Chapter {
     paragraphs: Vec<str>
 }
 
+/// `TocEntry.parent` of a top-level entry.
+pub const TOC_ROOT: u32 = std.u32.MAX
+
+/// The role an entry of the table of contents has in the book.
+@derive(Copy, Eq)
+pub enum TocKind {
+    Section
+    Part
+    Chapter
+    Front
+    Back
+}
+
+/// One line of the table of contents. Entries are kept in preorder, so the descendants of
+/// entry `i` are exactly `i + 1..subtree_end`.
+pub struct TocEntry {
+    title: str
+    chapter: u32
+    para: u32
+    /// Exclusive end position, descendants included.
+    end_chapter: u32
+    end_para: u32
+    /// 0 for top-level entries.
+    depth: u8
+    /// Index of the entry around this one, or `TOC_ROOT`.
+    parent: u32
+    /// One past the last descendant.
+    subtree_end: u32
+    kind: TocKind
+}
+
 pub struct Book {
     id: str
     title: str
     author: str
     chapters: Vec<Chapter>
+    toc: Vec<TocEntry> = []
+}
+
+/// A flat table of contents with one entry per chapter.
+pub fn chapter_toc(book: Book) -> Vec<TocEntry> {
+    let toc: Vec<TocEntry> = []
+    for i in 0..book.chapters.len() {
+        toc.push(toc_start(book.chapters[i].title, i.to_u32(), 0, 0, .Chapter))
+    }
+    finish_toc(mut toc, book.chapters.len())
+    toc
 }
 
 /// A position in a book. `byte_offset` is relative to paragraph `para`.
@@ -86,6 +128,73 @@ pub fn Chapter.locate(c: Chapter, offset: u64) -> (u32, u64) {
     if c.paragraphs.len() == 0u64 { return (0u32, 0u64) }
     let last = c.paragraphs.len() - 1u64
     (last.to_u32(), c.paragraphs[last].len())
+}
+
+/// Bytes in the book, counting one separator between chapters.
+pub fn Book.byte_len(b: Book) -> u64 {
+    let total: u64 = 0
+    for ch in b.chapters { total += ch.byte_len() + 1 }
+    if total == 0 { 0 } else { total - 1 }
+}
+
+/// Book-wide byte offset of `pos`, clamped to the book.
+pub fn Book.offset_of(b: Book, pos: ReadingPos) -> u64 {
+    let at: u64 = 0
+    for i in 0..b.chapters.len() {
+        let ch = b.chapters[i]
+        if i == pos.chapter.to_u64() { return at + ch.offset_of(pos.para, pos.byte_offset) }
+        at += ch.byte_len() + 1
+    }
+    b.byte_len()
+}
+
+/// Inverse of `offset_of`: the position at a book-wide offset, floored to a UTF-8 boundary.
+/// Offsets past the end give the end, and a separator byte belongs to the chapter before it.
+pub fn Book.locate(b: Book, offset: u64) -> ReadingPos {
+    if b.chapters.is_empty() { return ReadingPos {} }
+    let at: u64 = 0
+    let last = b.chapters.len() - 1
+    for i in 0..b.chapters.len() {
+        let ch = b.chapters[i]
+        let n = ch.byte_len()
+        if offset <= at + n || i == last {
+            let (para, byte) = ch.locate(std.num.min(offset - at, n))
+            let floored = if ch.paragraphs.is_empty() { 0 } else { ch.paragraphs[para.to_u64()].floor_char_boundary(byte) }
+            return ReadingPos { chapter: i.to_u32(), para, byte_offset: floored }
+        }
+        at += n + 1
+    }
+    ReadingPos {}
+}
+
+/// How far into the book `pos` is, from 0 to 100, rounded down.
+pub fn Book.percent_of(b: Book, pos: ReadingPos) -> u32 {
+    let total = b.byte_len()
+    if total == 0 { return 0 }
+    (b.offset_of(pos) * 100 / total).to_u32()
+}
+
+/// Whether moving from `from` to `to` passes over any text that is not just spaces, tabs
+/// and line ends.
+pub fn unread_between(book: Book, from: ReadingPos, to: ReadingPos) -> bool {
+    if !from.is_before(to) { return false }
+    let last_chapter = std.num.min(to.chapter.to_u64() + 1, book.chapters.len())
+    for c in from.chapter.to_u64()..last_chapter {
+        let paragraphs = book.chapters[c].paragraphs.view_of()
+        let first: u64 = if c == from.chapter.to_u64() { from.para.to_u64() } else { 0 }
+        let count = if c == to.chapter.to_u64() { std.num.min(to.para.to_u64() + 1, paragraphs.len()) } else { paragraphs.len() }
+        for p in first..count {
+            let text = paragraphs[p]
+            let i: u64 = if c == from.chapter.to_u64() && p == first { from.byte_offset } else { 0 }
+            let end = if c == to.chapter.to_u64() && p == to.para.to_u64() { std.num.min(to.byte_offset, text.len()) } else { text.len() }
+            while i < end {
+                let b = text.byte(i)
+                if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return true }
+                i += 1
+            }
+        }
+    }
+    false
 }
 
 /// The horizon for a reader who has read up to `pos`. The offset is floored to a

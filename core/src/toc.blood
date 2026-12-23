@@ -1,0 +1,99 @@
+namespace core
+
+/// Most entries kept from a book's own table of contents.
+priv const MAX_TOC_ENTRIES: u64 = 10_000
+
+/// Deepest nesting shown; anything deeper joins the last level.
+priv const MAX_TOC_DEPTH: u64 = 16
+
+/// Longest entry title, in bytes.
+priv const MAX_TOC_TITLE_BYTES: u64 = 240
+
+/// `raw` with clean spacing, cut at a character boundary when absurdly long.
+priv fn toc_title(raw: str) -> str {
+    let text = clean_text(raw)
+    if text.len() <= MAX_TOC_TITLE_BYTES { return text }
+    text[..text.floor_char_boundary(MAX_TOC_TITLE_BYTES)].trim()
+}
+
+/// An entry that only knows where it starts; `finish_toc` fills in the rest.
+priv fn toc_start(title: str, chapter: u32, para: u32, depth: u8, kind: TocKind) -> TocEntry {
+    TocEntry {
+        title: toc_title(title), chapter, para, end_chapter: chapter, end_para: para,
+        depth, parent: TOC_ROOT, subtree_end: 0, kind,
+    }
+}
+
+/// A heading that later, deeper headings nest under.
+@derive(Copy)
+priv struct TocScope {
+    /// Nesting level as the source gives it.
+    level: u64
+    /// Depth of the entries directly inside it.
+    inner: u64
+}
+
+/// The depth for the next entry in preorder, whose source level is `level`. Levels may skip
+/// numbers; depths never do. An entry that is not `kept` hands its children to its parent.
+priv fn next_depth(mut scopes: Vec<TocScope>, level: u64, kept: bool) -> u8 {
+    while !scopes.is_empty() && scopes[scopes.len() - 1].level >= level { scopes.truncate(scopes.len() - 1) }
+    let depth: u64 = if scopes.is_empty() { 0 } else { scopes[scopes.len() - 1].inner }
+    let inner = if kept { std.num.min(depth + 1, MAX_TOC_DEPTH - 1) } else { depth }
+    scopes.push(TocScope { level, inner })
+    depth.to_u8()
+}
+
+/// Nests the top-level entries that follow a childless part under it, up to the next part or
+/// the back matter. Many books list parts and their chapters side by side.
+priv fn adopt_into_parts(mut toc: Vec<TocEntry>) {
+    let adopting = false
+    for i in 0..toc.len() {
+        if toc[i].depth == 0 && (toc[i].kind == .Part || toc[i].kind == .Back) {
+            adopting = toc[i].kind == .Part && (i + 1 == toc.len() || toc[i + 1].depth == 0)
+        } else if adopting && toc[i].depth.to_u64() + 1 < MAX_TOC_DEPTH {
+            toc[i].depth += 1
+        }
+    }
+}
+
+priv fn starts_before(a: TocEntry, b: TocEntry) -> bool {
+    a.chapter < b.chapter || a.chapter == b.chapter && a.para < b.para
+}
+
+/// Computes `parent`, `subtree_end` and the end position of every entry from the starts and
+/// depths, for a book with `chapters` chapters.
+priv fn finish_toc(mut toc: Vec<TocEntry>, chapters: u64) {
+    let n = toc.len()
+    let open: Vec<u64> = []
+    for i in 0..n {
+        while !open.is_empty() && toc[open[open.len() - 1]].depth >= toc[i].depth {
+            toc[open[open.len() - 1]].subtree_end = i.to_u32()
+            open.truncate(open.len() - 1)
+        }
+        toc[i].parent = if open.is_empty() { TOC_ROOT } else { open[open.len() - 1].to_u32() }
+        open.push(i)
+    }
+    for i in open { toc[i].subtree_end = n.to_u32() }
+
+    // `later[i]` is the first entry after `i` that starts strictly after it. Everything
+    // skipped by following it starts no later, so the searches below stay short.
+    let later: Vec<u64> = [n for _ in 0..n]
+    let i = n
+    while i > 0 {
+        i -= 1
+        later[i] = first_after(toc, later, i, i + 1)
+    }
+    for i in 0..n {
+        let end = first_after(toc, later, i, toc[i].subtree_end.to_u64())
+        let at = if end < n { (toc[end].chapter, toc[end].para) } else { (chapters.to_u32(), 0u32) }
+        toc[i].end_chapter = at.0
+        toc[i].end_para = at.1
+    }
+}
+
+/// The first entry at or after `from` that starts strictly after entry `i`.
+priv fn first_after(toc: Vec<TocEntry>, later: Vec<u64>, i: u64, from: u64) -> u64 {
+    let j = from
+    while j < toc.len() && !starts_before(toc[i], toc[j]) { j = later[j] }
+    j
+}

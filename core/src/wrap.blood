@@ -133,6 +133,58 @@ pub fn wrap_paragraph(text: str, para_idx: u32, max_width: f32, measure: |str| -
     lines
 }
 
+/// One visual line of a paragraph as a byte range, without the spaces the line broke at.
+@derive(Copy, Eq)
+pub struct LineSpan {
+    start_byte: u64
+    end_byte: u64
+}
+
+/// The lines of `wrap_paragraph`, measured by adding up `char_width` over the line and
+/// without copying any text. Only a word moved to the next line is measured again.
+pub fn wrap_paragraph_spans(text: str, max_width: f32, char_width: |u32| -> f32) -> Vec<LineSpan> {
+    let spans: Vec<LineSpan> = []
+    let start: u64 = 0
+    // Start of the unbreakable run being measured, and the width of `start..at`.
+    let run: u64 = 0
+    let width: f32 = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let c = d.c
+        let next = at + d.len
+        let w = char_width(c)
+        if c == 32 {
+            // Spaces hang past the edge rather than overflow.
+            width += w
+            run = next
+            at = next
+            continue
+        }
+        if width + w > max_width {
+            if run > start {
+                spans.push(LineSpan { start_byte: start, end_byte: trim_end_at(text, start, run) })
+                start = run
+                at = run
+                width = 0.0
+                continue
+            }
+            if at > start {
+                spans.push(LineSpan { start_byte: start, end_byte: at })
+                start = at
+                width = 0.0
+            }
+        }
+        width += w
+        if (c == 45 || c == 8212 || c == 8211) && at > run && next < text.len() && text.byte(next) != ' ' { run = next }
+        at = next
+    }
+    if start < text.len() || spans.is_empty() {
+        spans.push(LineSpan { start_byte: start, end_byte: trim_end_at(text, start, text.len()) })
+    }
+    spans
+}
+
 priv fn is_word_char(c: u32) -> bool {
     if c < 128u32 {
         return (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)

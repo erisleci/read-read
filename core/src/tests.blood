@@ -178,3 +178,140 @@ test "sample book is substantial" {
     assert book.chapters.len() == 3u64
     for c in book.chapters { assert c.paragraphs.len() >= 14u64 }
 }
+
+priv fn progress_book() -> core.Book {
+    let chapters: Vec<core.Chapter> = []
+    chapters.push(core.Chapter { title: "a", paragraphs: ["ab", "é—"] })
+    chapters.push(core.Chapter { title: "empty", paragraphs: [] })
+    chapters.push(core.Chapter { title: "blank", paragraphs: [""] })
+    chapters.push(core.Chapter { title: "b", paragraphs: ["日本", "z"] })
+    core.Book { id: "p", title: "P", author: "", chapters }
+}
+
+test "book offsets count one separator between chapters" {
+    let book = progress_book()
+    // "ab" 1 "é—" (5) | nothing | nothing | "日本" (6) 1 "z": 8 + 1 + 0 + 1 + 0 + 1 + 8
+    assert book.byte_len() == 19
+    assert book.offset_of(pos(0, 0, 0)) == 0 && book.offset_of(pos(0, 1, 2)) == 5
+    assert book.offset_of(pos(1, 0, 0)) == 9 && book.offset_of(pos(2, 0, 0)) == 10
+    assert book.offset_of(pos(3, 0, 3)) == 14 && book.offset_of(pos(3, 1, 1)) == 19
+    // Positions outside the book are clamped to it.
+    assert book.offset_of(pos(0, 0, 99)) == 2 && book.offset_of(pos(0, 9, 0)) == 8
+    assert book.offset_of(pos(1, 4, 7)) == 9 && book.offset_of(pos(9, 0, 0)) == 19
+}
+
+test "locate inverts offset_of and floors to a character" {
+    let book = progress_book()
+    for c in 0..book.chapters.len() {
+        let paragraphs = book.chapters[c].paragraphs
+        for p in 0..paragraphs.len() {
+            for off in 0..paragraphs[p].len() + 1 {
+                let floored = paragraphs[p].floor_char_boundary(off)
+                let at = pos(c.to_u32(), p.to_u32(), off)
+                assert book.locate(book.offset_of(at)) == pos(c.to_u32(), p.to_u32(), floored)
+            }
+        }
+    }
+    assert book.locate(9) == pos(1, 0, 0)
+    assert book.locate(19) == pos(3, 1, 1) && book.locate(std.u64.MAX) == pos(3, 1, 1)
+}
+
+test "percent runs from 0 to 100" {
+    let book = progress_book()
+    assert book.percent_of(pos(0, 0, 0)) == 0 && book.percent_of(pos(9, 0, 0)) == 100
+    assert book.percent_of(pos(3, 1, 1)) == 100 && book.percent_of(pos(3, 1, 0)) == 94
+    let last: u32 = 0
+    for off in 0..book.byte_len() + 1 {
+        let now = book.percent_of(book.locate(off))
+        assert now >= last && now <= 100
+        last = now
+    }
+}
+
+test "progress in a book without text is zero" {
+    let none = core.Book { id: "", title: "", author: "", chapters: [] }
+    let hollow = core.Book { id: "", title: "", author: "", chapters: [core.Chapter { title: "", paragraphs: [] }] }
+    for book in [none, hollow] {
+        assert book.byte_len() == 0 && book.offset_of(pos(2, 3, 4)) == 0 && book.percent_of(pos(2, 3, 4)) == 0
+        assert book.locate(7) == core.ReadingPos {}
+        assert !core.unread_between(book, pos(0, 0, 0), pos(5, 5, 5))
+    }
+}
+
+test "unread_between sees text but not whitespace" {
+    let chapters: Vec<core.Chapter> = []
+    chapters.push(core.Chapter { title: "a", paragraphs: ["One. \t", "Two."] })
+    chapters.push(core.Chapter { title: "gap", paragraphs: [] })
+    chapters.push(core.Chapter { title: "blank", paragraphs: [" \r\n", ""] })
+    chapters.push(core.Chapter { title: "b", paragraphs: ["  é Three.", "Four."] })
+    let book = core.Book { id: "u", title: "U", author: "", chapters }
+    // Within a paragraph, and over the gap to the next one.
+    assert core.unread_between(book, pos(0, 0, 0), pos(0, 0, 1))
+    assert core.unread_between(book, pos(0, 0, 3), pos(0, 0, 4))
+    assert !core.unread_between(book, pos(0, 0, 4), pos(0, 0, 6))
+    assert !core.unread_between(book, pos(0, 0, 4), pos(0, 1, 0))
+    assert core.unread_between(book, pos(0, 0, 4), pos(0, 1, 1))
+    // Over chapters without text, up to the first letter and into the middle of it.
+    assert !core.unread_between(book, pos(0, 1, 4), pos(3, 0, 2))
+    assert core.unread_between(book, pos(0, 1, 4), pos(3, 0, 3))
+    assert core.unread_between(book, pos(0, 1, 3), pos(3, 0, 0))
+    assert core.unread_between(book, pos(0, 1, 4), pos(3, 1, 0))
+    // Equal and backward moves, and positions outside the book.
+    assert !core.unread_between(book, pos(0, 1, 1), pos(0, 1, 1))
+    assert !core.unread_between(book, pos(3, 1, 0), pos(0, 0, 0))
+    assert core.unread_between(book, pos(3, 1, 0), pos(9, 0, 0))
+    assert !core.unread_between(book, pos(3, 1, 5), pos(9, 9, 9))
+    assert !core.unread_between(book, pos(0, 1, 99), pos(1, 7, 7))
+}
+
+/// Advances that differ by character and add up exactly, zero included.
+priv fn advance(c: u32) -> f32 {
+    if c == 769 { 0.0 } else if c == 32 { 4.0 } else if c == 105 || c == 45 { 3.5 } else if c > 255 { 12.0 } else { 7.25 }
+}
+
+priv fn advance_sum(s: str) -> f32 {
+    let n: f32 = 0.0
+    for c in s.chars() { n += advance(c) }
+    n
+}
+
+priv fn assert_same_wrap(text: str, width: f32) {
+    let lines = core.wrap_paragraph(text, 0u32, width, advance_sum)
+    let spans = core.wrap_paragraph_spans(text, width, advance)
+    assert spans.len() == lines.len()
+    for i in 0..spans.len() {
+        assert spans[i].start_byte == lines[i].start_byte && spans[i].end_byte == lines[i].end_byte
+    }
+}
+
+test "wrap spans match wrap_paragraph" {
+    let texts = [
+        "", " ", "   ", "a", "a ", "  lead and trail  ", "the quick brown fox jumps",
+        "well-known mother-in-law -dash- -- a—b–c —x— end-", "a-b-c-d-e-f-g-h",
+        "unbelievablylongword then short", "x unbelievablylong-hyphenatedword-tail y",
+        "ééééééé—ééé 日本語日本語 naïve e\u{301}e\u{301}e\u{301}", "many     spaces     between", "tab\tand\u{A0}nbsp",
+    ]
+    for t in texts {
+        for w in 0..60u32 { assert_same_wrap(t, w.to_f32() * 2.5) }
+    }
+}
+
+test "wrap spans match wrap_paragraph on generated text" {
+    let pieces = ["a", "i", " ", "  ", "-", "—", "–", "é", "日", "word", "e\u{301}"]
+    let seed: u64 = 7
+    for _round in 0..300u64 {
+        let text = ""
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        for _i in 0..5 + (seed >> 8) % 40 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            text.push(pieces[(seed >> 8) % pieces.len()])
+        }
+        for w in [0.0f32, 7.25, 20.0, 33.5, 80.0, 1000.0] { assert_same_wrap(text, w) }
+    }
+}
+
+test "wrap spans of an empty paragraph and of a long word" {
+    assert core.wrap_paragraph_spans("", 100.0, advance) == [core.LineSpan { start_byte: 0, end_byte: 0 }]
+    let spans = core.wrap_paragraph_spans("a".repeat(100000), 72.5, advance)
+    assert spans.len() == 10000 && spans[9999].end_byte == 100000
+}
