@@ -34,6 +34,32 @@ priv const SERIF_EM: [f32; 95] = [
 priv const SANS_PUNCT_EM: [f32; 7] = [1000.0, 556.0, 222.0, 222.0, 333.0, 333.0, 1000.0]
 priv const SERIF_PUNCT_EM: [f32; 7] = [857.0, 643.0, 227.0, 227.0, 410.0, 410.0, 807.0]
 
+/// Cyrillic advances (`А..Я`, `а..я`, U+0410..=U+044F) in thousandths of an em,
+/// taking the wider of Georgia and Liberation Serif per letter so hit testing
+/// and highlights align with rendered Cyrillic text without overflowing wide letters.
+priv const CYR_SERIF_EM: [f32; 64] = [
+    722.2, 651.4, 667.0, 583.5, 722.2, 653.3, 984.4, 609.4, 818.4, 818.4, 694.8, 756.3, 927.2, 814.9, 744.1, 808.1,
+    609.9, 667.0, 618.7, 708.0, 790.0, 722.2, 808.1, 748.5, 1098.1, 1098.1, 762.2, 967.8, 640.6, 660.2, 1085.0, 696.8,
+    503.9, 540.5, 518.1, 439.9, 559.6, 483.4, 787.1, 473.6, 612.3, 612.3, 551.3, 581.1, 715.3, 608.9, 539.1, 601.6,
+    571.3, 454.1, 470.7, 500.0, 752.9, 504.9, 602.5, 572.3, 863.3, 864.3, 577.6, 757.8, 497.1, 486.3, 789.6, 547.9
+]
+
+/// Sans-serif Cyrillic advances (`А..Я`, `а..я`, U+0410..=U+044F) in thousandths of an em.
+priv const CYR_SANS_EM: [f32; 64] = [
+    667.0, 656.2, 667.0, 541.5, 677.2, 667.0, 923.3, 604.0, 718.8, 718.8, 582.5, 656.2, 833.0, 722.2, 777.8, 718.8,
+    667.0, 722.2, 610.8, 635.3, 760.3, 667.0, 739.7, 666.5, 916.5, 937.5, 791.5, 885.3, 656.2, 718.8, 1010.3, 722.2,
+    556.2, 572.8, 531.2, 364.7, 583.5, 556.2, 668.9, 458.5, 558.6, 558.6, 437.5, 583.5, 687.5, 552.2, 556.2, 541.5,
+    556.2, 500.0, 458.0, 500.0, 822.8, 500.0, 572.8, 521.0, 802.2, 822.8, 625.0, 718.8, 521.0, 510.3, 750.0, 541.5
+]
+
+/// Greek advances (`Α..Ω`, `α..ω`, U+0391..=U+03C9) in thousandths of an em.
+priv const GREEK_EM: [f32; 57] = [
+    670.9, 653.8, 583.5, 660.6, 653.3, 601.6, 814.9, 744.1, 389.6, 694.3, 673.8, 927.2, 767.1, 693.4, 744.1, 808.1,
+    609.9, 600.0, 603.5, 618.7, 615.2, 766.6, 710.4, 874.5, 778.8, 389.6, 615.2, 597.7, 468.3, 570.8, 295.4, 541.0,
+    597.7, 565.4, 513.7, 539.1, 468.3, 403.8, 570.8, 556.2, 295.4, 536.1, 487.8, 579.1, 501.5, 440.9, 539.1, 601.1,
+    557.6, 445.8, 572.8, 450.7, 541.0, 695.8, 506.3, 730.5, 714.8
+]
+
 /// How much wider the semibold cut of a face runs than the regular one its table holds.
 priv const SEMIBOLD_EM: f32 = 1.10
 
@@ -44,10 +70,10 @@ priv const MONO_EM: f32 = 0.60
 /// plus slack because the face standing in for them is not ours to choose.
 priv const WIDE_EM: f32 = 1.08
 
-/// The least room given to any other character a face has to borrow, such as Cyrillic or Greek.
-/// Their widest letters, Ш and Ю, pass an em, and a line has to end inside the column whatever
-/// it is made of: what runs past the edge would be confirmed without being seen.
-priv const OTHER_EM: f32 = 1.08
+/// Fallback room for unrecognized symbols, ligatures and multi-glyph code points (such as
+/// Roman numeral `Ⅷ` at 1.58 em or `‱` at 1.73 em) so a line never overflows the column
+/// and gets confirmed unseen.
+priv const OTHER_EM: f32 = 1.85
 
 /// An emoji without host metrics. Color faces draw them wider than their em.
 priv const EMOJI_EM: f32 = 1.40
@@ -58,9 +84,9 @@ priv const NARROW_EM: f32 = 0.85
 /// The Latin-1 characters that run wider than that: © ® ¼ ½ ¾ Æ Ð Þ æ þ.
 priv const LATIN_WIDE: [u32; 10] = [169u32, 174u32, 188u32, 189u32, 190u32, 198u32, 208u32, 222u32, 230u32, 254u32]
 
-/// The widest letters of other scripts a host is asked about. Few, because each one takes a
+/// Widest fallback glyphs a host is asked about. Few, because each one takes a
 /// place in the host's measure cache for every font.
-priv const BORROWED: [str; 3] = ["Ш", "Ю", "W"]
+priv const BORROWED: [str; 4] = ["‱", "Ⅷ", "Ш", "W"]
 
 /// Characters drawn over the one before them, or not drawn at all. The keycap at 0x20e3 is left
 /// out, because it turns the digit before it into an emoji.
@@ -85,12 +111,16 @@ priv const FULL_WIDTH: [(u32, u32); 11] = [
 pub struct Metrics {
     ascii: Vec<f32>
     punct: Vec<f32>
+    /// Effective em size for table-backed scripts (Cyrillic and Greek).
+    em: f32
+    /// 0 = sans, 1 = serif, 2 = mono.
+    script_style: u8
     /// One ideograph, kana or hangul syllable.
     wide: f32
     emoji: f32
     /// A Latin-1 character that is neither ASCII nor an accented letter.
     narrow: f32
-    /// Any character without an advance of its own, at the width of the widest of them.
+    /// Any unrecognized symbol or ligature, sized conservatively so it never overflows.
     other: f32
 }
 
@@ -105,6 +135,7 @@ pub fn Metrics.of(mut v: ui.View<Msg>, font: ui.Font) -> Metrics {
     let size = font.effective_pt()
     let mono = is_mono(font.face)
     let serif = font.face >= ui.FACE_USER
+    let script_style: u8 = if mono { 2u8 } else if serif { 1u8 } else { 0u8 }
     // Mono glyphs are all alike, so only a sans face tells whether the host measures at all.
     let probe = ui.Font.sized(size, if mono { ui.FACE_REGULAR } else { font.face })
     let uniform = v.measure_text("i", probe) == v.measure_text("W", probe)
@@ -142,6 +173,8 @@ pub fn Metrics.of(mut v: ui.View<Msg>, font: ui.Font) -> Metrics {
     Metrics {
         ascii
         punct
+        em
+        script_style
         wide: wide_advance(ideograph, size, WIDE_EM)
         emoji: wide_advance(picture, size, EMOJI_EM)
         narrow: size * NARROW_EM
@@ -149,9 +182,8 @@ pub fn Metrics.of(mut v: ui.View<Msg>, font: ui.Font) -> Metrics {
     }
 }
 
-/// The advance of a letter from another script, from the widest one the host measured (0 when
-/// it does not measure). A bold or wide face can draw it past the usual limit, and a smaller
-/// measurement may only be the box of a face that lacks the glyph.
+/// The advance of an unrecognized fallback symbol or ligature, from the widest one the
+/// host measured (0 when it does not measure).
 pub fn borrowed_advance(widest: f32, size: f32) -> f32 { std.num.max(widest, size * OTHER_EM) }
 
 /// The advance of one ideograph or emoji, from what the host measured (0 when it does not
@@ -196,6 +228,53 @@ priv fn base_letter(c: u32) -> u32 {
     if upper { base } else { base + 32u32 }
 }
 
+priv fn cyrillic_index(c: u32) -> Option<u64> {
+    if c >= 0x0410u32 && c <= 0x044fu32 { return .Some((c - 0x0410u32).to_u64()) }
+    match c {
+        0x0401u32 => .Some(5u64)   // Ё -> Е
+        0x0451u32 => .Some(37u64)  // ё -> е
+        0x0404u32 => .Some(5u64)   // Є -> Е
+        0x0454u32 => .Some(37u64)  // є -> е
+        0x040eu32 => .Some(19u64)  // Ў -> У
+        0x045eu32 => .Some(51u64)  // ў -> у
+        0x0490u32 => .Some(3u64)   // Ґ -> Г
+        0x0491u32 => .Some(35u64)  // ґ -> г
+        _ => .None
+    }
+}
+
+priv fn cyrillic_width(m: Metrics, c: u32) -> Option<f32> {
+    if c == 0x0406u32 || c == 0x0407u32 { return .Some(m.ascii[(73u32 - 32u32).to_u64()]) }
+    if c == 0x0456u32 || c == 0x0457u32 { return .Some(m.ascii[(105u32 - 32u32).to_u64()]) }
+    let .Some(ix) = cyrillic_index(c) else { return .None }
+    if m.script_style == 2u8 { return .Some(m.em * MONO_EM) }
+    let adv = if m.script_style == 1u8 { CYR_SERIF_EM[ix] } else { CYR_SANS_EM[ix] }
+    .Some(m.em * adv / 1000.0)
+}
+
+priv fn greek_width(m: Metrics, c: u32) -> Option<f32> {
+    let base: u32 = match c {
+        0x0386u32 => 0x0391u32
+        0x0388u32 => 0x0395u32
+        0x0389u32 => 0x0397u32
+        0x038au32 => 0x0399u32
+        0x038cu32 => 0x039fu32
+        0x038eu32 => 0x03a5u32
+        0x038fu32 => 0x03a9u32
+        0x03acu32 => 0x03b1u32
+        0x03adu32 => 0x03b5u32
+        0x03aeu32 => 0x03b7u32
+        0x03afu32 => 0x03b9u32
+        0x03ccu32 => 0x03bfu32
+        0x03cdu32 => 0x03c5u32
+        0x03ceu32 => 0x03c9u32
+        _ => c
+    }
+    if base < 0x0391u32 || base > 0x03c9u32 { return .None }
+    if m.script_style == 2u8 { return .Some(m.em * MONO_EM) }
+    .Some(m.em * GREEK_EM[(base - 0x0391u32).to_u64()] / 1000.0)
+}
+
 /// The advance of one character.
 pub fn Metrics.char_width(m: Metrics, c: u32) -> f32 {
     let b = base_letter(c)
@@ -205,16 +284,20 @@ pub fn Metrics.char_width(m: Metrics, c: u32) -> f32 {
         if PUNCT_CODES[i] == b { return m.punct[i] }
     }
     if b > 160u32 && b < 256u32 {
-        for wide in LATIN_WIDE { if b == wide { return m.other } }
+        for wide in LATIN_WIDE { if b == wide { return m.wide } }
         return m.narrow
     }
+    if b == 0x0152u32 || b == 0x0153u32 { return m.wide }
     if in_ranges(b, ZERO_WIDTH) { return 0.0 }
+    if cyrillic_width(m, b) is .Some(w) { return w }
+    if greek_width(m, b) is .Some(w) { return w }
     if in_ranges(b, FULL_WIDTH) { return m.wide }
     if in_ranges(b, EMOJI) { return m.emoji }
+    if b >= 0xfdf0u32 && b <= 0xfdffu32 { return m.em * 3.0 }
     match b {
         // The two-em and three-em dashes.
-        0x2e3au32 => m.other * 2.0
-        0x2e3bu32 => m.other * 3.0
+        0x2e3au32 => m.em * 2.15
+        0x2e3bu32 => m.em * 3.15
         _ => m.other
     }
 }
@@ -232,8 +315,8 @@ pub fn Metrics.fingerprint(m: Metrics) -> u64 {
     let hash = FNV_START
     for w in m.ascii { hash = mix(hash, std.f32.to_bits(w).to_u64()) }
     for w in m.punct { hash = mix(hash, std.f32.to_bits(w).to_u64()) }
-    for w in [m.wide, m.emoji, m.narrow, m.other] { hash = mix(hash, std.f32.to_bits(w).to_u64()) }
-    hash
+    for w in [m.em, m.wide, m.emoji, m.narrow, m.other] { hash = mix(hash, std.f32.to_bits(w).to_u64()) }
+    mix(hash, m.script_style.to_u64())
 }
 
 priv const FNV_START: u64 = 14695981039346656037u64

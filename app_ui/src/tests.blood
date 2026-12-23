@@ -236,8 +236,15 @@ test "borrowed characters measure as wide as they are drawn" {
     let m = app_ui.Metrics.of(mut v, ui.Font.sized(20.0, ui.FACE_USER))
     // Hangul, kana, ideographs and full-width forms.
     for c in ["한", "ᄀ", "あ", "カ", "漢", "、", "Ａ", "￥", "𠀀"] { assert std.f32.abs(m.width(c) - 21.6) < 0.01 }
-    // Any letter of another script may be one of its widest, and so may a Latin ligature.
-    for c in ["Ш", "ш", "Ю", "ж", "Ω", "ع", "ł", "Œ", "Æ", "æ", "Þ", "©", "½"] { assert std.f32.abs(m.width(c) - 21.6) < 0.01 }
+    // Wide Latin ligatures and signs get full-width room.
+    for c in ["Œ", "Æ", "æ", "Þ", "©", "½"] { assert std.f32.abs(m.width(c) - 21.6) < 0.01 }
+    // Cyrillic and Greek use proportional per-letter advances (wide letters like Ш/Ю stay wide,
+    // while lowercase prose letters match rendered widths for accurate selection hit-testing).
+    assert m.width("Ш") >= 21.6 && m.width("Ю") >= 21.0
+    assert m.width("Привет") > 60.0 && m.width("Привет") < 78.0
+    assert m.width("Ω") > 14.0 && m.width("α") < 13.0
+    // Unrecognized symbols/ligatures (e.g. Roman numeral Ⅷ at 1.58em, ‱ at 1.73em) get conservative 1.85em room.
+    for c in ["Ⅷ", "‱", "ع", "ł"] { assert std.f32.abs(m.width(c) - 37.0) < 0.01 }
     // Noto Color Emoji draws these 1.245 em wide. A keycap widens the digit it follows.
     for c in ["🙂", "🚀", "❤", "⏰", "⭐", "1\u{fe0f}\u{20e3}"] { assert m.width(c) >= 24.9 }
     for c in ["£", "«", "ß", "¿", "±"] { assert std.f32.abs(m.width(c) - 17.0) < 0.01 }
@@ -253,10 +260,10 @@ test "a face's box for a missing ideograph is not taken for its width" {
     for measured in [10.0f32, 0.0f32] { assert std.f32.abs(app_ui.wide_advance(measured, 20.0, 1.08) - 21.6) < 0.01 }
 }
 
-test "letters of other scripts get the room of their widest letter" {
-    // Noto Serif Bold draws Ш 1.14 em wide, Liberation Serif 1.01 em, and a host may not measure.
-    assert app_ui.borrowed_advance(22.8, 20.0) == 22.8
-    for measured in [20.2f32, 12.0f32, 0.0f32] { assert std.f32.abs(app_ui.borrowed_advance(measured, 20.0) - 21.6) < 0.01 }
+test "unrecognized glyphs get conservative fallback room" {
+    // ‱ (1.734em) and Ⅷ (1.575em) stay safely below the 1.85em fallback; wider host glyphs win.
+    assert app_ui.borrowed_advance(40.0, 20.0) == 40.0
+    for measured in [31.5f32, 20.2f32, 0.0f32] { assert std.f32.abs(app_ui.borrowed_advance(measured, 20.0) - 37.0) < 0.01 }
 }
 
 test "the Aa card changes type and theme at once and stops at its limits" {
@@ -416,7 +423,7 @@ test "lines of full-width text end inside the column" {
 
 test "text in other scripts wraps before it runs off the page" {
     // The widest advances the installed serif and emoji faces draw these with, in ems.
-    let drawn: [(str, f32); 6] = [("Ш", 1.08), ("Ю", 1.08), ("漢", 1.0), ("🙂", 1.245), ("и\u{306}Ш", 1.62), ("Æ", 1.0)]
+    let drawn: [(str, f32); 8] = [("Ш", 1.08), ("Ю", 1.08), ("漢", 1.0), ("🙂", 1.245), ("и\u{306}Ш", 1.62), ("Æ", 1.0), ("Ⅷ", 1.58), ("‱", 1.74)]
     for sample in drawn {
         let (unit, em) = sample
         let s = with_book(unbroken_book(unit, 28u64))
@@ -2111,4 +2118,53 @@ test "unvalidated u32.MAX library progress renders safely without overflow" {
     assert badge == "Saved · Ch. 4294967296, ¶4294967296"
     send(mut w, mut s, .OpenLibrary { close_sheet: false })
     assert w.node_count() > 20u64
+}
+
+test "Cyrillic hit testing selects the clicked word and Roman numeral VIII wraps cleanly" {
+    let book = core.Book {
+        id: "cyrillic-select"
+        title: "Cyrillic"
+        author: "Tester"
+        chapters: [core.Chapter { title: "Глава 1", paragraphs: ["Привет мир"] }]
+    }
+    let w = open_scene(1100.0, 760.0)
+    let s = with_book(book)
+    render(mut w, s)
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    let line = rect(w, line_id(0u64))
+    let y = line.y + line.h * 0.5
+    // At 19pt Serif, "Привет " is ~70.4px and "мир" spans ~70.4..106.5px.
+    // At 390px viewport width (line.x ≈ 22px), viewport x = 110 lands at dx ≈ 88px inside "мир".
+    tick(mut w, mut s, 1000u64)
+    for dx in [78.0f32, 88.0, 100.0] {
+        let x = line.x + dx
+        click(mut w, mut s, x, y)
+        click(mut w, mut s, x, y)
+        let .Some(sel) = s.selection else {
+            assert false
+            return
+        }
+        assert core.selected_text(s.book, sel) == "мир"
+        send(mut w, mut s, .ClearSelection)
+    }
+    let x = line.x + 88.0
+    click(mut w, mut s, x, y)
+    click(mut w, mut s, x, y)
+    send(mut w, mut s, .Define)
+    assert s.history.len() == 1u64 && s.history[0u64].question == "Define “мир” in context."
+
+    // 16 Roman numeral Ⅷ (U+2167, 1.575em in DejaVu Serif) at 390x760 must wrap (<= 11 per line).
+    let roman = with_book(unbroken_book("Ⅷ", 16u64))
+    let w2 = open_scene(390.0, 760.0)
+    render(mut w2, roman)
+    let pgs = pages_at(roman, 390.0, 760.0)
+    let para1_lines: u64 = 0u64
+    for ln in pgs[0u64].lines {
+        if ln.para == 1u32 {
+            para1_lines += 1u64
+            let count = (ln.end_byte - ln.start_byte) / "Ⅷ".len()
+            assert count <= 11u64
+        }
+    }
+    assert para1_lines >= 2u64
 }
