@@ -242,6 +242,55 @@ test "a broken or empty navigation file never stops the book from loading" {
     assert_outline(core.load_epub_bytes(epub([one(), two()], "$NAV_ITEM$NCX_ITEM", "", files)?, "x")?, "0s Only 1.0-2.0")
 }
 
+priv fn ncx_item(id: str, href: str) -> str {
+    "<item id=\"$id\" href=\"$href\" media-type=\"$NCX\"/>"
+}
+
+/// Loads a two-chapter book whose manifest lists `manifest`, with `files` beside it.
+priv fn with_ncx_items(manifest: str, files: [File]) -> core.Book fails { zip.Error, core.LoadError } {
+    core.load_epub_bytes(epub([one(), two()], manifest, "", files)?, "x")?
+}
+
+test "repeated NCX declarations are read once and do not use up the candidates" {
+    // Read for every declaration, this would parse several gigabytes.
+    let bad = File { path: "ncx/bad.ncx", text: "<ncx><navMap>${"<x/>".repeat(250000)}" }
+    let manifest = ""
+    let spellings = ["ncx/bad.ncx", "./ncx/bad.ncx", "ncx/bad.ncx#a", "ncx/%62ad.ncx", "Text/../ncx/bad.ncx"]
+    for i in 0..5000u64 { manifest.push(ncx_item("bad$i", spellings[i % spellings.len()])) }
+    assert_outline(with_ncx_items(manifest, [bad.clone()])?, HEADINGS_ONLY)
+
+    manifest.push(NCX_ITEM)
+    assert_outline(with_ncx_items(manifest, [bad, ncx_file(point("Only", "../Text/c2.xhtml", ""))])?, "0s Only 1.0-2.0")
+}
+
+test "only so many NCX files are tried" {
+    let good = ncx_file(point("Only", "../Text/c2.xhtml", ""))
+    let cases = [(15u64, "0s Only 1.0-2.0"), (16u64, HEADINGS_ONLY), (2000u64, HEADINGS_ONLY)]
+    for c in cases {
+        let manifest = ""
+        let files: Vec<File> = [good.clone()]
+        for i in 0..c.0 {
+            manifest.push(ncx_item("bad$i", "ncx/bad$i.ncx"))
+            files.push(File { path: "ncx/bad$i.ncx", text: "<ncx>" })
+        }
+        manifest.push(NCX_ITEM)
+        assert_outline(with_ncx_items(manifest, files)?, c.1)
+    }
+}
+
+test "navigation files share one byte allowance" {
+    let filler = " ".repeat(3 * 1024 * 1024)
+    let big_bad = File { path: "ncx/bad.ncx", text: "<ncx>$filler" }
+    let big_good = File { path: "ncx/big.ncx", text: "<ncx><navMap>${point("Big", "../Text/c2.xhtml", "")}</navMap>$filler</ncx>" }
+    let bad_item = ncx_item("bad", "ncx/bad.ncx")
+    let big_item = ncx_item("big", "ncx/big.ncx")
+    // Alone it fits; after another file of its size it does not, but a small one still does.
+    assert_outline(with_ncx_items(big_item, [big_good.clone()])?, "0s Big 1.0-2.0")
+    assert_outline(with_ncx_items("$bad_item$big_item", [big_bad.clone(), big_good.clone()])?, HEADINGS_ONLY)
+    let files = [big_bad, big_good, ncx_file(point("Only", "../Text/c2.xhtml", ""))]
+    assert_outline(with_ncx_items("$bad_item$big_item$NCX_ITEM", files)?, "0s Only 1.0-2.0")
+}
+
 test "headings in asides and navs are not listed" {
     let doc = page("<h1>One</h1><p>A.</p><aside><h2>Box</h2><p>B.</p></aside><nav><h2>Links</h2></nav><h2>Real</h2><h4>Minor</h4><p>C.</p>")
     let book = core.load_epub_bytes(epub([doc], "", "", [])?, "x")?
@@ -292,6 +341,27 @@ test "text without headings has one entry" {
     assert_outline(txt("Just text.\n\nMore.")?, "0C Fallback 0.0-1.0")
     assert_outline(txt("# Title\n\nJust text.")?, "0C Title 0.0-1.0")
     assert_outline(txt("Text.\n\n```\n# not one\n```")?, "0C Fallback 0.0-1.0")
+}
+
+test "a flood of headings is cut from the contents but not from the book" {
+    let chapters = ""
+    for i in 0..10050u64 { chapters.push("## H$i\n\nP$i.\n\n") }
+    let many = txt(chapters)?
+    assert many.chapters.len() == 10050 && many.toc.len() == 10000
+    assert many.chapters[10049].title == "H10049" && many.chapters[10049].paragraphs == ["P10049."]
+    assert many.toc[9999].title == "H9999"
+    assert_consistent(many)
+    assert core.chapter_toc(many).len() == 10000
+
+    // Headings within one chapter, after a chapter that has none of its own.
+    let sections = "Front.\n\n## One\n\n"
+    for i in 0..10050u64 { sections.push("### S$i\n\n") }
+    sections.push("Chapter 2\n\nEnd.")
+    let book = txt(sections)?
+    assert book.chapters.len() == 3 && book.toc.len() == 10000
+    assert book.chapters[1].paragraphs.len() == 10050 && book.chapters[1].paragraphs[10049] == "S10049"
+    assert book.chapters[2].title == "Chapter 2" && book.chapters[2].paragraphs == ["End."]
+    assert_consistent(book)
 }
 
 // --- spoilers ---

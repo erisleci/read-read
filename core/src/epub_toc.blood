@@ -41,6 +41,19 @@ priv struct LinkTarget {
 
 priv const NO_DOC: u32 = std.u32.MAX
 
+/// Most navigation files tried for one book.
+priv const MAX_NAV_CANDIDATES: u64 = 16
+
+/// Most bytes of navigation files read for one book, all candidates together.
+priv const MAX_NAV_BYTES: u64 = 4 * 1024 * 1024
+
+/// What the navigation files of one book may still cost: each archive entry is read at most
+/// once, however many manifest items name it.
+priv struct NavBudget {
+    tried: Vec<u64>
+    bytes_left: u64
+}
+
 /// The spine documents, and which of them each archive entry is.
 priv struct SpineMap {
     docs: Vec<SpineDoc>
@@ -59,13 +72,15 @@ priv fn epub_toc(
     key: std.crypto.SipKey,
 ) -> Vec<TocEntry> {
     let base = directory_of(opf_path)
+    let budget = NavBudget { tried: [], bytes_left: MAX_NAV_BYTES }
     let nav: Vec<TocLink> = []
     if pkg.nav is .Some(item) {
-        nav = read_links(archive, opts, spine, base, item.href, .Some(content_markup(item) ?? .Xhtml))
+        nav = read_links(archive, opts, spine, mut budget, base, item.href, .Some(content_markup(item) ?? .Xhtml))
     }
     let ncx: Vec<TocLink> = []
     for href in pkg.ncx {
-        if ncx.is_empty() { ncx = read_links(archive, opts, spine, base, href, .None) }
+        if !ncx.is_empty() || budget.tried.len() >= MAX_NAV_CANDIDATES { break }
+        ncx = read_links(archive, opts, spine, mut budget, base, href, .None)
     }
     let links = if ncx.len() > nav.len() { merge_links(ncx, nav, key) } else { merge_links(nav, ncx, key) }
     let toc = if links.is_empty() { spine_toc(spine, chapters) } else { linked_toc(links, spine) }
@@ -75,16 +90,24 @@ priv fn epub_toc(
 }
 
 /// The usable entries of the navigation file `href`: a nav document in the given markup, or
-/// an NCX for `.None`. A missing or damaged file has none, since the text is still readable.
+/// an NCX for `.None`. A missing or damaged file has none, since the text is still readable;
+/// neither does one already tried or too large for what is left of `budget`.
 priv fn read_links(
     archive: zip.Archive,
     opts: zip.Options,
     spine: SpineMap,
+    mut budget: NavBudget,
     base: str,
     href: str,
     markup: Option<Markup>,
 ) -> Vec<TocLink> {
     let .Ok((entry, path)) = try locate(archive, base, href) else { return [] }
+    if budget.tried.contains(entry) { return [] }
+    budget.tried.push(entry)
+    // Inflating stops at the declared size, so charging it up front bounds the work.
+    let size = archive.entries()[entry].uncompressed_size
+    if size > budget.bytes_left { return [] }
+    budget.bytes_left -= size
     let .Ok(data) = try read_entry(archive, entry, opts) else { return [] }
     let parsed = if markup is .Some(m) { try parse_nav(data, m) } else { try parse_ncx(data) }
     let .Ok(points) = parsed else { return [] }

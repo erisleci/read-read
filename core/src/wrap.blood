@@ -218,11 +218,42 @@ pub fn word_bounds_at(text: str, byte_offset: u64) -> (u64, u64) {
             if char_at(text, hit) == 32u32 { return (at, at) }
         }
     }
-    let start = hit
+    (word_start(text, hit), word_end(text, hit))
+}
+
+/// The start of the word holding the character at `i`.
+priv fn word_start(text: str, i: u64) -> u64 {
+    let start = i
     while start > 0u64 && in_word(text, prev_boundary(text, start)) { start = prev_boundary(text, start) }
-    let end = next_boundary(text, hit)
+    start
+}
+
+/// The end of the word holding the character at `i`.
+priv fn word_end(text: str, i: u64) -> u64 {
+    let end = next_boundary(text, i)
     while end < text.len() && in_word(text, end) { end = next_boundary(text, end) }
-    (start, end)
+    end
+}
+
+/// The whole of the last word starting before `from_byte`, or `(0, 0)` without one. Takes
+/// time in the word and what lies between, so stepping word by word stays linear.
+pub fn prev_word_bounds(text: str, from_byte: u64) -> (u64, u64) {
+    let hit = text.floor_char_boundary(std.num.min(from_byte, text.len()))
+    loop {
+        if hit == 0u64 { return (0u64, 0u64) }
+        hit = prev_boundary(text, hit)
+        if in_word(text, hit) { break }
+    }
+    (word_start(text, hit), word_end(text, hit))
+}
+
+/// The whole of the first word ending after `from_byte`, or `(text.len(), text.len())`
+/// without one. Takes time in the word and what lies between.
+pub fn next_word_bounds(text: str, from_byte: u64) -> (u64, u64) {
+    let hit = text.floor_char_boundary(std.num.min(from_byte, text.len()))
+    while hit < text.len() && !in_word(text, hit) { hit = next_boundary(text, hit) }
+    if hit >= text.len() { return (text.len(), text.len()) }
+    (word_start(text, hit), word_end(text, hit))
 }
 
 /// The character boundary in `line_text` nearest to `rel_x` points from its left edge.

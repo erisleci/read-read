@@ -86,8 +86,10 @@ pub fn load_txt_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadErro
     book
 }
 
-/// Files a heading at the start of what comes next in the open chapter.
+/// Files a heading at the start of what comes next in the open chapter. Past the size of a
+/// table of contents, headings only stay in the text.
 priv fn note_heading(mut b: TxtBuilder, title: str, level: u64, kind: TocKind) {
+    if b.headings.len() >= MAX_TOC_ENTRIES { return }
     b.headings.push(TxtHeading { title: title.clone(), level, kind, chapter: b.chapters.len(), para: b.paragraphs.len() })
 }
 
@@ -115,6 +117,7 @@ priv fn txt_toc(book: Book, headings: Vec<TxtHeading>) -> Vec<TocEntry> {
         levels.push(2)
     }
     for h in headings {
+        if toc.len() >= MAX_TOC_ENTRIES { break }
         // A last heading with no text after it leads nowhere.
         if h.chapter >= book.chapters.len() { continue }
         toc.push(toc_start(h.title, h.chapter.to_u32(), h.para.to_u32(), next_depth(mut scopes, h.level, true), h.kind))

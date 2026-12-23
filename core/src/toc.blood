@@ -1,6 +1,6 @@
 namespace core
 
-/// Most entries kept from a book's own table of contents.
+/// Most entries in a table of contents, and most headings recorded for one.
 priv const MAX_TOC_ENTRIES: u64 = 10_000
 
 /// Deepest nesting shown; anything deeper joins the last level.

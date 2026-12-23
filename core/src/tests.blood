@@ -151,6 +151,76 @@ test "word bounds" {
     assert g == h
 }
 
+/// Every word of `text` going forward, checking that going backward finds the same ones.
+priv fn stepped_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let ends: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    loop {
+        let (a, b) = core.next_word_bounds(text, at)
+        if a == b { break }
+        words.push(text[a..b].clone())
+        ends.push((a, b))
+        at = b
+    }
+    at = text.len()
+    let i = ends.len()
+    while i > 0 {
+        i -= 1
+        let (a, b) = core.prev_word_bounds(text, at)
+        assert a == ends[i].0 && b == ends[i].1
+        at = a
+    }
+    assert core.prev_word_bounds(text, at) == (0u64, 0u64)
+    words
+}
+
+test "stepping by words over apostrophes, punctuation and UTF-8" {
+    assert stepped_words("one two  three") == ["one", "two", "three"]
+    assert stepped_words("Don't stop, o’clock!") == ["Don't", "stop", "o’clock"]
+    assert stepped_words("'quoted' rock-'n'-roll the dogs' bones") == ["quoted", "rock", "n", "roll", "the", "dogs", "bones"]
+    assert stepped_words("  “éclair” — naïve… 日本語 ‖ 42 ") == ["éclair", "naïve", "日本語", "42"]
+    for none in ["", " ", "... — !", "'"] { assert stepped_words(none).is_empty() }
+}
+
+test "stepping by words from inside, between and past them" {
+    let t = "ab, cdé fg"
+    // Inside a word, and inside one of its characters, the whole word is found.
+    for at in [5u64, 6, 7] {
+        assert core.prev_word_bounds(t, at) == (4u64, 8u64)
+        assert core.next_word_bounds(t, at) == (4u64, 8u64)
+    }
+    // Between words and at their edges.
+    assert core.prev_word_bounds(t, 4) == (0u64, 2u64)
+    assert core.next_word_bounds(t, 2) == (4u64, 8u64)
+    assert core.prev_word_bounds(t, 8) == (4u64, 8u64)
+    assert core.next_word_bounds(t, 8) == (9u64, 11u64)
+    // The ends of the text and beyond.
+    assert core.prev_word_bounds(t, 0) == (0u64, 0u64)
+    assert core.next_word_bounds(t, t.len()) == (11u64, 11u64)
+    assert core.prev_word_bounds(t, std.u64.MAX) == (9u64, 11u64)
+    assert core.next_word_bounds(t, std.u64.MAX) == (11u64, 11u64)
+    assert core.next_word_bounds("ab ...", 2) == (6u64, 6u64)
+}
+
+test "stepping over a very long unbroken word is linear" {
+    let word = "漢".repeat(4000)
+    let t = "a $word b"
+    let end = 2 + word.len()
+    assert core.next_word_bounds(t, 1) == (2u64, end)
+    assert core.prev_word_bounds(t, end + 1) == (2u64, end)
+    assert core.next_word_bounds(t, end) == (end + 1, end + 2)
+    assert core.prev_word_bounds(t, 2) == (0u64, 1u64)
+    assert core.next_word_bounds(t, 6002) == (2u64, end) && core.prev_word_bounds(t, 6002) == (2u64, end)
+    // Looking the word up again from each of its characters would never finish at this size.
+    let long = "漢".repeat(500000)
+    assert core.next_word_bounds(long, 0) == (0u64, long.len())
+    assert core.prev_word_bounds(long, long.len()) == (0u64, long.len())
+    let gap = "—".repeat(500000)
+    assert core.next_word_bounds("${gap}a", 0) == (gap.len(), gap.len() + 1)
+    assert core.prev_word_bounds("a$gap", gap.len() + 1) == (0u64, 1u64)
+}
+
 test "hit test picks the nearest boundary" {
     assert core.hit_test_line_x("abc", -5.0, mono) == 0u64
     assert core.hit_test_line_x("abc", 14.0, mono) == 1u64

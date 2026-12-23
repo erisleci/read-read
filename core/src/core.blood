@@ -55,10 +55,10 @@ pub struct Book {
     toc: Vec<TocEntry> = []
 }
 
-/// A flat table of contents with one entry per chapter.
+/// A flat table of contents with one entry per chapter, up to the most one may have.
 pub fn chapter_toc(book: Book) -> Vec<TocEntry> {
     let toc: Vec<TocEntry> = []
-    for i in 0..book.chapters.len() {
+    for i in 0..std.num.min(book.chapters.len(), MAX_TOC_ENTRIES) {
         toc.push(toc_start(book.chapters[i].title, i.to_u32(), 0, 0, .Chapter))
     }
     finish_toc(mut toc, book.chapters.len())
