@@ -80,6 +80,9 @@ priv fn end_block(mut b: TxtBuilder) {
     b.block_fenced = false
     if text.is_empty() { return }
     if !fenced && (lines == 1 && is_chapter_heading(text) || lines == 2 && is_two_line_heading(raw)) {
+        // Ignore repeated page running headers (e.g. "Chapter 1: ..." on every page
+        // of PDF-extracted text) instead of splitting each page into a new chapter.
+        if !b.title.is_empty() && text.eq_ignore_ascii_case(b.title) { return }
         start_chapter(mut b, move text)
     } else {
         b.paragraphs.push(text)

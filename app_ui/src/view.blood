@@ -55,11 +55,14 @@ priv fn top_bar(s: State, mut v: ui.View<Msg>, look: Look) {
         "No chapters"
     } else {
         let number = s.chapter.to_u64() + 1u64
-        "Chapter $number of $count"
+        let para_count = if s.chapter.to_u64() < count { s.book.chapters[s.chapter.to_u64()].paragraphs.len() } else { 0u64 }
+        let p_word = if para_count == 1u64 { "para" } else { "paras" }
+        "Chapter $number of $count ($para_count $p_word)"
     }
     v.col("bar", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 10.0), style: look.bar }) { mut v =>
         v.row("main", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
             v.button_styled("library", "Library", look.button, .OpenLibrary)
+            v.button_styled("chapters", "Chapters", look.button, .OpenChapters)
             v.text("title", s.book.title, look.title)
             v.spacer("gap", .Fill, .Fixed(1.0))
             v.button_styled("smaller", "A-", look.button, .FontSmaller)
@@ -357,11 +360,73 @@ priv fn library_view(s: State, mut v: ui.View<Msg>, vw: f32, look: Look) {
     }
 }
 
+priv fn chapters_view(s: State, mut v: ui.View<Msg>, vw: f32, look: Look) {
+    let column = std.num.max(std.num.min(vw - 32.0, LIBRARY_MAX), 240.0)
+    let inner = std.num.max(column - 32.0, 180.0)
+    let title_m = Metrics.of(mut v, ui.Font.sized(15.0, ui.FACE_SEMIBOLD))
+    let ui_m = Metrics.of(mut v, ui.Font.sized(12.0, ui.FACE_REGULAR))
+    let at = s.horizon.confirmed
+    let has_horizon = (at != core.ReadingPos {})
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: look.page }) { mut v =>
+        v.col("chapters_bar", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 12.0), style: look.bar }) { mut v =>
+            v.row("main", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.button_styled("back", "Back to reader", look.button, .BackToReader)
+                v.text("title", "Chapters", look.title)
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                let total = s.book.chapters.len()
+                v.text("count", "$total chapters", look.muted)
+            }
+        }
+        if !s.status_notice.is_empty() { notice_bar(s, mut v, vw, look) }
+        v.col(s.book.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("chapters_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("page", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 20.0) }) { mut v =>
+                    v.col("list", ui.Box { w: .Fixed(column), gap: 10.0 }) { mut v =>
+                        for i in 0..s.book.chapters.len() {
+                            let ch = s.book.chapters[i]
+                            let num = i + 1u64
+                            let p_count = ch.paragraphs.len()
+                            let p_label = if p_count == 1u64 { "1 paragraph" } else { "$p_count paragraphs" }
+                            let is_cur = i == s.chapter.to_u64()
+                            let status = if !has_horizon {
+                                if is_cur { "Current" } else { "" }
+                            } else if i < at.chapter.to_u64() {
+                                "Read"
+                            } else if i == at.chapter.to_u64() {
+                                "Spoiler horizon here"
+                            } else {
+                                "Past horizon"
+                            }
+                            let meta = if status.is_empty() { p_label } else { "$p_label · $status" }
+                            let label = "$num. ${ch.title}"
+                            let btn_style = if is_cur { look.accent_button } else { look.button }
+                            let btn_text = if is_cur { "Current" } else { "Open" }
+                            let text_w = std.num.max(inner - 96.0, 100.0)
+                            v.row_ix(i, ui.Box { w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 12.0), style: look.card }) { mut v =>
+                                v.col("info", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                    wrapped_block(mut v, 0u64, label, text_w, 20.0, title_m, look.ui_text)
+                                    wrapped_block(mut v, 1u64, meta, text_w, 16.0, ui_m, if is_cur { look.accent } else { look.muted })
+                                }
+                                v.button_styled("go", btn_text, btn_style, .JumpChapter { index: i.to_u32() })
+                            }
+                        }
+                        v.spacer("end", .Fill, .Fixed(32.0))
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let look = Look.of(mut v, s.font_pt)
     let vw = v.width()
     if s.screen is .Library {
         library_view(s, mut v, vw, look)
+        return
+    }
+    if s.screen is .Chapters {
+        chapters_view(s, mut v, vw, look)
         return
     }
     let narrow = vw < NARROW

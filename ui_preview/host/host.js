@@ -1194,17 +1194,29 @@ export async function start(opts = {}) {
       }
       if (e.defaultPrevented || !noMod || e.isComposing) return
       if (isTextTarget(e.target)) { syncKeyMode(); return }
-      if (e.key === 'PageDown' || e.key === 'PageUp') {
+      const isScrollKey = e.key === 'PageDown' || e.key === 'PageUp'
+        || e.key === 'ArrowDown' || e.key === 'ArrowUp'
+        || e.key === 'Home' || e.key === 'End'
+        || (e.key === ' ' && !isInteractiveOutside(e.target) && !access.contains(e.target) && !accessOverlay.contains(e.target))
+      if (isScrollKey) {
         syncKeyMode()
-        if (e.shiftKey) return
+        if (e.shiftKey && e.key !== ' ') return
         const active = document.activeElement
         if (active && !isRootTarget(active) && !inSurface(active)) return
         if (!inSurface(e.target) && !(captureScroll && isRootTarget(e.target))) return
-        // PageDown scrolls the viewport down -> negative EV_SCROLL content-motion delta.
-        const delta = (e.key === 'PageDown' ? -1 : 1) * Math.round((height || 600) * 0.85)
+        // Negative EV_SCROLL dy scrolls viewport down; positive scrolls up.
+        const pageStep = Math.round((height || 600) * 0.85)
+        let delta = 0
+        if (e.key === 'PageDown') delta = -pageStep
+        else if (e.key === 'PageUp') delta = pageStep
+        else if (e.key === 'ArrowDown') delta = -72
+        else if (e.key === 'ArrowUp') delta = 72
+        else if (e.key === ' ') delta = e.shiftKey ? pageStep : -pageStep
+        else if (e.key === 'Home') delta = 1_000_000
+        else if (e.key === 'End') delta = -1_000_000
         const sy = clampI32(delta * 16)
         if (sy === 0) return
-        if (dispatchScroll([Math.round(width * 8), Math.round(height * 8)], 0, sy)) {
+        if (dispatchScroll([Math.round(width * 5), Math.round(height * 8)], 0, sy)) {
           e.preventDefault()
         }
         return

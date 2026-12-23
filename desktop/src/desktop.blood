@@ -145,6 +145,10 @@ priv fn read_book_file_bounded(path: str) -> Result<Vec<u8>, str> needs { std.sy
 priv fn window_title(s: app_ui.State) -> str {
     match s.screen {
         .Library => "read-read — Library"
+        .Chapters => {
+            let title = s.book.title.clone()
+            if title.is_empty() { "read-read — Chapters" } else { "read-read — $title (Chapters)" }
+        }
         .Reader => {
             let title = s.book.title.clone()
             if title.is_empty() { "read-read" } else { "read-read — $title" }

@@ -466,3 +466,21 @@ test "reader and chat scroll containers are keyed per book identity" {
     assert w.rect_of(column_id_for("sample-tidewright", 0u64)).is_none()
     assert w.rect_of(ui.key("root").child("body").child("panel").child("sample-observatory").child("chat_scroll")).is_some()
 }
+
+test "chapters table of contents jumps cleanly without moving the spoiler horizon" {
+    let w = open_scene()
+    let s = app_ui.State.default()
+    send(mut w, mut s, .SelectStart { para: 1u32, at: 0u64 })
+    send(mut w, mut s, .ConfirmHere)
+    let saved_horizon = s.horizon.confirmed
+
+    send(mut w, mut s, .OpenChapters)
+    assert s.screen == .Chapters
+    let ch2_btn = ui.key("root").child("sample-tidewright").child("chapters_scroll").child("page").child("list").index(2u64).child("go")
+    assert w.rect_of(ch2_btn).is_some()
+
+    send(mut w, mut s, .JumpChapter { index: 2u32 })
+    assert s.screen == .Reader
+    assert s.chapter == 2u32
+    assert s.horizon.confirmed == saved_horizon
+}

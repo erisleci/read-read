@@ -156,8 +156,21 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.anchor = .None
             s.screen = .Library
         }
+        .OpenChapters => {
+            s.selection = .None
+            s.anchor = .None
+            s.screen = .Chapters
+        }
         .BackToReader => {
             s.screen = .Reader
+        }
+        .JumpChapter { index } => {
+            if index.to_u64() < s.book.chapters.len() {
+                if index != s.chapter {
+                    show_chapter(mut s, index)
+                }
+                s.screen = .Reader
+            }
         }
         .SelectBook { index } => {
             if index >= s.library.len() { return }

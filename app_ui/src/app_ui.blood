@@ -9,6 +9,7 @@ pub const FONT_MAX: f32 = 28.0
 @derive(Copy, Eq)
 pub enum Screen {
     Library
+    Chapters
     Reader
 }
 
@@ -30,7 +31,9 @@ pub enum Msg {
     InputChanged { value: str }
     Send
     OpenLibrary
+    OpenChapters
     BackToReader
+    JumpChapter { index: u32 }
     SelectBook { index: u64 }
     RequestOpenBook
     DismissNotice

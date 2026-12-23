@@ -494,6 +494,16 @@ test "classic chapter heading inside a Markdown fence does not split chapters" {
     assert book.chapters[0].paragraphs.len() == 4u64
 }
 
+test "repeated running chapter headers in plain text do not split pages into fake chapters" {
+    let text = "Chapter 1: Architecture\n\nPage one text.\n\nChapter 1: Architecture\n\nPage two text.\n\nChapter 1: Architecture\n\nPage three text.\n\nChapter 2: Trade-Offs\n\nNext chapter text."
+    let book = txt(text)?
+    assert book.chapters.len() == 2u64
+    assert book.chapters[0].title == "Chapter 1: Architecture"
+    assert paras(book, 0) == "Page one text.|Page two text.|Page three text."
+    assert book.chapters[1].title == "Chapter 2: Trade-Offs"
+    assert paras(book, 1) == "Next chapter text."
+}
+
 // --- format detection ---
 
 test "PDF files are refused by content and by name" {
