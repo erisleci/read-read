@@ -52,6 +52,36 @@ pub struct ChatMessageRecord {
     created_at: i64
 }
 
+/// Reader appearance and layout, kept as one local row.
+@derive(Eq)
+pub struct PreferencesRecord {
+    /// "light", "sepia", "dark" or "black".
+    theme: str
+    /// "serif", "sans" or "mono".
+    font_family: str
+    /// Type size in points; finite and positive.
+    font_pt: f32
+    /// "tight", "normal" or "loose".
+    leading: str
+    /// "narrow", "medium" or "wide".
+    measure: str
+    nav_open: bool
+    panel_open: bool
+    updated_at: i64
+}
+
+@derive(Eq)
+pub struct BookmarkRecord {
+    /// Assigned by the database; ignored when adding.
+    id: i64 = 0i64
+    book_id: str
+    chapter: u32
+    para: u32
+    byte_offset: u64
+    excerpt: str
+    created_at: i64
+}
+
 pub enum HorizonStatus {
     Valid { horizon: core.ReadingHorizon }
     Invalidated { reason: str }
@@ -124,6 +154,34 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 
 priv const CREATE_CHAT_INDEX: str = "CREATE INDEX IF NOT EXISTS idx_chat_messages_book_id ON chat_messages (book_id, id)"
 
+priv const CREATE_PREFERENCES: str = """
+CREATE TABLE IF NOT EXISTS preferences (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    theme TEXT NOT NULL,
+    font_family TEXT NOT NULL,
+    font_pt REAL NOT NULL,
+    leading TEXT NOT NULL,
+    measure TEXT NOT NULL,
+    nav_open INTEGER NOT NULL,
+    panel_open INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+)
+"""
+
+priv const CREATE_BOOKMARKS: str = """
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id TEXT NOT NULL,
+    chapter INTEGER NOT NULL,
+    para INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    excerpt TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+)
+"""
+
+priv const CREATE_BOOKMARKS_INDEX: str = "CREATE INDEX IF NOT EXISTS idx_bookmarks_book_pos ON bookmarks (book_id, chapter, para, byte_offset)"
+
 priv const SELECT_BOOKS: str = "SELECT id, title, author, format, file_path, parser_version, added_at, updated_at FROM books"
 
 /// Open the database file at `path`, creating it and its tables when missing.
@@ -162,6 +220,9 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Store
     execute(mut db, CREATE_PROGRESS, [])?
     execute(mut db, CREATE_CHAT, [])?
     execute(mut db, CREATE_CHAT_INDEX, [])?
+    execute(mut db, CREATE_PREFERENCES, [])?
+    execute(mut db, CREATE_BOOKMARKS, [])?
+    execute(mut db, CREATE_BOOKMARKS_INDEX, [])?
 }
 
 /// Insert a book, or refresh an existing one while keeping its `added_at`.
@@ -202,11 +263,12 @@ pub fn Store.list_books(mut s: Store) -> Vec<BookRecord> needs { std.sys.Fs } fa
     books
 }
 
-/// Remove a book with its progress and chat history, all or nothing.
+/// Remove a book with its progress, chat history and bookmarks, all or nothing.
 pub fn Store.delete_book(mut s: Store, book_id: str) needs { std.sys.Fs } fails { StoreError } {
     let key: Vec<bsqlite.OwnedVal> = [text(book_id)]
     try {
         s.db.transaction(|mut tx: bsqlite.Database| {
+            let _ = tx.exec_params("DELETE FROM bookmarks WHERE book_id = ?", key.view_of())?
             let _ = tx.exec_params("DELETE FROM chat_messages WHERE book_id = ?", key.view_of())?
             let _ = tx.exec_params("DELETE FROM reading_progress WHERE book_id = ?", key.view_of())?
             let _ = tx.exec_params("DELETE FROM books WHERE id = ?", key.view_of())?
@@ -342,6 +404,103 @@ FROM chat_messages WHERE book_id = ? ORDER BY id ASC
     messages
 }
 
+/// The saved preferences, or `.None` before the first save.
+pub fn Store.load_preferences(mut s: Store) -> Option<PreferencesRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rows = select(mut s.db, """
+SELECT theme, font_family, font_pt, leading, measure, nav_open, panel_open, updated_at
+FROM preferences WHERE id = 1
+""", [])?
+    if rows.rows.len() == 0 { return .None }
+    let row = rows.rows[0].vals.view_of()
+    .Some(PreferencesRecord {
+        theme: col_word(row, 0, "theme")?
+        font_family: col_word(row, 1, "font_family")?
+        font_pt: col_font_pt(row, 2, "font_pt")?
+        leading: col_word(row, 3, "leading")?
+        measure: col_word(row, 4, "measure")?
+        nav_open: col_bool(row, 5, "nav_open")?
+        panel_open: col_bool(row, 6, "panel_open")?
+        updated_at: col_i64(row, 7, "updated_at")?
+    })
+}
+
+/// Save the preferences, replacing any earlier ones. Values that could not be
+/// loaded again (a bad size or an empty name) are refused.
+pub fn Store.save_preferences(mut s: Store, rec: PreferencesRecord) needs { std.sys.Fs } fails { StoreError } {
+    if !is_font_pt(rec.font_pt) {
+        fail StoreError.Db { message: "save preferences: font size is not a positive number" }
+    }
+    if rec.theme.is_empty() || rec.font_family.is_empty() || rec.leading.is_empty() || rec.measure.is_empty() {
+        fail StoreError.Db { message: "save preferences: empty setting" }
+    }
+    execute(mut s.db, """
+INSERT INTO preferences (id, theme, font_family, font_pt, leading, measure, nav_open, panel_open, updated_at)
+VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    theme = excluded.theme,
+    font_family = excluded.font_family,
+    font_pt = excluded.font_pt,
+    leading = excluded.leading,
+    measure = excluded.measure,
+    nav_open = excluded.nav_open,
+    panel_open = excluded.panel_open,
+    updated_at = excluded.updated_at
+""", [
+        text(rec.theme),
+        text(rec.font_family),
+        .Real(rec.font_pt.to_f64()),
+        text(rec.leading),
+        text(rec.measure),
+        int_bool(rec.nav_open),
+        int_bool(rec.panel_open),
+        .Int(rec.updated_at),
+    ])?
+}
+
+/// Add a bookmark and return its id. `rec.id` is ignored.
+pub fn Store.add_bookmark(mut s: Store, rec: BookmarkRecord) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    if rec.book_id.is_empty() { fail StoreError.Db { message: "add bookmark: book id is empty" } }
+    execute(mut s.db, """
+INSERT INTO bookmarks (book_id, chapter, para, byte_offset, excerpt, created_at)
+VALUES (?, ?, ?, ?, ?, ?)
+""", [
+        text(rec.book_id),
+        int_u32(rec.chapter),
+        int_u32(rec.para),
+        int_u64(rec.byte_offset)?,
+        text(rec.excerpt),
+        .Int(rec.created_at),
+    ])?
+    s.db.last_insert_rowid()
+}
+
+/// Remove one bookmark. An id that does not exist is not an error.
+pub fn Store.remove_bookmark(mut s: Store, id: i64) needs { std.sys.Fs } fails { StoreError } {
+    execute(mut s.db, "DELETE FROM bookmarks WHERE id = ?", [.Int(id)])?
+}
+
+/// A book's bookmarks in reading order.
+pub fn Store.list_bookmarks(mut s: Store, book_id: str) -> Vec<BookmarkRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rows = select(mut s.db, """
+SELECT id, book_id, chapter, para, byte_offset, excerpt, created_at
+FROM bookmarks WHERE book_id = ? ORDER BY chapter ASC, para ASC, byte_offset ASC, id ASC
+""", [text(book_id)])?
+    let bookmarks = Vec.new<BookmarkRecord>()
+    for r in rows.rows {
+        let row = r.vals.view_of()
+        bookmarks.push(BookmarkRecord {
+            id: col_i64(row, 0, "id")?
+            book_id: col_text(row, 1, "book_id")?
+            chapter: col_u32(row, 2, "chapter")?
+            para: col_u32(row, 3, "para")?
+            byte_offset: col_u64(row, 4, "byte_offset")?
+            excerpt: col_text(row, 5, "excerpt")?
+            created_at: col_i64(row, 6, "created_at")?
+        })
+    }
+    bookmarks
+}
+
 priv fn book_from_row(vals: Vec<bsqlite.OwnedVal>) -> BookRecord fails { StoreError } {
     let row = vals.view_of()
     BookRecord {
@@ -415,6 +574,8 @@ priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
 
 priv fn int_u32(n: u32) -> bsqlite.OwnedVal { .Int(n.to_i64()) }
 
+priv fn int_bool(b: bool) -> bsqlite.OwnedVal { .Int(if b { 1i64 } else { 0i64 }) }
+
 /// SQLite integers are signed, so an offset past `i64.MAX` cannot be stored.
 priv fn int_u64(n: u64) -> bsqlite.OwnedVal fails { StoreError } {
     if n > std.i64.MAX.to_u64() { fail StoreError.Db { message: "write: integer too large to store" } }
@@ -428,6 +589,29 @@ priv fn corrupt(column: str, problem: str) -> StoreError {
 priv fn col_text(row: [bsqlite.OwnedVal], i: u64, column: str) -> str fails { StoreError } {
     let .Some(s) = row[i].as_str() else { fail corrupt(column, "is not UTF-8 text") }
     s
+}
+
+/// Text that must name something, so it cannot be empty.
+priv fn col_word(row: [bsqlite.OwnedVal], i: u64, column: str) -> str fails { StoreError } {
+    let s = col_text(row, i, column)?
+    if s.is_empty() { fail corrupt(column, "is empty") }
+    s
+}
+
+priv fn is_font_pt(n: f32) -> bool { std.f32.is_finite(n) && n > 0.0 }
+
+/// Checked after narrowing, since a REAL can overflow or vanish as an `f32`.
+priv fn col_font_pt(row: [bsqlite.OwnedVal], i: u64, column: str) -> f32 fails { StoreError } {
+    let .Some(wide) = row[i].as_f64() else { fail corrupt(column, "is not a number") }
+    let n = wide.to_f32()
+    if !is_font_pt(n) { fail corrupt(column, "is not a positive number") }
+    n
+}
+
+priv fn col_bool(row: [bsqlite.OwnedVal], i: u64, column: str) -> bool fails { StoreError } {
+    let n = col_i64(row, i, column)?
+    if n != 0 && n != 1 { fail corrupt(column, "is not 0 or 1") }
+    n == 1
 }
 
 priv fn col_i64(row: [bsqlite.OwnedVal], i: u64, column: str) -> i64 fails { StoreError } {

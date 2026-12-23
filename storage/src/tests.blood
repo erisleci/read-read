@@ -31,6 +31,36 @@ priv fn message(book_id: str, question: str) -> ChatMessageRecord {
     }
 }
 
+priv fn prefs() -> PreferencesRecord {
+    PreferencesRecord {
+        theme: "sepia"
+        font_family: "serif"
+        font_pt: 19.0
+        leading: "normal"
+        measure: "medium"
+        nav_open: false
+        panel_open: true
+        updated_at: 100i64
+    }
+}
+
+priv fn bookmark(book_id: str, chapter: u32, para: u32, byte_offset: u64) -> BookmarkRecord {
+    BookmarkRecord {
+        book_id: book_id.clone()
+        chapter
+        para
+        byte_offset
+        excerpt: "excerpt"
+        created_at: 100i64
+    }
+}
+
+priv fn bookmark_ids(marks: Vec<BookmarkRecord>) -> str {
+    let out = Vec.new<str>()
+    for m in marks { out.push("${m.id}") }
+    std.text.join(out, ",")
+}
+
 priv fn novel() -> core.Book {
     let chapters = Vec.new<core.Chapter>()
     chapters.push(core.Chapter { title: "One", paragraphs: ["Plain first paragraph.", "Ünïcode — “quotes”, naïve café, 日本語のテキストと🌊 the end."] })
@@ -83,8 +113,8 @@ test "open creates the schema and its index" {
     provide { std.sys.Host } {
         let s = Store.open_memory()?
         defer Store.close(move s)
-        let rows = select(mut s.db, "SELECT name FROM sqlite_schema WHERE name IN ('books', 'reading_progress', 'chat_messages', 'idx_chat_messages_book_id')", [])?
-        assert rows.rows.len() == 4
+        let rows = select(mut s.db, "SELECT name FROM sqlite_schema WHERE name IN ('books', 'reading_progress', 'chat_messages', 'idx_chat_messages_book_id', 'preferences', 'bookmarks', 'idx_bookmarks_book_pos')", [])?
+        assert rows.rows.len() == 7
         init_schema(mut s.db)?
     }
 }
@@ -129,7 +159,7 @@ test "books are inserted, updated in place and listed newest first" {
     }
 }
 
-test "deleting a book removes its progress and chat but nothing else" {
+test "deleting a book removes its progress, chat and bookmarks but nothing else" {
     provide { std.sys.Host } {
         let s = Store.open_memory()?
         defer Store.close(move s)
@@ -141,6 +171,10 @@ test "deleting a book removes its progress and chat but nothing else" {
         s.save_progress(ProgressRecord { book_id: "keep", current: at(0u32, 0u32, 0u64), horizon: kept, updated_at: 1i64 })?
         let _ = s.append_chat_message(message("novel", "gone"))?
         let _ = s.append_chat_message(message("keep", "stays"))?
+        let _ = s.add_bookmark(bookmark("novel", 0u32, 0u32, 0u64))?
+        let _ = s.add_bookmark(bookmark("novel", 1u32, 0u32, 0u64))?
+        let kept_mark = s.add_bookmark(bookmark("keep", 0u32, 0u32, 0u64))?
+        s.save_preferences(prefs())?
 
         s.delete_book("novel")?
         s.delete_book("missing")?
@@ -152,6 +186,10 @@ test "deleting a book removes its progress and chat but nothing else" {
         assert ids(s.list_books()?) == "keep"
         assert s.load_progress("keep")? is .Some(_)
         assert s.list_chat_messages("keep")?.len() == 1
+        assert s.list_bookmarks("novel")?.len() == 0
+        let marks = s.list_bookmarks("keep")?
+        assert marks.len() == 1 && marks[0].id == kept_mark
+        assert s.load_preferences()? is .Some(_)
     }
 }
 
@@ -162,12 +200,14 @@ test "a delete that fails part way is rolled back" {
         let book = novel()
         s.save_progress(progress(confirmed_horizon(book), at(0u32, 0u32, 0u64)))?
         let _ = s.append_chat_message(message("novel", "q"))?
+        let _ = s.add_bookmark(bookmark("novel", 0u32, 0u32, 0u64))?
         raw(mut s, "DROP TABLE books")?
 
         let deleted = try s.delete_book("novel")
         assert deleted is .Err(_)
         assert s.list_chat_messages("novel")?.len() == 1
         assert s.load_progress("novel")? is .Some(_)
+        assert s.list_bookmarks("novel")?.len() == 1
     }
 }
 
@@ -496,5 +536,252 @@ test "chat messages keep their order, book and exact text" {
         s.delete_book("a")?
         let third = s.append_chat_message(message("a", "again"))?
         assert third == 4i64
+    }
+}
+
+test "preferences are absent until saved, then saved and overwritten in one row" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        assert s.load_preferences()? is .None
+
+        let first = prefs()
+        s.save_preferences(first)?
+        let .Some(got) = s.load_preferences()? else { assert false; return }
+        assert got == first
+
+        let changed = PreferencesRecord {
+            theme: "black"
+            font_family: HOSTILE
+            font_pt: 13.5
+            leading: "loose"
+            measure: "wide"
+            nav_open: true
+            panel_open: false
+            updated_at: 200i64
+        }
+        s.save_preferences(changed)?
+        let .Some(after) = s.load_preferences()? else { assert false; return }
+        assert after == changed
+        assert after != first
+        assert select(mut s.db, "SELECT id FROM preferences", [])?.rows.len() == 1
+    }
+}
+
+/// `prefs` with another size.
+priv fn sized(font_pt: f32) -> PreferencesRecord {
+    let p = prefs()
+    p.font_pt = font_pt
+    p
+}
+
+test "save refuses preferences that could not be loaded again" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        s.save_preferences(prefs())?
+        for bad in [0.0f32, -1.0, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+            match (try s.save_preferences(sized(bad))) {
+                .Err(e) => assert e is .Db(_)
+                .Ok(_) => assert false
+            }
+        }
+        let nameless = [prefs(), prefs(), prefs(), prefs()]
+        nameless[0].theme = ""
+        nameless[1].font_family = ""
+        nameless[2].leading = ""
+        nameless[3].measure = ""
+        for rec in nameless {
+            match (try s.save_preferences(rec)) {
+                .Err(e) => assert e is .Db(_)
+                .Ok(_) => assert false
+            }
+        }
+        let .Some(got) = s.load_preferences()? else { assert false; return }
+        assert got == prefs()
+    }
+}
+
+test "corrupt preference columns are corrupt rows" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let cases = [
+            ("theme", "''"),
+            ("theme", "x'00'"),
+            ("font_family", "''"),
+            ("font_family", "x'00'"),
+            ("font_pt", "-1.0"),
+            ("font_pt", "0"),
+            ("font_pt", "9e999"),
+            ("font_pt", "-9e999"),
+            ("font_pt", "1e300"),
+            ("font_pt", "1e-300"),
+            ("font_pt", "'abc'"),
+            ("font_pt", "x'00'"),
+            ("leading", "''"),
+            ("leading", "x'00'"),
+            ("measure", "''"),
+            ("measure", "x'00'"),
+            ("nav_open", "2"),
+            ("nav_open", "-1"),
+            ("nav_open", "'yes'"),
+            ("panel_open", "2"),
+            ("panel_open", "1.5"),
+            ("updated_at", "'later'"),
+        ]
+        for (column, bad) in cases {
+            s.save_preferences(prefs())?
+            raw(mut s, "UPDATE preferences SET $column = $bad")?
+            match (try s.load_preferences()) {
+                .Err(e) => assert e is .CorruptRow(_) && e.message().contains(column)
+                .Ok(_) => assert false
+            }
+        }
+    }
+}
+
+test "a NaN font size is never accepted" {
+    provide { std.sys.Host } {
+        // SQLite turns NaN into NULL, which the column refuses, so check the
+        // decoder directly as well.
+        let row: Vec<bsqlite.OwnedVal> = [.Real(std.f64.NAN)]
+        match (try col_font_pt(row.view_of(), 0u64, "font_pt")) {
+            .Err(e) => assert e is .CorruptRow(_)
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "bookmarks are listed per book in reading order and removed by id" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        assert s.list_bookmarks("a")?.len() == 0
+
+        let last = s.add_bookmark(bookmark("a", 2u32, 0u32, 0u64))?
+        let tie_first = s.add_bookmark(bookmark("a", 1u32, 1u32, 5u64))?
+        let later_offset = s.add_bookmark(bookmark("a", 1u32, 1u32, 9u64))?
+        let other = s.add_bookmark(bookmark("b", 0u32, 0u32, 0u64))?
+        let tie_second = s.add_bookmark(bookmark("a", 1u32, 1u32, 5u64))?
+        let later_para = s.add_bookmark(bookmark("a", 1u32, 2u32, 0u64))?
+        let full = BookmarkRecord {
+            id: 77i64
+            book_id: "a"
+            chapter: 0u32
+            para: std.u32.MAX
+            byte_offset: std.i64.MAX.to_u64()
+            excerpt: HOSTILE
+            created_at: 900i64
+        }
+        let first = s.add_bookmark(full)?
+        assert last == 1i64 && other == 4i64 && first == 7i64
+
+        let got = s.list_bookmarks("a")?
+        assert bookmark_ids(got) == "$first,$tie_first,$tie_second,$later_offset,$later_para,$last"
+        let want = full.clone()
+        want.id = first
+        assert got[0] == want
+        assert bookmark_ids(s.list_bookmarks("b")?) == "$other"
+        assert s.list_bookmarks("a' OR '1'='1")?.len() == 0
+
+        s.remove_bookmark(tie_first)?
+        s.remove_bookmark(tie_first)?
+        s.remove_bookmark(999i64)?
+        assert bookmark_ids(s.list_bookmarks("a")?) == "$first,$tie_second,$later_offset,$later_para,$last"
+        assert bookmark_ids(s.list_bookmarks("b")?) == "$other"
+
+        // Deleted ids are never handed out again.
+        s.remove_bookmark(first)?
+        assert s.add_bookmark(bookmark("a", 0u32, 0u32, 0u64))? == 8i64
+    }
+}
+
+test "add refuses a bookmark without a book or with an unstorable offset" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        for rec in [bookmark("", 0u32, 0u32, 0u64), bookmark("a", 0u32, 0u32, std.u64.MAX)] {
+            match (try s.add_bookmark(rec)) {
+                .Err(e) => assert e is .Db(_)
+                .Ok(_) => assert false
+            }
+        }
+        assert select(mut s.db, "SELECT id FROM bookmarks", [])?.rows.len() == 0
+    }
+}
+
+test "corrupt bookmark columns are corrupt rows" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let cases = [
+            ("chapter", "-1"),
+            ("chapter", "4294967296"),
+            ("chapter", "'abc'"),
+            ("para", "-1"),
+            ("para", "4294967296"),
+            ("para", "1.5"),
+            ("byte_offset", "-1"),
+            ("byte_offset", "'abc'"),
+            ("excerpt", "x'00'"),
+            ("created_at", "'later'"),
+        ]
+        for (column, bad) in cases {
+            raw(mut s, "DELETE FROM bookmarks")?
+            let _ = s.add_bookmark(bookmark("a", 0u32, 0u32, 0u64))?
+            raw(mut s, "UPDATE bookmarks SET $column = $bad")?
+            match (try s.list_bookmarks("a")) {
+                .Err(e) => assert e is .CorruptRow(_) && e.message().contains(column)
+                .Ok(_) => assert false
+            }
+        }
+    }
+}
+
+/// The library file exactly as Milestone 1 laid it out, with one row in each table.
+priv fn write_milestone_1(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    raw_file(path, CREATE_BOOKS)?
+    raw_file(path, CREATE_PROGRESS)?
+    raw_file(path, CREATE_CHAT)?
+    raw_file(path, CREATE_CHAT_INDEX)?
+    raw_file(path, "INSERT INTO books VALUES ('novel', 'Title of novel', 'Author', 'epub', '/books/novel.epub', 1, 1, 2)")?
+    raw_file(path, "INSERT INTO reading_progress VALUES ('novel', 1, 0, 4, 0, 0, 0, '', 1, 500)")?
+    raw_file(path, "INSERT INTO chat_messages VALUES (1, 'novel', 1, 2, 'selection', 'old question', 'answer', 100)")?
+}
+
+/// Open the file, save one of each new record, and close it again. Fails if the
+/// new tables did not start out empty.
+priv fn write_new_records(path: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let s = Store.open(path)?
+    defer Store.close(move s)
+    if s.load_preferences()? is .Some(_) || s.list_bookmarks("novel")?.len() != 0 {
+        fail StoreError.Db { message: "new tables are not empty" }
+    }
+    s.save_preferences(prefs())?
+    s.add_bookmark(bookmark("novel", 1u32, 0u32, 4u64))?
+}
+
+test "a Milestone 1 database gains the new tables and keeps its data" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "read-read-upgrade")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("library.db")?
+        write_milestone_1(path)?
+        let id = write_new_records(path)?
+
+        let again = Store.open(path)?
+        defer Store.close(move again)
+        let .Some(got) = again.get_book("novel")? else { assert false; return }
+        assert_same_book(got, record("novel", 1i64, 2i64))
+        let .Some(progressed) = again.load_progress("novel")? else { assert false; return }
+        assert progressed.current == at(1u32, 0u32, 4u64)
+        assert progressed.updated_at == 500i64
+        let messages = again.list_chat_messages("novel")?
+        assert messages.len() == 1 && messages[0].question == "old question"
+        let .Some(saved) = again.load_preferences()? else { assert false; return }
+        assert saved == prefs()
+        let marks = again.list_bookmarks("novel")?
+        assert marks.len() == 1 && marks[0].id == id
     }
 }
