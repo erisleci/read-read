@@ -1,6 +1,196 @@
+/// Reusable Wasm browser preview runtime over `ui.web.Surface<Msg>`.
+///
+/// An app keeps its ordinary `pkg/ui` shape (`State.default()`, `Msg`, `draw`, `on`), the one
+/// `ui.app.run` takes. `PreviewRuntime` owns its state beside the retained surface, and the
+/// handle functions below (`open`, `close`, `step`, `edit`, `read_*`) are the bodies of the
+/// `@export`s that `host/window.js` calls. `@export` functions can't be generic, so
+/// `bin/blood-ui-preview` generates one line per export that names the app's types.
+///
+/// `on` here has `Surface.step_with`'s shape: it takes `cmds` by move and returns it. An app
+/// written for `ui.app.run` takes `mut cmds` instead; the generated shim adapts it.
+///
+/// Every handle function rejects a stale or null handle by returning `0`/`false`.
 namespace ui_preview
 
-/// Reusable Wasm browser preview surface helpers over `ui.web`.
+/// Wire version shared with `host/abi.js`.
 pub fn protocol_version() -> u32 {
     ui.web.ABI_VERSION
+}
+
+/// An app's state and the browser surface that draws it.
+pub struct PreviewRuntime<S, Msg> {
+    state: S
+    surface: ui.web.Surface<Msg>
+}
+
+/// Opens a runtime over `state` at `width` by `height` points.
+pub fn PreviewRuntime.open<S, Msg>(move state: S, width: f32, height: f32, reduced: bool) -> PreviewRuntime<S, Msg> {
+    PreviewRuntime<S, Msg> {
+        state: move state
+        surface: ui.web.Surface.open<Msg>(width, height, reduced)
+    }
+}
+
+/// Routes one host event (`kind == 0` only advances the clock), then draws the next frame.
+pub fn PreviewRuntime.step<S, Msg: std.Clone + std.Storable>(
+    mut r: PreviewRuntime<S, Msg>,
+    now_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { r, on },
+) -> ui.web.FrameHeader {
+    r.surface.step_with(mut r.state, now_ns, kind, mods, a, b, draw, on)
+}
+
+/// Applies one committed text edit to field `id`; `false` when it is stale or out of range.
+pub fn PreviewRuntime.edit<S, Msg: std.Clone + std.Storable>(
+    mut r: PreviewRuntime<S, Msg>,
+    id: u64,
+    time_ns: u64,
+    basis: u64,
+    command: u32,
+    anchor: u32,
+    caret: u32,
+    data: [u8],
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { r, on },
+) -> bool {
+    r.surface.edit_with(mut r.state, id, time_ns, basis, command, anchor, caret, data, draw, on)
+}
+
+/// Boxes a new runtime and returns its handle, which is never `0`.
+pub fn open<S: std.Storable, Msg: std.Storable>(move state: S, width: f32, height: f32, reduced: bool) -> u64 {
+    std.hot.box_new<PreviewRuntime<S, Msg>>(PreviewRuntime.open<S, Msg>(move state, width, height, reduced))
+}
+
+/// Drops the runtime behind `handle`.
+pub fn close<S: std.Storable, Msg: std.Storable>(handle: u64) -> bool {
+    std.hot.try_box_drop<PreviewRuntime<S, Msg>>(handle)
+}
+
+/// Steps one frame and writes its 32-word header. Returns `1` on success.
+pub fn step<S: std.Storable, Msg: std.Clone + std.Storable>(
+    handle: u64,
+    now_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    mut header: [u32],
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { on },
+) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let h = r.step(now_ns, kind, mods, a, b, draw, on)
+    ui.web.write_header(h, mut header)
+}
+
+/// Applies one committed text edit through `handle`.
+pub fn edit<S: std.Storable, Msg: std.Clone + std.Storable>(
+    handle: u64,
+    id: u64,
+    time_ns: u64,
+    basis: u64,
+    command: u32,
+    anchor: u32,
+    caret: u32,
+    data: [u8],
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { on },
+) -> bool {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return false }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    r.edit(id, time_ns, basis, command, anchor, caret, data, draw, on)
+}
+
+// Plane reads. Each copies the whole plane when `out` is long enough and always returns the
+// plane's length, so a short buffer is left untouched and the host can grow it. `out` is
+// reborrowed so its scope ends before `defer` puts the runtime back.
+
+pub fn read_quads<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let len = out.len()
+    r.surface.copy_quads(mut out[0u64..len])
+}
+
+pub fn read_tris<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let len = out.len()
+    r.surface.copy_tris(mut out[0u64..len])
+}
+
+pub fn read_icons<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let len = out.len()
+    r.surface.copy_icons(mut out[0u64..len])
+}
+
+pub fn read_runs<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let len = out.len()
+    r.surface.copy_runs(mut out[0u64..len])
+}
+
+pub fn read_glyphs<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let len = out.len()
+    r.surface.copy_glyphs(mut out[0u64..len])
+}
+
+pub fn read_strokes<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let len = out.len()
+    r.surface.copy_strokes(mut out[0u64..len])
+}
+
+pub fn read_images<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let len = out.len()
+    r.surface.copy_images(mut out[0u64..len])
+}
+
+pub fn read_clips<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let len = out.len()
+    r.surface.copy_clips(mut out[0u64..len])
+}
+
+pub fn read_text<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let len = out.len()
+    r.surface.copy_text(mut out[0u64..len])
+}
+
+pub fn read_controls<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let len = out.len()
+    r.surface.copy_controls(mut out[0u64..len])
+}
+
+pub fn read_names<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let len = out.len()
+    r.surface.copy_names(mut out[0u64..len])
+}
+
+pub fn read_surfaces<S: std.Storable, Msg: std.Storable>(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let len = out.len()
+    r.surface.copy_surfaces(mut out[0u64..len])
 }

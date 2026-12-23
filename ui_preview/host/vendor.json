@@ -1,0 +1,8 @@
+{
+  "version": "v0.0.19",
+  "commit": "2d107f137191b2c89b36998034017627a48fbf34",
+  "packages": {
+    "ui": "blake3:84fe0229f1c499e7d82c6bcb2eace217255bcaef76dc6e74a8d611dbf3e2dd1f",
+    "ui.web": "blake3:53e417224908ad89fab453fe33577d4e6ee1bb08cce07b0ca04a2eff741b8977"
+  }
+}

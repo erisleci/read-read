@@ -1,0 +1,790 @@
+#!/usr/bin/env python3
+"""Build a portable Blood `ui` app to WebAssembly and preview it in a browser.
+
+Needs only Python 3.9+ and `blood`. See ui_preview/README.md.
+"""
+import argparse
+import getpass
+import glob
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parent.parent
+HOST = TOOL / "host"
+HOST_FILES = [
+    "index.html", "preview.js", "abi.js", "window.js", "host.js",
+    "render.js", "text.js", "editor.js", "trap.js", "ui.wgsl",
+]
+MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+        ".wgsl": "text/plain; charset=utf-8", ".wasm": "application/wasm",
+        ".json": "application/json"}
+SKIP_DIRS = {"target", "dist", "node_modules"}
+BUILD_DIR = ".ui_preview_build"
+SHIM = "ui_preview_shim"
+TARGET = "wasm32-unknown-unknown"
+
+PLANES = [
+    ("quads", "ui.engine.QuadInst"), ("tris", "ui.engine.TriInst"),
+    ("icons", "ui.engine.IconRun"), ("runs", "ui.engine.TextRun"),
+    ("glyphs", "ui.engine.GlyphInst"), ("strokes", "ui.engine.StrokeInst"),
+    ("images", "ui.engine.ImageInst"), ("clips", "ui.engine.ClipRect"),
+    ("text", "u8"), ("controls", "ui.engine.A11yNode"),
+    ("names", "u8"), ("surfaces", "ui.web.SurfaceWire"),
+]
+EXPORTS = ["open_surface", "close_surface", "step_surface", "edit_surface"] + [
+    f"read_surface_{name}" for name, _ in PLANES
+]
+# What host/window.js calls besides the shim's own exports.
+RUNTIME_EXPORTS = ["memory", "blood_alloc", "blood_free"]
+
+
+class PreviewError(Exception):
+    """A problem to show the user as is."""
+
+
+# ---- Manifests ----------------------------------------------------------------------------------
+
+TOKEN = re.compile(r'\s+|//[^\n]*|(?P<str>"(?:\\.|[^"\\])*")|(?P<word>\.?[A-Za-z_][\w.]*|\d+)|(?P<p>[{}\[\]:,])')
+
+
+class Record(dict):
+    """`Name { field: value }`, or a bare `.Name` with no fields."""
+
+    def __init__(self, tag, fields=()):
+        super().__init__(fields)
+        self.tag = tag
+
+
+def parse_manifest(path):
+    """Parse the data literals used by package.blood, workspace.blood and package.lock."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as err:
+        raise PreviewError(f"{path}: {err.strerror}") from err
+    tokens, at = [], 0
+    while at < len(text):
+        m = TOKEN.match(text, at)
+        if not m:
+            line = text.count("\n", 0, at) + 1
+            raise PreviewError(f"{path}:{line}: can't read this manifest near {text[at:at + 20]!r}")
+        if m.lastgroup:
+            tokens.append((m.lastgroup, m.group(), text.count("\n", 0, at) + 1))
+        at = m.end()
+    pos = 0
+
+    def bad(what):
+        line = tokens[min(pos, len(tokens) - 1)][2] if tokens else 1
+        return PreviewError(f"{path}:{line}: can't read this manifest: expected {what}")
+
+    def peek():
+        return tokens[pos][1] if pos < len(tokens) else None
+
+    def take(want):
+        nonlocal pos
+        if peek() != want:
+            raise bad(repr(want))
+        pos += 1
+
+    def value():
+        nonlocal pos
+        if pos >= len(tokens):
+            raise bad("a value")
+        kind, tok, _ = tokens[pos]
+        if kind == "str":
+            pos += 1
+            return json.loads(tok)
+        if tok == "[":
+            pos += 1
+            items = []
+            while peek() != "]":
+                items.append(value())
+                if peek() == ",":
+                    take(",")
+            take("]")
+            return items
+        if kind != "word":
+            raise bad("a value")
+        pos += 1
+        if peek() != "{":
+            return {"true": True, "false": False}.get(tok, tok if tok[0].isdigit() else Record(tok))
+        take("{")
+        rec = Record(tok)
+        while peek() != "}":
+            if pos >= len(tokens) or tokens[pos][0] != "word":
+                raise bad("a field name")
+            field = tokens[pos][1]
+            pos += 1
+            take(":")
+            rec[field] = value()
+            if peek() == ",":
+                take(",")
+        take("}")
+        return rec
+
+    return value()
+
+
+def blood_str(s):
+    return json.dumps(s, ensure_ascii=False).replace("$", "\\$")
+
+
+class Package:
+    def __init__(self, root):
+        self.dir = root.resolve()
+        manifest = parse_manifest(self.dir / "package.blood")
+        self.name = manifest.get("name") if isinstance(manifest, Record) else None
+        if not isinstance(self.name, str):
+            raise PreviewError(f"{self.dir / 'package.blood'}: no package name")
+        self.deps = [d for d in manifest.get("deps", []) if isinstance(d, Record)]
+
+
+class Workspace:
+    """The app, the local packages it needs, and where they sit relative to each other."""
+
+    def __init__(self, app_dir):
+        self.app = Package(app_dir)
+        self.root, self.grants, by_name = self.app.dir, [], {}
+        for parent in [self.app.dir, *self.app.dir.parents]:
+            file = parent / "workspace.blood"
+            if not file.is_file():
+                continue
+            ws = parse_manifest(file)
+            dirs = [Path(d).resolve() for pat in ws.get("members", [])
+                    for d in sorted(glob.glob(str(parent / pat), recursive=True))
+                    if (Path(d) / "package.blood").is_file()]
+            if self.app.dir in dirs:
+                self.root = parent
+                self.grants = ws.get("grants", [])
+                by_name = {p.name: p for p in map(Package, dirs)}
+                break
+
+        # Local packages the app reaches, and the direct external packages they name.
+        self.local, self.external = {}, set()
+        todo = [self.app]
+        while todo:
+            pkg = todo.pop()
+            if pkg.name in self.local:
+                continue
+            self.local[pkg.name] = pkg
+            for dep in pkg.deps:
+                source = dep.get("source")
+                if source is not None and source.tag == ".Path":
+                    todo.append(Package(pkg.dir / source["path"]))
+                elif source is not None:
+                    self.external.add(dep["name"])
+                elif dep["name"] in by_name:
+                    todo.append(by_name[dep["name"]])
+                else:
+                    raise PreviewError(f"{pkg.dir / 'package.blood'}: no workspace member is named `{dep['name']}`")
+        self.root = Path(os.path.commonpath([self.root, *(p.dir for p in self.local.values())]))
+
+    def files(self, pkg):
+        """Every file of `pkg`, leaving out hidden, output and nested-package directories."""
+        for base, dirs, names in os.walk(pkg.dir):
+            here = Path(base)
+            dirs[:] = sorted(
+                d for d in dirs
+                if not d.startswith(".") and d not in SKIP_DIRS and not (here / d / "package.blood").exists()
+                and not (pkg.dir == TOOL and here == TOOL and d in ("host", "bin")))
+            for name in sorted(names):
+                if not name.startswith(".") and (here / name).is_file():
+                    yield here / name
+
+    def watched(self):
+        """Paths whose change means a rebuild, with a cheap stamp for each."""
+        paths = [self.root / "workspace.blood", self.root / "package.lock"]
+        paths += [HOST / name for name in HOST_FILES]
+        for pkg in [*self.local.values(), Package(TOOL)]:
+            paths += (f for f in self.files(pkg) if f.suffix == ".blood")
+        return snapshot(paths)
+
+
+def snapshot(paths):
+    seen = {}
+    for path in paths:
+        try:
+            st = path.stat()
+            seen[str(path)] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            seen[str(path)] = None
+    return seen
+
+
+# ---- Build --------------------------------------------------------------------------------------
+
+def write_if_changed(path, data):
+    if isinstance(data, str):
+        data = data.encode()
+    try:
+        if path.read_bytes() == data:
+            return
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def find_blood(flag):
+    for cand in [flag, os.environ.get("BLOOD"), shutil.which("blood"), Path.home() / ".blood/bin/blood"]:
+        if cand and shutil.which(str(cand)):
+            return str(Path(shutil.which(str(cand))).absolute())
+        if cand and cand == flag:
+            raise PreviewError(f"--blood: no executable at {flag}")
+    raise PreviewError("can't find `blood`: put it on PATH, set BLOOD, or pass --blood")
+
+
+def wasm_interface(data):
+    """The import and export names of a Wasm module."""
+    if data[:8] != b"\0asm\x01\0\0\0":
+        raise PreviewError("the build did not produce a WebAssembly module")
+    at = 8
+
+    def leb():
+        nonlocal at
+        out = shift = 0
+        while True:
+            byte = data[at]
+            at += 1
+            out |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80:
+                return out
+
+    def name():
+        nonlocal at
+        n = leb()
+        at += n
+        return data[at - n:at].decode()
+
+    def limits():
+        flags = leb()
+        leb()
+        if flags & 1:
+            leb()
+
+    imports, exports = [], []
+    while at < len(data):
+        section = data[at]
+        at += 1
+        size = leb()
+        end = at + size
+        if section == 2:
+            for _ in range(leb()):
+                imports.append(f"{name()}.{name()}")
+                kind = data[at]
+                at += 1
+                if kind in (0, 4):  # function type index, or a tag's attribute and type
+                    if kind == 4:
+                        at += 1
+                    leb()
+                elif kind == 1:
+                    at += 1
+                    limits()
+                elif kind == 2:
+                    limits()
+                else:
+                    at += 2
+        elif section == 7:
+            for _ in range(leb()):
+                exports.append(name())
+                at += 1
+                leb()
+        at = end
+    return imports, exports
+
+
+class Builder:
+    def __init__(self, args):
+        self.args = args
+        self.blood = find_blood(args.blood)
+        self.app_dir = Path(args.app).resolve()
+        if not (self.app_dir / "package.blood").is_file():
+            raise PreviewError(f"{args.app}: no package.blood here")
+        self.warned = False
+
+    def on_adapter(self, ws, ns):
+        """`ui.app.run` lends `cmds` (`mut`); older single-file previews move it in and out."""
+        name = self.args.on or f"{ns}.on"
+        style = self.args.on_style
+        if style == "auto":
+            short = re.escape(name.rsplit(".", 1)[-1])
+            style = "mut"
+            for file in ws.files(ws.app):
+                if file.suffix == ".blood":
+                    sig = re.search(rf"\bpub\s+fn\s+(?:\w+\.)*{short}\s*\(([^{{]*)", file.read_text(encoding="utf-8"))
+                    if sig and re.search(r"\bmove\s+\w+\s*:\s*ui\.Cmds\b", sig[1]):
+                        style = "move"
+        if style == "move":
+            return f"    {name}(mut s, move msg, move cmds)\n"
+        return f"    {name}(mut s, move msg, mut cmds)\n    cmds\n"
+
+    def shim(self, ws):
+        a = self.args
+        ns = a.namespace or ws.app.name
+        state, msg = a.state or f"{ns}.State", a.msg or f"{ns}.Msg"
+        init, draw = a.init or f"{state}.default()", a.draw or f"{ns}.draw"
+        t = f"<{state}, {msg}>"
+        out = f"""// Generated by blood-ui-preview. Edits are overwritten.
+namespace {SHIM}
+
+priv fn draw(s: {state}, mut v: ui.View<{msg}>) {{
+    {draw}(s, mut v)
+}}
+
+priv fn on(mut s: {state}, move msg: {msg}, move cmds: ui.Cmds<{msg}>) -> ui.Cmds<{msg}> {{
+{self.on_adapter(ws, ns)}}}
+
+@export("open_surface")
+pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {{
+    ui_preview.open{t}({init}, width, height, reduced)
+}}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) -> bool {{ ui_preview.close{t}(handle) }}
+
+@export("step_surface")
+pub fn step_surface(
+    handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32],
+) -> u32 {{
+    ui_preview.step{t}(handle, now_ns, kind, mods, a, b, mut header, draw, on)
+}}
+
+@export("edit_surface")
+pub fn edit_surface(
+    handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8],
+) -> bool {{
+    ui_preview.edit{t}(handle, id, time_ns, basis, command, anchor, caret, data, draw, on)
+}}
+"""
+        for name, item in PLANES:
+            out += f"""
+@export("read_surface_{name}")
+pub fn read_surface_{name}(handle: u64, mut out: [{item}]) -> u32 {{
+    ui_preview.read_{name}{t}(handle, mut out)
+}}
+"""
+        return out
+
+    def stage(self, ws):
+        """Mirror the needed packages beside the shim. Blood wants every member to be a real
+        directory inside one checkout, and this keeps the lock and store out of the user's tree."""
+        base = Path(self.args.build_dir).resolve() if self.args.build_dir else ws.root / BUILD_DIR
+        key = hashlib.sha256(str(ws.app.dir).encode()).hexdigest()[:8]
+        stage = base / f"{ws.app.name}-{key}"
+        write_if_changed(base / ".gitignore", "*\n")
+
+        packages = {p.name: p for p in ws.local.values()}
+        packages.setdefault("ui_preview", Package(TOOL))
+        self.places = {}  # staged path -> original directory
+        keep = set()
+        for pkg in packages.values():
+            rel = os.path.relpath(pkg.dir, ws.root)
+            if rel == "." or rel.startswith(".."):
+                rel = f"_{pkg.name}"
+            self.places[rel] = pkg.dir
+            for file in ws.files(pkg):
+                dest = stage / rel / file.relative_to(pkg.dir)
+                write_if_changed(dest, file.read_bytes())
+                keep.add(dest)
+
+        rel_of = {d: rel for rel, d in self.places.items()}
+
+        def path_dep(pkg):
+            return f'Dep {{ name: {blood_str(pkg.name)}, source: .Path {{ path: {blood_str("../" + rel_of[pkg.dir])} }} }}'
+
+        shim = stage / "_shim"
+        app = packages[ws.app.name]
+        symbols = ", ".join(blood_str(s) for s in EXPORTS)
+        files = {
+            shim / "package.blood": f"""Package {{
+    name: "{SHIM}"
+    deps: [
+        {path_dep(app)}
+        {path_dep(packages["ui_preview"])}
+        Dep {{ name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }}
+        Dep {{ name: "ui.web", source: .Blood }}
+    ]
+    ffi: Ffi {{ symbols: [{symbols}] }}
+}}
+""",
+            shim / "src" / "shim.blood": self.shim(ws),
+        }
+        grants = [g for g in ws.grants if g.get("via") and g["via"][0] in ws.external]
+        members = ", ".join(blood_str(m) for m in ["_shim", *sorted(self.places)])
+        text = f"Workspace {{\n    members: [{members}]\n"
+        if grants:
+            text += "    grants: [\n" + "".join(f"        {render(g)}\n" for g in grants) + "    ]\n"
+        files[stage / "workspace.blood"] = text + "}\n"
+        for path, content in files.items():
+            write_if_changed(path, content)
+            keep.add(path)
+
+        # Drop what the app deleted, but leave Blood's store, the lock and our outputs alone.
+        for base_dir, dirs, names in os.walk(stage):
+            here = Path(base_dir)
+            if here == stage:
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                continue
+            for name in names:
+                if here / name not in keep:
+                    (here / name).unlink()
+        return stage
+
+    def run(self, stage, *cmd):
+        proc = subprocess.run([self.blood, *cmd, "--no-color"], cwd=stage, text=True, errors="replace",
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return proc.returncode, self.explain(stage, proc.stdout.strip())
+
+    def explain(self, stage, text):
+        """Point staged paths in compiler output back at the user's files."""
+        text = text.replace(f"{stage}/", "")
+        for rel, original in sorted(self.places.items(), key=lambda kv: -len(kv[0])):
+            shown = os.path.relpath(original)
+            if shown.startswith("../.."):
+                shown = str(original)
+            text = re.sub(rf"(?<![\w./-]){re.escape(rel)}/(?=[\w./-]+\.blood)", lambda _: f"{shown}/", text)
+        return text
+
+    def lock(self, ws, stage):
+        """Prune the user's lock to what the preview needs; its pins are kept."""
+        source, dest, stamp = ws.root / "package.lock", stage / "package.lock", stage / ".lock-stamp"
+        pins = source.read_bytes() if source.is_file() else b""
+        digest = hashlib.sha256(self.blood.encode() + b"\0" + pins)
+        for path in [stage / "workspace.blood", *sorted(stage.glob("**/package.blood"))]:
+            digest.update(b"\0" + path.read_bytes())
+        if dest.is_file() and stamp.is_file() and stamp.read_text() == digest.hexdigest():
+            return
+        stamp.unlink(missing_ok=True)
+        if pins:
+            dest.write_bytes(pins)
+        code, out = self.run(stage, "pkg", "lock", "--offline")
+        if code:  # Something isn't cached yet.
+            code, out = self.run(stage, "pkg", "lock")
+        if code:
+            raise PreviewError(f"blood pkg lock failed\n\n{out}")
+        stamp.write_text(digest.hexdigest())
+
+    def check_vendored(self, stage):
+        """Warn once when the locked `ui`/`ui.web` differ from the vendored host files' source."""
+        if self.warned:
+            return
+        self.warned = True
+        want = json.loads((HOST / "vendor.json").read_text())
+        for dep in parse_manifest(stage / "package.lock").get("deps", []):
+            expected = want["packages"].get(dep.get("name"))
+            if expected and dep.get("hash") != expected:
+                print(f"warning: this app locks another `{dep['name']}` than host/ was vendored from "
+                      f"({want['version']}); see README.md, \"Updating the vendored host\"", file=sys.stderr)
+
+    def build(self):
+        """Build once and return the module's bytes, or raise PreviewError."""
+        ws = Workspace(self.app_dir)
+        stage = self.stage(ws)
+        self.lock(ws, stage)
+        self.check_vendored(stage)
+        out = stage / ".out" / "app.wasm"
+        out.parent.mkdir(exist_ok=True)
+        out.unlink(missing_ok=True)
+        code, text = self.run(stage, "build", SHIM, "--target", TARGET, "--emit", "cdylib", "-o", str(out),
+                              *(["--dev"] if self.args.dev else []))
+        if code or not out.is_file():
+            raise PreviewError(text or f"blood build exited with status {code}")
+        data = out.read_bytes()
+        imports, exports = wasm_interface(data)
+        if imports:
+            raise PreviewError("the module needs host imports, so it can't run in the preview:\n  "
+                               + "\n  ".join(imports))
+        missing = [e for e in EXPORTS + RUNTIME_EXPORTS if e not in exports]
+        if missing:
+            raise PreviewError("the module lacks exports the browser host needs: " + ", ".join(missing))
+        return data
+
+
+def render(value):
+    """Write a parsed manifest value back out."""
+    if isinstance(value, Record):
+        if not value:
+            return value.tag
+        return f"{value.tag} {{ " + ", ".join(f"{k}: {render(v)}" for k, v in value.items()) + " }"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(render, value)) + "]"
+    return blood_str(value)
+
+
+# ---- Server -------------------------------------------------------------------------------------
+
+class Site:
+    """The current build, shared by the watcher and the request threads."""
+
+    def __init__(self, app, size, watch):
+        self.app, self.size, self.watch = app, size, watch
+        self.session = uuid.uuid4().hex
+        self.changed = threading.Condition()
+        self.serial = self.version = 0
+        self.status, self.error, self.wasm, self.closing = "building", "", b"", False
+
+    def set(self, status, error="", wasm=None):
+        with self.changed:
+            self.status, self.error = status, error
+            if wasm is not None:
+                self.wasm = wasm
+                self.version += 1
+            self.serial += 1
+            self.changed.notify_all()
+
+    def close(self):
+        with self.changed:
+            self.closing = True
+            self.changed.notify_all()
+
+    def event(self):
+        return {"session": self.session, "version": self.version, "status": self.status,
+                "error": self.error, "watch": self.watch}
+
+
+def preview_json(app, size, version, live):
+    return json.dumps({"app": app, "size": size, "version": version, "live": live}).encode()
+
+
+def make_handler(site):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "blood-ui-preview"
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0].lstrip("/") or "index.html"
+            if path == "events":
+                return self.events()
+            if path == "app.wasm":
+                with site.changed:
+                    body = site.wasm
+                if not body:
+                    return self.reply(503, "text/plain; charset=utf-8", b"No successful build yet\n")
+            elif path == "preview.json":
+                with site.changed:
+                    body = preview_json(site.app, site.size, site.version, True)
+            elif path in HOST_FILES:
+                body = (HOST / path).read_bytes()
+            else:
+                return self.reply(404, "text/plain; charset=utf-8", b"Not found\n")
+            self.reply(200, MIME[Path(path).suffix], body)
+
+        do_HEAD = do_GET
+
+        def reply(self, code, mime, body):
+            self.send_response(code)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def events(self):
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            sent = -1
+            while True:
+                with site.changed:
+                    site.changed.wait_for(lambda: site.closing or site.serial != sent, timeout=15)
+                    if site.closing:
+                        return
+                    fresh, sent = site.serial != sent, site.serial
+                    event = site.event()
+                # The comment finds closed connections while nothing changes.
+                chunk = f"data: {json.dumps(event)}\n\n" if fresh else ": idle\n\n"
+                self.wfile.write(chunk.encode())
+                self.wfile.flush()
+
+        def handle(self):
+            try:
+                super().handle()
+            except ConnectionError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        if ":" in self.server_address[0]:
+            self.address_family = socket.AF_INET6
+        super().server_bind()
+
+
+def build_into(site, builder):
+    site.set("building")
+    started = time.monotonic()
+    try:
+        data = builder.build()
+    except PreviewError as err:
+        site.set("error", str(err))
+        print(f"\nBuild failed\n{err}\n", file=sys.stderr, flush=True)
+        return False
+    except OSError as err:  # Such as a file an editor replaced while it was being read.
+        site.set("error", str(err))
+        print(f"\nBuild failed: {err}\n", file=sys.stderr, flush=True)
+        return False
+    site.set("ok", wasm=data)
+    print(f"Build {site.version}: {len(data) / 1024:.0f} KiB in {time.monotonic() - started:.1f}s", flush=True)
+    return True
+
+
+def watch(site, builder, before, stop):
+    """Rebuild once files stop changing. Polling needs no dependency and works on every mount."""
+    def look(last):
+        try:
+            return Workspace(builder.app_dir).watched()
+        except (PreviewError, OSError):
+            # The manifest is broken mid-edit: keep watching the same paths until it parses.
+            return snapshot(map(Path, last))
+
+    while not stop.wait(0.3):
+        now = look(before)
+        if now == before:
+            continue
+        while not stop.wait(0.1):
+            settled = look(now)
+            if settled == now:
+                break
+            now = settled
+        before = now
+        build_into(site, builder)
+
+
+def ssh_command(port):
+    # On an SSH session the server knows the address the client reached it by.
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    host = conn[2] if len(conn) == 4 else socket.gethostname()
+    return f"ssh -N -L {port}:127.0.0.1:{port} {getpass.getuser()}@{host}"
+
+
+def serve(args):
+    builder = Builder(args)
+    ws = Workspace(builder.app_dir)
+    site = Site(ws.app.name, args.window, args.watch)
+    try:
+        server = Server((args.host, args.port), make_handler(site))
+    except OSError as err:
+        raise PreviewError(f"can't listen on {args.host}:{args.port}: {err.strerror} (try --port)") from err
+    port = server.server_address[1]
+
+    def on_signal(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)  # A shell may start background jobs with it ignored.
+    stop = threading.Event()
+    try:
+        # Look before building, so an edit made during the build still triggers another.
+        before = ws.watched()
+        print(f"Building {ws.app.name}...", flush=True)
+        if not build_into(site, builder) and not args.watch:
+            return 1
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        shown = f"[{args.host}]" if ":" in args.host else args.host
+        print(f"\nPreview:  http://{shown}:{port}/")
+        if args.host in ("127.0.0.1", "localhost"):
+            print(f"From your computer, run:\n  {ssh_command(port)}\nthen open http://localhost:{port}/")
+        else:
+            print("warning: anyone who can reach this address can open the preview", file=sys.stderr)
+        print("Watching for changes. " if args.watch else "", "Press Ctrl-C to stop.", sep="", flush=True)
+        if args.watch:
+            watch(site, builder, before, stop)
+        else:
+            stop.wait()
+    except KeyboardInterrupt:
+        print("\nStopped", flush=True)
+    finally:
+        stop.set()
+        site.close()
+        server.server_close()
+    return 0
+
+
+def build(args):
+    builder = Builder(args)
+    app = Workspace(builder.app_dir).app.name
+    data = builder.build()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    for name in HOST_FILES:
+        shutil.copyfile(HOST / name, out / name)
+    (out / "app.wasm").write_bytes(data)
+    (out / "preview.json").write_bytes(preview_json(app, args.window, 1, False))
+    print(f"Built {app}: {len(data) / 1024:.0f} KiB, 0 imports -> {out / 'app.wasm'}")
+    return 0
+
+
+def window_size(text):
+    if text == "fit" or re.fullmatch(r"[1-9]\d{0,4}x[1-9]\d{0,4}", text):
+        return text
+    raise argparse.ArgumentTypeError("use WIDTHxHEIGHT, such as 1100x760, or fit")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="blood-ui-preview", description="Preview a portable Blood `ui` app in a browser.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("app", metavar="APP_PACKAGE_DIR", help="directory holding the app's package.blood")
+    common.add_argument("--namespace", metavar="NS", help="namespace of the app (default: its package name)")
+    common.add_argument("--state", metavar="TYPE", help="state type (default: NS.State)")
+    common.add_argument("--msg", metavar="TYPE", help="message type (default: NS.Msg)")
+    common.add_argument("--init", metavar="EXPR", help="initial state (default: STATE.default())")
+    common.add_argument("--draw", metavar="FN", help="draw function (default: NS.draw)")
+    common.add_argument("--on", metavar="FN", help="message handler (default: NS.on)")
+    common.add_argument("--on-style", choices=["auto", "mut", "move"], default="auto",
+                        help="how the handler takes cmds: `mut cmds`, or `move cmds` and return it")
+    common.add_argument("--window", metavar="WxH", type=window_size, default="fit",
+                        help="surface size in points (default: fit the browser window)")
+    common.add_argument("--dev", action="store_true", help="unoptimized build: bigger and slower to run")
+    common.add_argument("--blood", metavar="PATH", help="blood executable (default: $BLOOD, PATH, ~/.blood/bin)")
+    common.add_argument("--build-dir", metavar="DIR", help=f"scratch directory (default: {BUILD_DIR} in the workspace)")
+
+    p = commands.add_parser("serve", parents=[common], help="build, then serve on localhost")
+    p.add_argument("--host", default="127.0.0.1", help="address to listen on (default: 127.0.0.1)")
+    p.add_argument("--port", type=int, default=8790, help="port to listen on; 0 picks one (default: 8790)")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--watch", action="store_true", help="rebuild and reload the page when sources change")
+    mode.add_argument("--once", action="store_true", help="build once and keep serving that build (the default)")
+    p.set_defaults(run=serve)
+    p = commands.add_parser("build", parents=[common], help="build once into a directory any web server can host")
+    p.add_argument("--out", required=True, metavar="DIR", help="output directory")
+    p.set_defaults(run=build)
+
+    args = parser.parse_args()
+    try:
+        return args.run(args)
+    except PreviewError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blood UI preview</title>
+<link rel="icon" href="data:,">
+<style>
+  * { box-sizing: border-box }
+  :root { color-scheme: dark; font: 12px/1.4 system-ui, sans-serif; color: #a2a2aa; background: #101012 }
+  html, body { height: 100%; margin: 0 }
+  body { display: grid; grid-template-rows: minmax(0, 1fr) auto; overflow: hidden }
+  #stage { position: relative; display: grid; min-width: 0; min-height: 0; overflow: hidden }
+  #surface { position: relative; width: 100%; height: 100%; overflow: hidden; background: #1b1b1d; outline: none; user-select: none; touch-action: none }
+  body.sized #stage { overflow: auto; padding: 16px }
+  body.sized #surface { margin: auto; box-shadow: 0 0 0 1px #ffffff1f, 0 8px 28px #0006 }
+  #bar { display: flex; align-items: center; gap: 14px; padding: 4px 10px; border-top: 1px solid #2a2a2e; white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums }
+  #bar .grow { flex: 1 }
+  #app { color: #e8e8ec }
+  #live::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: #77777f }
+  #live[data-state=ok]::before { background: #5ac47d }
+  #live[data-state=building]::before { background: #e5b454 }
+  #live[data-state=error]::before { background: #f07178 }
+  select { font: inherit; color: inherit; background: #1b1b1d; border: 1px solid #333338; border-radius: 5px }
+  .overlay { position: absolute; inset: 0; z-index: 10; margin: 0; padding: 20px 24px; overflow: auto; color: #ffd9d8; background: #1d1113; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
+  .overlay::before { content: attr(data-title); display: block; margin-bottom: 12px; color: #f07178; font: 600 14px system-ui, sans-serif }
+  .overlay[hidden] { display: none }
+  @media (max-width: 720px) { #stats, #counter { display: none } }
+</style>
+<div id="stage">
+  <div id="surface" data-autostart="false" data-capture-scroll="true" role="group" aria-label="Blood preview">
+    <canvas id="back" aria-hidden="true"></canvas>
+    <canvas id="labels" aria-hidden="true"></canvas>
+    <div id="access"></div>
+  </div>
+  <pre id="error" class="overlay" data-title="Preview stopped" role="alert" hidden></pre>
+  <pre id="build-error" class="overlay" data-title="Build failed" role="alert" hidden></pre>
+</div>
+<div id="bar">
+  <span id="app"></span>
+  <span id="live" role="status">Connecting</span>
+  <span id="status"></span>
+  <span class="grow"></span>
+  <span id="stats"></span>
+  <span id="counter"></span>
+  <label>Size <select id="size">
+    <option value="fit">Fit</option>
+    <option>390x844</option>
+    <option>820x1180</option>
+    <option>1100x760</option>
+    <option>1440x900</option>
+  </select></label>
+</div>
+<script type="module" src="preview.js"></script>
+</html>

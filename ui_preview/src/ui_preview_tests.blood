@@ -1,0 +1,160 @@
+namespace ui_preview_tests
+
+@derive(Copy, Eq)
+enum Msg { Add, Later, Fired, Quit }
+
+struct Counter { count: u64 = 0u64, fired: u64 = 0u64, rows: u64 = 0u64 }
+
+priv fn draw(s: Counter, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.label("count ${s.count} fired ${s.fired}")
+        v.button("add", "Add", Msg.Add)
+        v.button("later", "Later", Msg.Later)
+        v.button("quit", "Quit", Msg.Quit)
+        for i in 0u64..s.rows {
+            let st = v.style(ui.Style { bg: .Some(ui.Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 }) })
+            v.row_ix(i, ui.Box { style: st, h: .Fixed { pt: 2.0 } }, |mut _v| {})
+        }
+    })
+}
+
+priv fn on(mut s: Counter, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        Msg.Add => { s.count += 1u64 }
+        Msg.Later => { cmds.after(std.time.nanos(500), Msg.Fired) }
+        Msg.Fired => { s.fired += 1u64 }
+        Msg.Quit => { cmds.quit() }
+    }
+    cmds
+}
+
+priv fn step(h: u64, now: u64, kind: u32, a: i32, b: i32, mut words: [u32]) -> u32 {
+    ui_preview.step<Counter, Msg>(h, now, kind, 0u32, a, b, mut words, draw, on)
+}
+
+/// Reads the text plane, sized from the header.
+priv fn text_of(h: u64, words: [u32]) -> str {
+    let buf: Vec<u8> = Vec.filled(words[10u64].to_u64(), 0u8)
+    assert ui_preview.read_text<Counter, Msg>(h, mut buf) == words[10u64]
+    try { std.text.from_utf8_slice(buf)? } catch { std.Malformed => "" }
+}
+
+/// Clicks the center of control `ix` and returns the next free timestamp.
+priv fn click(h: u64, now: u64, ix: u64, mut words: [u32]) -> u64 {
+    let zero = ui.engine.A11yNode {
+        id: 0u64, parent: 0u64, x: 0.0, y: 0.0, w: 0.0, h: 0.0
+        label_at: 0u32, label_len: 0u32, value_at: 0u32, value_len: 0u32
+        pos_in_set: 0u32, set_size: 0u32, role: 0u8, flags: 0u8, reserved: 0u16, pad: 0u32
+    }
+    let nodes: Vec<ui.engine.A11yNode> = Vec.filled(words[11u64].to_u64(), zero)
+    assert ui_preview.read_controls<Counter, Msg>(h, mut nodes) == words[11u64]
+    let n = nodes[ix]
+    let x = ((n.x + n.w * 0.5) * 16.0).to_i32()
+    let y = ((n.y + n.h * 0.5) * 16.0).to_i32()
+    assert step(h, now, ui.engine.EV_DOWN, x, y, mut words) == 1u32
+    assert step(h, now + 1u64, ui.engine.EV_UP, x, y, mut words) == 1u32
+    now + 2u64
+}
+
+test "protocol version matches ui.web" {
+    assert ui_preview.protocol_version() == ui.web.ABI_VERSION
+}
+
+test "runtime steps an app and keeps its state" {
+    let r = ui_preview.PreviewRuntime.open<Counter, Msg>(Counter { count: 7u64 }, 320.0, 240.0, true)
+    let h = r.step(1000u64, 0u32, 0u32, 0, 0, draw, on)
+    assert h.runs == 4u32 && h.controls == 3u32 && !h.quit
+    assert r.state.count == 7u64
+}
+
+test "handle opens, steps, clicks, exposes every plane, and closes once" {
+    let h = ui_preview.open<Counter, Msg>(Counter {}, 320.0, 240.0, true)
+    assert h != 0u64
+    let words: [u32; 32] = [0u32; 32]
+    assert step(h, 1000u64, 0u32, 0, 0, mut words) == 1u32
+    assert words[0u64] == ui_preview.protocol_version()
+    assert words[11u64] == 3u32
+    assert text_of(h, words).contains("count 0")
+
+    // With no room, every plane reports the count the header promised.
+    let none_q: [ui.engine.QuadInst; 0] = []
+    let none_t: [ui.engine.TriInst; 0] = []
+    let none_i: [ui.engine.IconRun; 0] = []
+    let none_r: [ui.engine.TextRun; 0] = []
+    let none_g: [ui.engine.GlyphInst; 0] = []
+    let none_s: [ui.engine.StrokeInst; 0] = []
+    let none_m: [ui.engine.ImageInst; 0] = []
+    let none_c: [ui.engine.ClipRect; 0] = []
+    let none_b: [u8; 0] = []
+    let none_a: [ui.engine.A11yNode; 0] = []
+    let none_p: [ui.web.SurfaceWire; 0] = []
+    assert ui_preview.read_quads<Counter, Msg>(h, mut none_q) == words[2u64]
+    assert ui_preview.read_tris<Counter, Msg>(h, mut none_t) == words[3u64]
+    assert ui_preview.read_icons<Counter, Msg>(h, mut none_i) == words[4u64]
+    assert ui_preview.read_runs<Counter, Msg>(h, mut none_r) == words[5u64]
+    assert ui_preview.read_glyphs<Counter, Msg>(h, mut none_g) == words[6u64]
+    assert ui_preview.read_strokes<Counter, Msg>(h, mut none_s) == words[7u64]
+    assert ui_preview.read_images<Counter, Msg>(h, mut none_m) == words[8u64]
+    assert ui_preview.read_clips<Counter, Msg>(h, mut none_c) == words[9u64]
+    assert ui_preview.read_text<Counter, Msg>(h, mut none_b) == words[10u64]
+    assert ui_preview.read_controls<Counter, Msg>(h, mut none_a) == words[11u64]
+    assert ui_preview.read_names<Counter, Msg>(h, mut none_b) == words[12u64]
+    assert ui_preview.read_surfaces<Counter, Msg>(h, mut none_p) == words[13u64]
+
+    let now = click(h, 2000u64, 0u64, mut words)
+    assert step(h, now, 0u32, 0, 0, mut words) == 1u32
+    assert text_of(h, words).contains("count 1")
+
+    assert ui_preview.close<Counter, Msg>(h)
+    assert !ui_preview.close<Counter, Msg>(h)
+}
+
+test "a Cmds.after timer reports its deadline and fires" {
+    let h = ui_preview.open<Counter, Msg>(Counter {}, 320.0, 240.0, true)
+    let words: [u32; 32] = [0u32; 32]
+    assert step(h, 1000u64, 0u32, 0, 0, mut words) == 1u32
+    let now = click(h, 2000u64, 1u64, mut words)
+    for _ in 0..1000 {
+        if (words[1u64] & ui.web.FLAG_ANIMATING) == 0u32 { break }
+        now += 16000000u64
+        assert step(h, now, 0u32, 0, 0, mut words) == 1u32
+    }
+    assert step(h, now + 1000000u64, 0u32, 0, 0, mut words) == 1u32
+    assert text_of(h, words).contains("fired 1")
+    assert ui_preview.close<Counter, Msg>(h)
+}
+
+test "Cmds.quit sets the quit flag" {
+    let h = ui_preview.open<Counter, Msg>(Counter {}, 320.0, 240.0, true)
+    let words: [u32; 32] = [0u32; 32]
+    assert step(h, 1000u64, 0u32, 0, 0, mut words) == 1u32
+    let now = click(h, 2000u64, 2u64, mut words)
+    assert step(h, now, 0u32, 0, 0, mut words) == 1u32
+    assert (words[1u64] & ui.web.FLAG_QUIT) != 0u32
+    assert ui_preview.close<Counter, Msg>(h)
+}
+
+test "views past the initial reservation grow, and full planes copy" {
+    let h = ui_preview.open<Counter, Msg>(Counter { rows: 600u64 }, 320.0, 2000.0, true)
+    let words: [u32; 32] = [0u32; 32]
+    assert step(h, 1000u64, 0u32, 0, 0, mut words) == 1u32
+    assert words[2u64] >= 600u32
+    let names: Vec<u8> = Vec.filled(words[12u64].to_u64(), 0u8)
+    assert ui_preview.read_names<Counter, Msg>(h, mut names) == words[12u64]
+    let said = try { std.text.from_utf8_slice(names)? } catch { std.Malformed => "" }
+    assert said.contains("Add") && said.contains("Later")
+    assert ui_preview.close<Counter, Msg>(h)
+}
+
+test "null handles, short headers and unknown fields are refused" {
+    let words: [u32; 32] = [0u32; 32]
+    let bytes: [u8; 4] = [0u8; 4]
+    assert step(0u64, 1000u64, 0u32, 0, 0, mut words) == 0u32
+    assert ui_preview.read_text<Counter, Msg>(0u64, mut bytes) == 0u32
+    assert !ui_preview.close<Counter, Msg>(0u64)
+    let h = ui_preview.open<Counter, Msg>(Counter {}, 320.0, 240.0, true)
+    let short: [u32; 8] = [0u32; 8]
+    assert step(h, 1000u64, 0u32, 0, 0, mut short) == 0u32
+    assert !ui_preview.edit<Counter, Msg>(h, 99u64, 1000u64, 0u64, ui.web.EDIT_TYPE, 0u32, 0u32, std.bytes.of_str("x"), draw, on)
+    assert ui_preview.close<Counter, Msg>(h)
+}
