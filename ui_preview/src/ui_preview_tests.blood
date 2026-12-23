@@ -3,6 +3,7 @@ namespace ui_preview_tests
 @derive(Copy, Eq)
 enum Msg { Add, Later, Fired, Quit }
 
+@derive(Copy)
 struct Counter { count: u64 = 0u64, fired: u64 = 0u64, rows: u64 = 0u64 }
 
 priv fn draw(s: Counter, mut v: ui.View<Msg>) {
@@ -33,10 +34,10 @@ priv fn step(h: u64, now: u64, kind: u32, a: i32, b: i32, mut words: [u32]) -> u
 }
 
 /// Reads the text plane, sized from the header.
-priv fn text_of(h: u64, words: [u32]) -> str {
+priv fn text_of(h: u64, words: [u32]) -> str fails { std.Malformed } {
     let buf: Vec<u8> = Vec.filled(words[10u64].to_u64(), 0u8)
     assert ui_preview.read_text<Counter, Msg>(h, mut buf) == words[10u64]
-    try { std.text.from_utf8_slice(buf)? } catch { std.Malformed => "" }
+    std.text.from_utf8_slice(buf)?
 }
 
 /// Clicks the center of control `ix` and returns the next free timestamp.
@@ -74,7 +75,7 @@ test "handle opens, steps, clicks, exposes every plane, and closes once" {
     assert step(h, 1000u64, 0u32, 0, 0, mut words) == 1u32
     assert words[0u64] == ui_preview.protocol_version()
     assert words[11u64] == 3u32
-    assert text_of(h, words).contains("count 0")
+    assert text_of(h, words)?.contains("count 0")
 
     // With no room, every plane reports the count the header promised.
     let none_q: [ui.engine.QuadInst; 0] = []
@@ -103,7 +104,7 @@ test "handle opens, steps, clicks, exposes every plane, and closes once" {
 
     let now = click(h, 2000u64, 0u64, mut words)
     assert step(h, now, 0u32, 0, 0, mut words) == 1u32
-    assert text_of(h, words).contains("count 1")
+    assert text_of(h, words)?.contains("count 1")
 
     assert ui_preview.close<Counter, Msg>(h)
     assert !ui_preview.close<Counter, Msg>(h)
@@ -120,7 +121,7 @@ test "a Cmds.after timer reports its deadline and fires" {
         assert step(h, now, 0u32, 0, 0, mut words) == 1u32
     }
     assert step(h, now + 1000000u64, 0u32, 0, 0, mut words) == 1u32
-    assert text_of(h, words).contains("fired 1")
+    assert text_of(h, words)?.contains("fired 1")
     assert ui_preview.close<Counter, Msg>(h)
 }
 
@@ -141,7 +142,7 @@ test "views past the initial reservation grow, and full planes copy" {
     assert words[2u64] >= 600u32
     let names: Vec<u8> = Vec.filled(words[12u64].to_u64(), 0u8)
     assert ui_preview.read_names<Counter, Msg>(h, mut names) == words[12u64]
-    let said = try { std.text.from_utf8_slice(names)? } catch { std.Malformed => "" }
+    let said = std.text.from_utf8_slice(names)?
     assert said.contains("Add") && said.contains("Later")
     assert ui_preview.close<Counter, Msg>(h)
 }
