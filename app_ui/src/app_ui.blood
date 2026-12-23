@@ -52,7 +52,10 @@ pub struct LibraryEntry {
     file_path: str
     chapter_count: u32
     chapter: u32 = 0u32
+    current_pos: core.ReadingPos = core.ReadingPos {}
     horizon: core.ReadingHorizon = core.ReadingHorizon {}
+    horizon_validated: bool = true
+    dirty_progress: bool = false
     history: Vec<Exchange> = []
     loaded_book: Option<core.Book> = Option.None
 }
@@ -61,6 +64,7 @@ pub struct State {
     book: core.Book
     /// The chapter on screen. Moving it never moves the horizon.
     chapter: u32 = 0u32
+    current_pos: core.ReadingPos = core.ReadingPos {}
     font_pt: f32 = 17.0
     panel_open: bool = true
     horizon: core.ReadingHorizon = core.ReadingHorizon {}
@@ -78,13 +82,22 @@ pub struct State {
     pending_open_picker: bool = false
     pending_load_book_id: Option<str> = Option.None
     dirty_seq: u64 = 0u64
+    active_progress_dirty: bool = false
     persisted_history_count: u64 = 0u64
 }
 
-priv fn clamp_chapter(book: core.Book, chapter: u32) -> u32 {
-    if book.chapters.is_empty() { return 0u32 }
-    let last = (book.chapters.len() - 1u64).to_u32()
-    std.num.min(chapter, last)
+priv fn clamp_pos(book: core.Book, pos: core.ReadingPos) -> core.ReadingPos {
+    if book.chapters.is_empty() { return core.ReadingPos {} }
+    let ch_ix = std.num.min(pos.chapter.to_u64(), book.chapters.len() - 1u64)
+    let paragraphs = book.chapters[ch_ix].paragraphs.len()
+    if paragraphs == 0u64 { return core.ReadingPos { chapter: ch_ix.to_u32() } }
+    let p_ix = std.num.min(pos.para.to_u64(), paragraphs - 1u64)
+    let text = book.chapters[ch_ix].paragraphs[p_ix]
+    core.ReadingPos {
+        chapter: ch_ix.to_u32()
+        para: p_ix.to_u32()
+        byte_offset: text.floor_char_boundary(std.num.min(pos.byte_offset, text.len()))
+    }
 }
 
 priv fn validate_horizon(book: core.Book, horizon: core.ReadingHorizon) -> core.ReadingHorizon {
@@ -137,7 +150,10 @@ pub fn State.sync_active_to_library(mut s: State) {
             s.library[i].author = s.book.author.clone()
             s.library[i].chapter_count = s.book.chapters.len().to_u32()
             s.library[i].chapter = s.chapter
+            s.library[i].current_pos = s.current_pos
             s.library[i].horizon = s.horizon.clone()
+            s.library[i].horizon_validated = true
+            s.library[i].dirty_progress = s.library[i].dirty_progress || s.active_progress_dirty
             s.library[i].history = s.history.clone()
             s.library[i].loaded_book = .Some(s.book.clone())
             return
@@ -158,18 +174,26 @@ pub fn State.register_library_entry(mut s: State, move entry: LibraryEntry) {
     s.library.push(move entry)
 }
 
-pub fn State.open_loaded_book(
+priv fn activate_book_inner(
     mut s: State,
     move book: core.Book,
     format: str,
     file_path: str,
-    chapter: u32,
+    pos: core.ReadingPos,
     move horizon: core.ReadingHorizon,
     move history: Vec<Exchange>,
+    sync_outgoing: bool,
 ) {
-    s.sync_active_to_library()
-    let clamped = clamp_chapter(book, chapter)
+    if sync_outgoing { s.sync_active_to_library() }
+    let clamped = clamp_pos(book, pos)
     let valid_horizon = validate_horizon(book, horizon)
+    let preserve_dirty = false
+    for entry in s.library {
+        if entry.id == book.id {
+            preserve_dirty = entry.dirty_progress
+            break
+        }
+    }
     let entry = LibraryEntry {
         id: book.id.clone()
         title: book.title.clone()
@@ -177,25 +201,56 @@ pub fn State.open_loaded_book(
         format: format.clone()
         file_path: file_path.clone()
         chapter_count: book.chapters.len().to_u32()
-        chapter: clamped
+        chapter: clamped.chapter
+        current_pos: clamped
         horizon: valid_horizon.clone()
+        horizon_validated: true
+        dirty_progress: preserve_dirty
         history: history.clone()
         loaded_book: .Some(book.clone())
     }
     s.register_library_entry(move entry)
     s.book = book
-    s.chapter = clamped
+    s.chapter = clamped.chapter
+    s.current_pos = clamped
     s.horizon = valid_horizon
     s.history = history
     s.selection = .None
     s.anchor = .None
-    s.cursor_para = .None
+    s.cursor_para = if clamped.para > 0u32 || clamped.byte_offset > 0u64 { .Some(clamped.para) } else { .None }
     s.input = ""
     s.pending_load_book_id = .None
     s.status_notice = ""
+    s.active_progress_dirty = preserve_dirty
     s.persisted_history_count = s.history.len()
     s.screen = .Reader
+}
+
+pub fn State.open_loaded_book(
+    mut s: State,
+    move book: core.Book,
+    format: str,
+    file_path: str,
+    pos: core.ReadingPos,
+    move horizon: core.ReadingHorizon,
+    move history: Vec<Exchange>,
+) {
+    activate_book_inner(mut s, move book, format, file_path, pos, move horizon, move history, true)
     s.dirty_seq = s.dirty_seq + 1u64
+}
+
+/// Activates a book during startup hydration without overwriting the initial
+/// sample library entry with unhydrated defaults.
+pub fn State.activate_hydrated_book(
+    mut s: State,
+    move book: core.Book,
+    format: str,
+    file_path: str,
+    pos: core.ReadingPos,
+    move horizon: core.ReadingHorizon,
+    move history: Vec<Exchange>,
+) {
+    activate_book_inner(mut s, move book, format, file_path, pos, move horizon, move history, false)
 }
 
 pub fn State.set_notice(mut s: State, move notice: str) {
@@ -204,9 +259,21 @@ pub fn State.set_notice(mut s: State, move notice: str) {
 
 pub fn entry_progress_badge(entry: LibraryEntry, is_active: bool) -> str {
     let at = entry.horizon.confirmed
+    if !entry.horizon_validated {
+        let ch = entry.current_pos.chapter.to_u64() + 1u64
+        if (at != core.ReadingPos {}) {
+            let h_ch = at.chapter.to_u64() + 1u64
+            let h_para = at.para.to_u64() + 1u64
+            return "Saved · Ch. $h_ch, Para $h_para"
+        }
+        if entry.current_pos != (core.ReadingPos {}) {
+            return "Saved · Ch. $ch"
+        }
+        return "Saved"
+    }
     if (at != core.ReadingPos {}) {
-        let chapter_no = at.chapter + 1u32
-        let para_no = at.para + 1u32
+        let chapter_no = at.chapter.to_u64() + 1u64
+        let para_no = at.para.to_u64() + 1u64
         return "Horizon: Ch. $chapter_no, Para $para_no"
     }
     if is_active { return "Open · Not started" }

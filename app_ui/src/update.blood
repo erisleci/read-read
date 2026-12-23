@@ -2,9 +2,11 @@ namespace app_ui
 
 priv fn show_chapter(mut s: State, chapter: u32) {
     s.chapter = chapter
+    s.current_pos = core.ReadingPos { chapter, para: 0u32, byte_offset: 0u64 }
     s.selection = .None
     s.anchor = .None
     s.cursor_para = .None
+    s.active_progress_dirty = true
     s.dirty_seq = s.dirty_seq + 1u64
 }
 
@@ -15,6 +17,7 @@ priv fn confirm_to(mut s: State, para: u32) {
     if para.to_u64() >= ch.paragraphs.len() { return }
     let end = ch.paragraphs[para.to_u64()].len()
     s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { chapter: s.chapter, para, byte_offset: end })
+    s.active_progress_dirty = true
     s.dirty_seq = s.dirty_seq + 1u64
 }
 
@@ -104,6 +107,9 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .TogglePanel => s.panel_open = !s.panel_open
         .SelectStart { para, at } => {
             s.cursor_para = .Some(para)
+            s.current_pos = clamp_pos(s.book, core.ReadingPos { chapter: s.chapter, para, byte_offset: at })
+            s.active_progress_dirty = true
+            s.dirty_seq = s.dirty_seq + 1u64
             s.anchor = word_at(s, para, at)
             s.selection = if s.anchor is .Some(word) { non_empty(word) } else { .None }
         }
@@ -156,25 +162,30 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .SelectBook { index } => {
             if index >= s.library.len() { return }
             s.sync_active_to_library()
-            if s.library[index].id == s.book.id {
+            // Desktop file-backed books always revalidate against disk so external edits
+            // cannot serve stale content or reuse an obsolete spoiler horizon.
+            let needs_disk_load = s.desktop_mode && !s.library[index].file_path.is_empty()
+            if s.library[index].id == s.book.id && !needs_disk_load {
                 s.screen = .Reader
                 s.status_notice = ""
                 return
             }
-            if s.library[index].loaded_book is .Some(b) {
+            if !needs_disk_load && s.library[index].loaded_book is .Some(b) {
                 let book = b.clone()
-                let chapter = clamp_chapter(book, s.library[index].chapter)
+                let pos = clamp_pos(book, s.library[index].current_pos)
                 let horizon = validate_horizon(book, s.library[index].horizon)
                 let history = s.library[index].history.clone()
                 s.book = book
-                s.chapter = chapter
+                s.chapter = pos.chapter
+                s.current_pos = pos
                 s.horizon = horizon
                 s.history = history
                 s.selection = .None
                 s.anchor = .None
-                s.cursor_para = .None
+                s.cursor_para = if pos.para > 0u32 || pos.byte_offset > 0u64 { .Some(pos.para) } else { .None }
                 s.input = ""
                 s.pending_load_book_id = .None
+                s.active_progress_dirty = true
                 s.persisted_history_count = s.history.len()
                 s.screen = .Reader
                 s.status_notice = ""

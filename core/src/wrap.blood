@@ -53,14 +53,42 @@ priv fn token_end(s: str, i: u64) -> u64 {
 }
 
 /// The most of `start..end` that fits in `max_width`, never less than one character.
+/// Uses exponential probing + binary search so long lines do not scale quadratically.
 priv fn fit_chars(s: str, start: u64, end: u64, max_width: f32, measure: |str| -> f32) -> u64 {
-    let fit = next_boundary(s, start)
-    while fit < end {
-        let n = next_boundary(s, fit)
-        if measure(s[start..n].clone()) > max_width { break }
-        fit = n
+    let lo = next_boundary(s, start)
+    if lo >= end { return end }
+    // Exponentially expand `hi` until it exceeds `max_width` or hits `end`.
+    let step: u64 = 1u64
+    let hi = lo
+    while hi < end {
+        let cand = std.num.min(hi + step, end)
+        while cand < end && !s.is_char_boundary(cand) { cand = cand + 1u64 }
+        if measure(s[start..cand].clone()) <= max_width {
+            lo = cand
+            hi = cand
+            if cand >= end { return end }
+            step = step * 2u64
+        } else {
+            hi = cand
+            break
+        }
     }
-    fit
+    // Binary search on UTF-8 boundaries within `lo..hi`.
+    while lo < hi {
+        let mid_raw = lo + (hi - lo) / 2u64
+        let mid = s.floor_char_boundary(mid_raw)
+        if mid <= lo {
+            let n = next_boundary(s, lo)
+            if n >= hi { break }
+            mid = n
+        }
+        if measure(s[start..mid].clone()) <= max_width {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
 }
 
 priv fn line_of(s: str, para_idx: u32, start: u64, end: u64) -> WrappedLine {
@@ -82,13 +110,13 @@ pub fn wrap_paragraph(text: str, para_idx: u32, max_width: f32, measure: |str| -
             lines.push(line_of(text, para_idx, start, trim_end_at(text, start, pos)))
             start = pos
         } else {
-            // Split this oversized token without re-scanning `token_end` on every cut.
+            // Split this oversized token incrementally without measuring the full remaining suffix.
             while start < visible {
-                if measure(text[start..visible].clone()) <= max_width {
+                let cut = fit_chars(text, start, visible, max_width, measure)
+                if cut >= visible {
                     pos = next
                     break
                 }
-                let cut = fit_chars(text, start, visible, max_width, measure)
                 lines.push(line_of(text, para_idx, start, cut))
                 start = cut
                 pos = start

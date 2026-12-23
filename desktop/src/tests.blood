@@ -69,6 +69,8 @@ test "parse_cli_args handles db flag, help, and book paths" {
     }
 
     assert (try desktop.parse_cli_args(["--db"])).is_err()
+    assert (try desktop.parse_cli_args(["--db", ""])).is_err()
+    assert (try desktop.parse_cli_args(["--db="])).is_err()
     assert (try desktop.parse_cli_args(["--unknown"])).is_err()
 }
 
@@ -78,10 +80,10 @@ test "desktop imports TXT, persists progress and chat, and restores on restart" 
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let txt_path = "$dir/story.txt"
         let db_path = "$dir/library.db"
-        let content = "# Starlight Harbor\n\nChapter 1\n\nFirst paragraph read.\n\nSecond paragraph ZZ_PARA_SECRET.\n\nChapter 2\n\nUnread chapter ZZ_CHAPTER_SECRET."
+        let content = "# Starlight Harbor\n\nChapter 1\n\nFirst paragraph read.\n\nSecond paragraph ZZ_PARA_SECRET.\n\nChapter 2\n\nUnread chapter ZZ_CHAPTER_SECRET.\n\nSecond unread para."
         let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str(content))
 
-        // Session 1: import via CLI arg, confirm horizon, ask AI, and persist.
+        // Session 1: import via CLI arg, confirm horizon, ask AI, browse to ch 1 para 1, and persist.
         let expected_id = core.content_book_id(std.bytes.of_str(content).view_of())
         {
             let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
@@ -92,20 +94,20 @@ test "desktop imports TXT, persists progress and chat, and restores on restart" 
             assert state.book.title == "Starlight Harbor"
             assert state.screen == .Reader
 
-            // Confirm paragraph 0 of chapter 0, then ask a question.
             app_ui.on(mut state, .SelectStart { para: 0u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
             app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
             app_ui.on(mut state, .InputChanged { value: "What happened?" }, mut ui.Cmds.new<app_ui.Msg>())
             app_ui.on(mut state, .Send, mut ui.Cmds.new<app_ui.Msg>())
             assert state.history.len() == 1u64
 
-            // Browse to chapter 1 (must NOT move horizon) and flush to SQLite.
+            // Browse to chapter 1 paragraph 1 (must NOT move horizon) and flush to SQLite.
             app_ui.on(mut state, .NextChapter, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .SelectStart { para: 1u32, at: 3u64 }, mut ui.Cmds.new<app_ui.Msg>())
             let _ = session.step_effects(mut store, mut state)
             let _ = session.flush_dirty(mut store, mut state)
         }
 
-        // Session 2: reopen DB without CLI args and verify full state restoration.
+        // Session 2: reopen DB without CLI args and verify full state restoration including para/offset.
         {
             let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
             defer storage.Store.close(move store)
@@ -114,6 +116,10 @@ test "desktop imports TXT, persists progress and chat, and restores on restart" 
             assert state.book.id == expected_id
             assert state.book.title == "Starlight Harbor"
             assert state.chapter == 1u32
+            assert state.current_pos.chapter == 1u32
+            assert state.current_pos.para == 1u32
+            assert state.current_pos.byte_offset == 3u64
+            assert state.cursor_para == .Some(1u32)
             assert state.horizon.confirmed.chapter == 0u32
             assert state.horizon.confirmed.para == 0u32
             assert state.horizon.is_valid(state.book)
@@ -144,7 +150,6 @@ test "desktop file picker imports EPUB and handles unsupported platform cleanly"
         let session = desktop.HostSession.new()
         let state = session.hydrate(mut store, [])
 
-        // Simulate user clicking "Open book" and selecting the EPUB in the native picker.
         ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([epub_path.clone()]))
         app_ui.on(mut state, .OpenLibrary, mut ui.Cmds.new<app_ui.Msg>())
         app_ui.on(mut state, .RequestOpenBook, mut ui.Cmds.new<app_ui.Msg>())
@@ -156,7 +161,6 @@ test "desktop file picker imports EPUB and handles unsupported platform cleanly"
         assert state.book.author == "Ada Voss"
         assert state.screen == .Reader
 
-        // Simulate unsupported platform file picker error -> clean notice, no crash.
         ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Unsupported))
         app_ui.on(mut state, .RequestOpenBook, mut ui.Cmds.new<app_ui.Msg>())
         let changed2 = session.step_effects(mut store, mut state)
@@ -165,7 +169,7 @@ test "desktop file picker imports EPUB and handles unsupported platform cleanly"
     }
 }
 
-test "desktop cleanly rejects PDFs and resets horizon if book file changes on disk" {
+test "desktop rejects PDFs and handles disk edits without wiping another book's progress" {
     provide { std.sys.Host, ui.desktop.Host.Memory } {
         let dir = temp_dir("pdf_and_changed")
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -178,28 +182,144 @@ test "desktop cleanly rejects PDFs and resets horizon if book file changes on di
         let state = session.hydrate(mut store, [pdf_path])
         assert state.status_notice.contains("Milestone 4")
 
-        // Import a TXT file, confirm a horizon, then modify the file on disk before reopening.
-        let txt_path = "$dir/mutable.txt"
-        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("Original opening line.\n\nOriginal second line."))
-        assert session.import_file(mut store, mut state, txt_path).is_ok()
-        let old_id = state.book.id.clone()
+        // Import book A and book B (at different paths), confirm horizons on both.
+        let path_a = "$dir/mutable.txt"
+        let path_b = "$dir/other.txt"
+        let text_a = "Original opening line.\n\nOriginal second line."
+        let text_b = "Completely rewritten text.\n\nDifferent second line."
+        let _ = try std.sys.Fs.write(path_a, std.bytes.of_str(text_a))
+        let _ = try std.sys.Fs.write(path_b, std.bytes.of_str(text_b))
+
+        assert session.import_file(mut store, mut state, path_b).is_ok()
+        let id_b = state.book.id.clone()
+        app_ui.on(mut state, .SelectStart { para: 1u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
+        app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
+        let _ = session.flush_dirty(mut store, mut state)
+
+        assert session.import_file(mut store, mut state, path_a).is_ok()
+        let id_a = state.book.id.clone()
         app_ui.on(mut state, .SelectStart { para: 0u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
         app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
         let _ = session.flush_dirty(mut store, mut state)
 
-        // Overwrite the file on disk with different content.
-        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("Completely rewritten text.\n\nDifferent second line."))
+        // Overwrite path_a with text_b's content!
+        let _ = try std.sys.Fs.write(path_a, std.bytes.of_str(text_b))
 
-        // Re-hydrate from the same DB: horizon MUST be reset for safety!
+        // Re-hydrate: A was most recent, so path_a is read and resolves to B!
+        // B's own valid progress (para 1) MUST be preserved, and A's stale path must be detached.
         let session2 = desktop.HostSession.new()
         let state2 = session2.hydrate(mut store, [])
-        assert state2.book.id != old_id
-        assert (state2.horizon.confirmed == core.ReadingPos {})
+        assert state2.book.id == id_b
+        assert state2.horizon.confirmed.para == 1u32
+        assert state2.horizon.is_valid(state2.book)
         assert state2.status_notice.contains("changed on disk")
+        if (try store.get_book(id_a)) is .Ok(.Some(rec_a)) {
+            assert rec_a.file_path == ""
+        } else {
+            assert false
+        }
+
+        // Also test switching to a previously cached file-backed book after disk modification (M1).
+        let fresh_text = "Brand new third revision.\n\nThird rev para 2."
+        let _ = try std.sys.Fs.write(path_a, std.bytes.of_str(fresh_text))
+        app_ui.on(mut state2, .OpenLibrary, mut ui.Cmds.new<app_ui.Msg>())
+        let b_ix: Option<u64> = .None
+        for i in 0..state2.library.len() {
+            if state2.library[i].id == id_b { b_ix = .Some(i) }
+        }
+        let .Some(ix) = b_ix else { assert false; return }
+        app_ui.on(mut state2, .SelectBook { index: ix }, mut ui.Cmds.new<app_ui.Msg>())
+        assert state2.pending_load_book_id == .Some(id_b.clone())
+        assert session2.step_effects(mut store, mut state2)
+        assert state2.book.id != id_b
+        assert (state2.horizon.confirmed == core.ReadingPos {})
     }
 }
 
-test "desktop lazy-loads saved library books on switch and preserves per-book state" {
+test "desktop preserves first sample progress when another book is most recent (H2)" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("sample_preserve")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+        let txt_path = "$dir/newer.txt"
+        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("# Newer Book\n\nSome text."))
+
+        // Session 1: read & chat on sample-tidewright, then import & read a newer TXT book.
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.book.id == "sample-tidewright"
+            app_ui.on(mut state, .SelectStart { para: 2u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .Recap, mut ui.Cmds.new<app_ui.Msg>())
+            let _ = session.step_effects(mut store, mut state)
+
+            assert session.import_file(mut store, mut state, txt_path).is_ok()
+            let _ = session.flush_dirty(mut store, mut state)
+        }
+
+        // Session 2: reopen DB -> newer book opens, then switch back to sample-tidewright.
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.book.title == "Newer Book"
+
+            app_ui.on(mut state, .OpenLibrary, mut ui.Cmds.new<app_ui.Msg>())
+            let sample_ix: Option<u64> = .None
+            for i in 0..state.library.len() {
+                if state.library[i].id == "sample-tidewright" { sample_ix = .Some(i) }
+            }
+            let .Some(ix) = sample_ix else { assert false; return }
+            app_ui.on(mut state, .SelectBook { index: ix }, mut ui.Cmds.new<app_ui.Msg>())
+            assert state.book.id == "sample-tidewright"
+            assert state.horizon.confirmed.para == 2u32
+            assert state.history.len() == 1u64
+        }
+    }
+}
+
+test "desktop flushes outgoing progress when confirming and switching cached books in one turn (H4)" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("same_turn_switch")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            // Single UI turn: confirm in sample 0, open library, switch to cached sample 1.
+            app_ui.on(mut state, .SelectStart { para: 4u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .OpenLibrary, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .SelectBook { index: 1u64 }, mut ui.Cmds.new<app_ui.Msg>())
+            assert state.book.id == "sample-observatory"
+
+            // Single host step must persist BOTH sample-tidewright's confirmation AND sample-observatory!
+            let _ = session.step_effects(mut store, mut state)
+        }
+
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            // Last-opened book must deterministically be sample-observatory (M7).
+            assert state.book.id == "sample-observatory"
+            // And sample-tidewright's confirmation from the same turn MUST be persisted!
+            let p = try { store.load_progress("sample-tidewright")? } catch { _ => { assert false; return } }
+            let .Some(rec) = p else { assert false; return }
+            assert rec.horizon.confirmed.para == 4u32
+        }
+    }
+}
+
+test "desktop lazy-loads saved library books on switch and deterministically restores last book (M7)" {
     provide { std.sys.Host, ui.desktop.Host.Memory } {
         let dir = temp_dir("lazy_library")
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -219,7 +339,6 @@ test "desktop lazy-loads saved library books on switch and preserves per-book st
         let alpha_id = core.content_book_id(std.bytes.of_str("# Alpha Book\n\nAlpha para 1.\n\nAlpha para 2.").view_of())
         let beta_id = core.content_book_id(epub_bytes.view_of())
 
-        // Session 1: import Alpha, confirm para 0 & ask; then import Beta, confirm para 1 & ask.
         {
             let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
             defer storage.Store.close(move store)
@@ -240,27 +359,28 @@ test "desktop lazy-loads saved library books on switch and preserves per-book st
             let _ = session.flush_dirty(mut store, mut state)
         }
 
-        // Session 2: hydrate restores one book and leaves the other lazy in library; switching loads it.
         {
             let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
             defer storage.Store.close(move store)
             let session = desktop.HostSession.new()
             let state = session.hydrate(mut store, [])
-            let other_id = if state.book.id == beta_id { alpha_id.clone() } else { beta_id.clone() }
-            let other_ix: Option<u64> = .None
+            // Beta was opened last, so it MUST restore deterministically.
+            assert state.book.id == beta_id
+            let alpha_ix: Option<u64> = .None
             for i in 0..state.library.len() {
-                if state.library[i].id == other_id {
+                if state.library[i].id == alpha_id {
                     assert state.library[i].loaded_book.is_none()
-                    other_ix = .Some(i)
+                    assert !state.library[i].horizon_validated
+                    alpha_ix = .Some(i)
                 }
             }
-            let .Some(ix) = other_ix else { assert false; return }
+            let .Some(ix) = alpha_ix else { assert false; return }
 
             app_ui.on(mut state, .OpenLibrary, mut ui.Cmds.new<app_ui.Msg>())
             app_ui.on(mut state, .SelectBook { index: ix }, mut ui.Cmds.new<app_ui.Msg>())
-            assert state.pending_load_book_id == .Some(other_id.clone())
+            assert state.pending_load_book_id == .Some(alpha_id.clone())
             assert session.step_effects(mut store, mut state)
-            assert state.book.id == other_id
+            assert state.book.id == alpha_id
             assert state.screen == .Reader
             assert state.horizon.is_valid(state.book)
             assert state.history.len() == 1u64

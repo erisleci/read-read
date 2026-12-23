@@ -310,7 +310,9 @@ test "chapter titles come from headings, then the head, then the number" {
         bare,
     ], [])?
     let book = core.load_epub_bytes(raw, "x")?
-    assert titles(book) == "Chapter 1 The Boy|Late|Head Title|Part One|Chapter 5"
+    // A heading that appears after readable text must stay a paragraph so it cannot
+    // leak unread text through `chapter.title`.
+    assert titles(book) == "Chapter 1 The Boy|Head Title|Head Title|Part One|Chapter 5"
     assert paras(book, 0) == "Sub|A."
     assert paras(book, 1) == "Epigraph.|Late|B."
     assert paras(book, 2) == "Minor|C."
@@ -417,7 +419,7 @@ test "an unreadable encryption.xml is refused as DRM" {
 }
 
 test "rights files are refused as DRM in any letter case" {
-    for path in ["META-INF/rights.xml", "meta-inf/RIGHTS.XML", "META-INF/lcp.lcpl", "META-INF/license.lcpl", "META-INF/Encryption.xml"] {
+    for path in ["META-INF/rights.xml", "meta-inf/RIGHTS.XML", "META-INF/lcp.lcpl", "META-INF/license.lcpl", "OEBPS/license.lcpl", "META-INF/Encryption.xml"] {
         assert is_drm(epub_with([page("<p>One.</p>")], [File { path: path.clone(), text: "<rights/>" }])?)
     }
     assert load_error(epub_with([page("<p>One.</p>")], [File { path: "OEBPS/rights.xml", text: "<rights/>" }])?, "b.epub") == .None
@@ -432,14 +434,64 @@ test "encrypted ZIP entries are refused as DRM" {
     assert load_error(raw, "b.epub") == .Some(want)
 }
 
-test "obfuscated fonts do not make a book DRM-protected" {
-    for uri in ["OEBPS/font.ttf", "OEBPS/Font%20Bold.OTF", "OEBPS/f.woff", "OEBPS/f.woff2"] {
+test "obfuscated fonts declared in the manifest do not make a book DRM-protected" {
+    let cases = [
+        ("font.ttf", "OEBPS/font.ttf", "font/ttf"),
+        ("Font%20Bold.OTF", "OEBPS/Font Bold.OTF", "application/vnd.ms-opentype"),
+        ("f.woff", "OEBPS/f.woff", "font/woff"),
+        ("f.woff2", "OEBPS/f.woff2", "font/woff2"),
+    ]
+    for c in cases {
         for algorithm in [IDPF, ADOBE] {
-            let raw = epub_encrypted(encryption(algorithm, uri))?
+            let manifest = item("c1", "c1.xhtml", XHTML)
+            manifest.push(item("f1", c.0, c.2))
+            let enc = encryption(algorithm, "OEBPS/${c.0}")
+            let raw = zip_of([
+                File { path: "META-INF/container.xml", text: CONTAINER.clone() },
+                File { path: "OEBPS/content.opf", text: package(manifest, "<itemref idref=\"c1\"/>") },
+                File { path: "OEBPS/c1.xhtml", text: page("<p>One.</p>") },
+                File { path: c.1.clone(), text: "font-bytes" },
+                File { path: "META-INF/encryption.xml", text: enc },
+            ], .Deflated)?
             assert load_error(raw, "b.epub") == .None
             assert paras(core.load_epub_bytes(raw, "x")?, 0) == "One."
         }
     }
+
+    // Font obfuscation claiming a missing file, non-font media-type, or spine doc is refused.
+    assert is_drm(epub_encrypted(encryption(IDPF, "OEBPS/missing.ttf"))?)
+    let spoof_manifest = item("c1", "ch.ttf", XHTML)
+    let spoof = zip_of([
+        File { path: "META-INF/container.xml", text: CONTAINER.clone() },
+        File { path: "OEBPS/content.opf", text: package(spoof_manifest, "<itemref idref=\"c1\"/>") },
+        File { path: "OEBPS/ch.ttf", text: page("<p>One.</p>") },
+        File { path: "META-INF/encryption.xml", text: encryption(IDPF, "OEBPS/ch.ttf") },
+    ], .Deflated)?
+    assert is_drm(spoof)
+}
+
+test "late XHTML heading never leaks unread spoiler through chapter title" {
+    let raw = epub_body("<p>Opening line.</p><h2>$SENTINEL revealed</h2><p>Aftermath.</p>")?
+    let book = core.load_epub_bytes(raw, "x")?
+    let h = core.ReadingHorizon.at(book, core.ReadingPos { chapter: 0u32, para: 0u32, byte_offset: "Opening line.".len() })
+    let ctx = core.build_spoiler_safe_context(book, h, .None, 10000u64)
+    assert_no_sentinel(ctx)
+    assert ctx.allowed_excerpt == "Opening line."
+}
+
+test "auxiliary spine ref does not suppress a later linear ref to the same chapter" {
+    let manifest = item("c1", "c1.xhtml", XHTML)
+    let raw = epub_opf(manifest, "<itemref idref=\"c1\" linear=\"no\"/><itemref idref=\"c1\" linear=\"yes\"/>")?
+    let book = core.load_epub_bytes(raw, "x")?
+    assert book.chapters.len() == 1u64
+    assert paras(book, 0) == "One."
+}
+
+test "classic chapter heading inside a Markdown fence does not split chapters" {
+    let text = "# Notes\n\nIntro.\n\n```\nChapter 1\n\nChapter 2\n```\n\nAfter."
+    let book = txt(text)?
+    assert book.chapters.len() == 1u64
+    assert book.chapters[0].paragraphs.len() == 4u64
 }
 
 // --- format detection ---

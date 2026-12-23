@@ -30,9 +30,10 @@ priv struct ContentDoc {
 /// obfuscated with the two standard schemes are fine, since the text is not affected.
 pub fn load_epub_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadError } {
     if is_pdf(bytes) { fail .PdfUnsupported }
+    if bytes.len() > MAX_BOOK_FILE_BYTES { fail .FileTooLarge { limit_bytes: MAX_BOOK_FILE_BYTES } }
     let opts = zip.Options.default()
     let archive = zip.Archive.from_bytes_with(bytes, opts) catch { e => fail zip_load_error(e) }
-    refuse_drm(archive, opts)?
+    let obfuscated_uris = refuse_drm(archive, opts)?
     let opf_path = package_path(archive, opts)?
     let opf = read_named(archive, opf_path, opts)?
     let digest = std.crypto.sha256(bytes)
@@ -40,11 +41,18 @@ pub fn load_epub_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadErr
     let key: [u8; 16] = [0u8; 16]
     for i in 0..16 { key[i] = digest[i] }
     let pkg = parse_package(opf, std.crypto.SipKey.from_bytes(key)) catch { BadXml { .. } => fail not_well_formed(opf_path) }
+    let docs = reading_order(archive, pkg, opf_path)?
+    verify_obfuscated_fonts(archive, pkg, opf_path, docs.view_of(), obfuscated_uris.view_of())?
     let chapters: Vec<Chapter> = []
-    for doc in reading_order(archive, pkg, opf_path)? {
+    let extracted_bytes: u64 = 0u64
+    for doc in docs {
         let data = read_entry(archive, doc.entry, opts)?
         let text = read_chapter(data, doc.markup) catch { BadXml { .. } => fail not_well_formed(doc.path) }
         if text.paragraphs.is_empty() { continue }
+        for p in text.paragraphs {
+            extracted_bytes += p.len()
+            if extracted_bytes > MAX_TEXT_BYTES { fail .FileTooLarge { limit_bytes: MAX_TEXT_BYTES } }
+        }
         let number = chapters.len() + 1
         let title = if text.title.is_empty() { "Chapter $number" } else { text.title.clone() }
         chapters.push(Chapter { title, paragraphs: text.paragraphs.clone() })
@@ -101,27 +109,31 @@ priv fn utf8_markup(move raw: Vec<u8>) -> Vec<u8> {
     std.bytes.of_str(text)
 }
 
-/// Fails if any part of the book other than its fonts is encrypted. The archive index is
-/// case-sensitive, so every entry name is compared to catch "meta-inf/Encryption.XML".
-priv fn refuse_drm(archive: zip.Archive, opts: zip.Options) fails { LoadError } {
+/// Fails if any part of the book other than its fonts is encrypted. Returns the
+/// obfuscated font URIs declared in `META-INF/encryption.xml` so the caller can
+/// verify them against the manifest and reading order.
+priv fn refuse_drm(archive: zip.Archive, opts: zip.Options) -> Vec<str> fails { LoadError } {
     let entries = archive.entries()
+    let font_uris: Vec<str> = []
     for i in 0..entries.len() {
         let name = std.text.lower(entries[i].path.replace("\\", "/"))
+        if name.ends_with(".lcpl") { fail drm("it carries a Readium LCP license") }
         if !name.starts_with("meta-inf/") { continue }
         if name == "meta-inf/rights.xml" { fail drm("it carries a rights file (META-INF/rights.xml)") }
-        if name.ends_with(".lcpl") { fail drm("it carries a Readium LCP license") }
         if name != "meta-inf/encryption.xml" { continue }
         let data = read_entry(archive, i, opts) catch { _ => fail drm("META-INF/encryption.xml cannot be read") }
-        let only_fonts = only_fonts_obfuscated(data) catch { BadXml { .. } => fail drm("META-INF/encryption.xml is malformed") }
-        if !only_fonts { fail drm("the book's content is encrypted") }
+        let uris = collect_obfuscated_fonts(data) catch { BadXml { .. } => fail drm("META-INF/encryption.xml is malformed") }
+        if uris.is_empty() { fail drm("the book's content is encrypted") }
+        for u in uris { font_uris.push(u.clone()) }
     }
+    font_uris
 }
 
-/// Whether an `encryption.xml` lists nothing except obfuscated fonts. Anything it does
-/// not recognise counts as encryption: no entries at all, a second reference, a key.
-priv fn only_fonts_obfuscated(data: [u8]) -> bool fails { BadXml } {
+/// Parses `encryption.xml` and returns its font-obfuscated URIs, or an empty vector if
+/// anything unrecognized is present (no entries, content encryption, extra keys, etc.).
+priv fn collect_obfuscated_fonts(data: [u8]) -> Vec<str> fails { BadXml } {
     let w = xml_walk(data, .Xml)
-    let count: u64 = 0
+    let uris: Vec<str> = []
     let algorithm = ""
     let uri = ""
     while xml_next(mut w)? is .Some(t) {
@@ -132,28 +144,30 @@ priv fn only_fonts_obfuscated(data: [u8]) -> bool fails { BadXml } {
             .StartTag | .EmptyTag => {
                 let name = local_name(t, buf)
                 if level == 1 {
-                    if name != "encryption" { return false }
+                    if name != "encryption" { return [] }
                 } else if level == 2 {
-                    if name != "encrypteddata" { return false }
-                    count += 1
+                    if name != "encrypteddata" { return [] }
                     algorithm = ""
                     uri = ""
-                    if t.kind is .EmptyTag { return false }
+                    if t.kind is .EmptyTag { return [] }
                 } else if name == "encrypteddata" || name == "encryptedkey" || name == "ciphervalue" {
-                    return false
+                    return []
                 } else if name == "encryptionmethod" && level == 3 {
-                    if !algorithm.is_empty() { return false }
+                    if !algorithm.is_empty() { return [] }
                     algorithm = attr_value(t, buf, "Algorithm")
                 } else if name == "cipherreference" {
-                    if !uri.is_empty() { return false }
+                    if !uri.is_empty() { return [] }
                     uri = attr_value(t, buf, "URI")
                 }
             }
-            .EndTag => if level == 1 && !(is_font_obfuscation(algorithm) && is_font_path(uri)) { return false }
+            .EndTag => if level == 1 {
+                if !(is_font_obfuscation(algorithm) && is_font_path(uri)) { return [] }
+                uris.push(uri.clone())
+            }
             .Text | .Cdata | .Comment | .Pi | .Declaration => {}
         }
     }
-    count > 0
+    uris
 }
 
 priv fn is_font_obfuscation(algorithm: str) -> bool {
@@ -165,6 +179,49 @@ priv fn is_font_path(uri: str) -> bool {
     if uri.contains("#") || uri.contains("?") { return false }
     let path = std.text.lower(uri)
     path.ends_with(".ttf") || path.ends_with(".otf") || path.ends_with(".woff") || path.ends_with(".woff2")
+}
+
+priv fn is_font_media_type(media_type: str) -> bool {
+    let semi = media_type.find(";") ?? media_type.len()
+    let mt = std.text.lower(media_type[..semi].trim())
+    mt.starts_with("font/") || mt.starts_with("application/font-") || mt.starts_with("application/x-font-") || mt == "application/vnd.ms-opentype"
+}
+
+/// Verifies every obfuscated URI resolves to an actual non-spine font resource in the manifest.
+priv fn verify_obfuscated_fonts(
+    archive: zip.Archive,
+    pkg: Package,
+    opf_path: str,
+    docs: [ContentDoc],
+    font_uris: [str],
+) fails { LoadError } {
+    if font_uris.is_empty() { return }
+    let base = directory_of(opf_path)
+    // Build set of valid font entry indices from the manifest.
+    let font_entries: Vec<bool> = [false for _ in archive.entries()]
+    pkg.items.for_each(|_id: str, item: ManifestItem| {
+        if !is_font_media_type(item.media_type) { return }
+        if (try locate(archive, base, item.href)) is .Ok((entry, path)) {
+            if is_font_path(path) { font_entries[entry] = true }
+        }
+    })
+    let spine_entries: Vec<bool> = [false for _ in archive.entries()]
+    for d in docs { spine_entries[d.entry] = true }
+    for r in pkg.spine {
+        if pkg.items.get_view(r.idref) is .Some(item) {
+            if (try locate(archive, base, item.href)) is .Ok((entry, _)) {
+                spine_entries[entry] = true
+            }
+        }
+    }
+    for uri in font_uris {
+        let (entry, path) = locate(archive, "", uri) catch {
+            _ => fail drm("encryption.xml refers to an unverified resource")
+        }
+        if spine_entries[entry] || !font_entries[entry] || !is_font_path(path) {
+            fail drm("the book's content is encrypted")
+        }
+    }
 }
 
 /// The archive path of the package document named by `META-INF/container.xml`.
@@ -335,8 +392,10 @@ priv fn reading_order(archive: zip.Archive, pkg: Package, opf_path: str) -> Vec<
     let base = directory_of(opf_path)
     let main: Vec<ContentDoc> = []
     let auxiliary: Vec<ContentDoc> = []
-    // One flag per archive entry: a file that is listed again is not read again.
-    let seen: Vec<bool> = [false for _ in archive.entries()]
+    // Deduplicate linear and auxiliary lists separately so an earlier linear="no"
+    // reference cannot suppress a later linear="yes" chapter.
+    let seen_main: Vec<bool> = [false for _ in archive.entries()]
+    let seen_aux: Vec<bool> = [false for _ in archive.entries()]
     for r in pkg.spine {
         let .Some(item) = pkg.items.get_view(r.idref) else {
             let id = r.idref.clone()
@@ -344,10 +403,16 @@ priv fn reading_order(archive: zip.Archive, pkg: Package, opf_path: str) -> Vec<
         }
         let .Some(markup) = content_markup(item) else { continue }
         let (entry, path) = locate(archive, base, item.href)?
-        if seen[entry] { continue }
-        seen[entry] = true
         let doc = ContentDoc { entry, path, markup }
-        if r.linear { main.push(doc) } else { auxiliary.push(doc) }
+        if r.linear {
+            if !seen_main[entry] {
+                seen_main[entry] = true
+                main.push(doc)
+            }
+        } else if !seen_aux[entry] {
+            seen_aux[entry] = true
+            auxiliary.push(doc)
+        }
     }
     if main.is_empty() { auxiliary } else { main }
 }

@@ -228,9 +228,11 @@ priv fn end_heading(mut r: ChapterReader) {
     r.heading_at = .None
     let text = take_text(mut r)
     if text.is_empty() { return }
-    if r.ranks_as_title && r.heading.is_empty() {
+    // Only promote a heading before the first readable paragraph: a later heading
+    // could spoil unread text if lifted into `chapter.title`.
+    if r.ranks_as_title && r.heading.is_empty() && r.paragraphs.is_empty() {
         r.heading = text.clone()
-        if r.paragraphs.is_empty() { return }
+        return
     }
     r.paragraphs.push(text)
 }

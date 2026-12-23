@@ -54,7 +54,7 @@ priv fn top_bar(s: State, mut v: ui.View<Msg>, look: Look) {
     let chapter_label = if count == 0u64 {
         "No chapters"
     } else {
-        let number = s.chapter + 1u32
+        let number = s.chapter.to_u64() + 1u64
         "Chapter $number of $count"
     }
     v.col("bar", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 10.0), style: look.bar }) { mut v =>
@@ -72,7 +72,7 @@ priv fn top_bar(s: State, mut v: ui.View<Msg>, look: Look) {
             v.button_styled("next", "Next", if s.chapter.to_u64() + 1u64 < count { look.button } else { look.button_off }, .NextChapter)
             v.spacer("gap", .Fill, .Fixed(1.0))
             if s.cursor_para is .Some(p) {
-                let para_no = p + 1u32
+                let para_no = p.to_u64() + 1u64
                 let label = "Confirm horizon here (¶$para_no)"
                 v.button_styled("confirm", label, look.accent_button, .ConfirmHere)
             } else {
@@ -200,12 +200,14 @@ priv fn reader_view(s: State, mut v: ui.View<Msg>, pane: f32, look: Look) {
     let m = Metrics.of(mut v, body_font)
     let ui_m = Metrics.of(mut v, ui.Font.sized(12.0, ui.FACE_SEMIBOLD))
     v.col("reader", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        // Keyed by chapter so each chapter has its own scroll position.
-        v.col_ix(s.chapter.to_u64(), ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                v.col("page", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 24.0) }) { mut v =>
-                    v.col("column", ui.Box { w: .Fixed(width), gap: 14.0 }) { mut v =>
-                        chapter_body(s, mut v, width, m, ui_m, look)
+        // Keyed by book identity and chapter so scroll positions never bleed across books.
+        v.col(s.book.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col_ix(s.chapter.to_u64(), ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.col("page", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 24.0) }) { mut v =>
+                        v.col("column", ui.Box { w: .Fixed(width), gap: 14.0 }) { mut v =>
+                            chapter_body(s, mut v, width, m, ui_m, look)
+                        }
                     }
                 }
             }
@@ -218,8 +220,8 @@ priv fn reader_view(s: State, mut v: ui.View<Msg>, pane: f32, look: Look) {
 pub fn shield_label(s: State) -> str {
     let at = s.horizon.confirmed
     if (at == core.ReadingPos {}) { return "Spoiler shield: nothing confirmed" }
-    let chapter_no = at.chapter + 1u32
-    let para_no = at.para + 1u32
+    let chapter_no = at.chapter.to_u64() + 1u64
+    let para_no = at.para.to_u64() + 1u64
     "Spoiler shield: Ch. $chapter_no, Para $para_no"
 }
 
@@ -235,18 +237,20 @@ priv fn side_panel(s: State, mut v: ui.View<Msg>, width: f32, look: Look) {
                 paragraph_block(mut v, 0u64, "Selected: \"$label\"", inner - 20.0, m, look.ui_text)
             }
         }
-        v.scroll("chat_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.col("log", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
-                if s.history.is_empty() {
-                    paragraph_block(mut v, 0u64, "Select a word or passage, or ask a question. Only text you have confirmed reading is shared.", inner, m, look.muted)
-                }
-                // Newest first, so a reply is visible without scrolling.
-                let i = s.history.len()
-                while i > 0u64 {
-                    i = i - 1u64
-                    v.col_ix(i, ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(10.0), style: look.card }) { mut v =>
-                        paragraph_block(mut v, 0u64, s.history[i].question, inner - 20.0, m, look.accent)
-                        paragraph_block(mut v, 1u64, s.history[i].answer, inner - 20.0, m, look.ui_text)
+        v.col(s.book.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("chat_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("log", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                    if s.history.is_empty() {
+                        paragraph_block(mut v, 0u64, "Select a word or passage, or ask a question. Only text you have confirmed reading is shared.", inner, m, look.muted)
+                    }
+                    // Newest first, so a reply is visible without scrolling.
+                    let i = s.history.len()
+                    while i > 0u64 {
+                        i = i - 1u64
+                        v.col_ix(i, ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(10.0), style: look.card }) { mut v =>
+                            paragraph_block(mut v, 0u64, s.history[i].question, inner - 20.0, m, look.accent)
+                            paragraph_block(mut v, 1u64, s.history[i].answer, inner - 20.0, m, look.ui_text)
+                        }
                     }
                 }
             }
@@ -282,11 +286,15 @@ priv fn library_card(
     let author = if entry.author.is_empty() { "Unknown author" } else { entry.author.clone() }
     let fmt = format_label(entry.format)
     let count = entry.chapter_count
-    let chapters_label = if count == 1u32 { "1 chapter" } else { "$count chapters" }
-    let meta = "$author · $fmt · $chapters_label"
+    let meta = if count == 0u32 && entry.loaded_book.is_none() {
+        "$author · $fmt"
+    } else {
+        let chapters_label = if count == 1u32 { "1 chapter" } else { "$count chapters" }
+        "$author · $fmt · $chapters_label"
+    }
     let progress = entry_progress_badge(entry, is_active)
-    let progress_style = if confirmed { look.accent } else { look.muted }
-    let progress_m = if confirmed { accent_m } else { ui_m }
+    let progress_style = if confirmed && entry.horizon_validated { look.accent } else { look.muted }
+    let progress_m = if confirmed && entry.horizon_validated { accent_m } else { ui_m }
     let action_label = if is_active || confirmed { "Continue" } else { "Open" }
     let action_style = if is_active { look.accent_button } else { look.button }
     let title_w = if is_active { std.num.max(inner - 84.0, 100.0) } else { inner }

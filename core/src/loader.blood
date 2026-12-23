@@ -1,5 +1,11 @@
 namespace core
 
+/// Maximum raw input file size accepted by the book loaders (64 MiB).
+pub const MAX_BOOK_FILE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Maximum decoded text size accepted for a loaded book (32 MiB).
+pub const MAX_TEXT_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
 /// A book file format the loaders can read.
 @derive(Copy, Eq)
 pub enum BookFormat {
@@ -13,6 +19,7 @@ pub enum LoadError {
     EmptyInput
     InvalidUtf8
     PdfUnsupported
+    FileTooLarge { limit_bytes: u64 }
     DrmProtected { reason: str }
     MalformedEpub { reason: str }
     UnsupportedFormat { hint: str }
@@ -41,6 +48,10 @@ pub fn LoadError.message(e: LoadError) -> str {
         .EmptyInput => "This file has no readable text."
         .InvalidUtf8 => "This text file is not valid UTF-8. Save it as UTF-8 and try again."
         .PdfUnsupported => "PDF support is not yet available. It arrives in Milestone 4."
+        .FileTooLarge { limit_bytes } => {
+            let mib = limit_bytes / (1024u64 * 1024u64)
+            "This file is too large (maximum $mib MiB)."
+        }
         .DrmProtected { reason } => "Encrypted or DRM-protected EPUBs are not supported: $reason."
         .MalformedEpub { reason } => "This EPUB is damaged or incomplete: $reason."
         .UnsupportedFormat { hint } => "This file format is not supported: $hint."
@@ -61,6 +72,7 @@ pub fn load_book_bytes(bytes: [u8], filename: str) -> (Book, BookFormat) fails {
     let name = base_name(filename)
     let (stem, ext) = split_extension(name)
     if is_pdf(bytes) || ext == "pdf" { fail .PdfUnsupported }
+    if bytes.len() > MAX_BOOK_FILE_BYTES { fail .FileTooLarge { limit_bytes: MAX_BOOK_FILE_BYTES } }
     if unsupported_extension(ext) {
         fail .UnsupportedFormat { hint: ".$ext files cannot be opened; use a DRM-free EPUB, TXT or Markdown file" }
     }

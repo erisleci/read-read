@@ -12,6 +12,7 @@ priv struct TxtBuilder {
     /// The open paragraph: its lines joined with newlines.
     block: std.bytes.Bytes
     block_lines: u64
+    block_fenced: bool
 }
 
 /// Loads plain text or Markdown. Chapters start at `# ` and `## ` headings and at
@@ -19,8 +20,10 @@ priv struct TxtBuilder {
 /// be on the line below its number); paragraphs are separated by blank lines. Text before the first heading is titled after the book.
 pub fn load_txt_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadError } {
     if is_pdf(bytes) { fail .PdfUnsupported }
+    if bytes.len() > MAX_BOOK_FILE_BYTES { fail .FileTooLarge { limit_bytes: MAX_BOOK_FILE_BYTES } }
     let text = std.bytes.to_str(without_bom(bytes)) catch { std.Malformed { .. } => fail .InvalidUtf8 }
-    let b = TxtBuilder { chapters: [], title: "", paragraphs: [], block: std.bytes.Bytes.new(), block_lines: 0 }
+    if text.len() > MAX_TEXT_BYTES { fail .FileTooLarge { limit_bytes: MAX_TEXT_BYTES } }
+    let b = TxtBuilder { chapters: [], title: "", paragraphs: [], block: std.bytes.Bytes.new(), block_lines: 0, block_fenced: false }
     let book_title = ""
     let started = false
     let in_fence = false
@@ -33,13 +36,16 @@ pub fn load_txt_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadErro
             end_block(mut b)
             continue
         }
-        // A "# comment" inside a fenced code block is not a heading.
-        if is_fence(line) { in_fence = !in_fence }
-        let level = if in_fence { 0 } else { markdown_level(line) }
+        // Headings inside or delimiting a fenced code block stay plain text.
+        let fence_line = is_fence(line)
+        let line_fenced = in_fence || fence_line
+        if fence_line { in_fence = !in_fence }
+        let level = if line_fenced { 0 } else { markdown_level(line) }
         if level == 0 {
             if b.block_lines > 0 { b.block.push_byte('\n') }
             b.block.push_str(line)
             b.block_lines += 1
+            if line_fenced { b.block_fenced = true }
         } else {
             end_block(mut b)
             let heading = markdown_heading(line, level)
@@ -69,9 +75,11 @@ priv fn end_block(mut b: TxtBuilder) {
     let raw = std.mem.replace(mut b.block, std.bytes.Bytes.new()).into_str_lossy()
     let text = clean_text(raw)
     let lines = b.block_lines
+    let fenced = b.block_fenced
     b.block_lines = 0
+    b.block_fenced = false
     if text.is_empty() { return }
-    if lines == 1 && is_chapter_heading(text) || lines == 2 && is_two_line_heading(raw) {
+    if !fenced && (lines == 1 && is_chapter_heading(text) || lines == 2 && is_two_line_heading(raw)) {
         start_chapter(mut b, move text)
     } else {
         b.paragraphs.push(text)

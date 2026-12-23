@@ -27,7 +27,11 @@ priv fn input(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, move ev: ui.Inpu
 }
 
 priv fn column_id(chapter: u64) -> ui.Id {
-    ui.key("root").child("body").child("reader").index(chapter).child("reader_scroll").child("page").child("column")
+    column_id_for("sample-tidewright", chapter)
+}
+
+priv fn column_id_for(book_id: str, chapter: u64) -> ui.Id {
+    ui.key("root").child("body").child("reader").child(book_id).index(chapter).child("reader_scroll").child("page").child("column")
 }
 
 priv fn line_rect(w: ui.Scene<app_ui.Msg>, para: u64, line: u64) -> ui.Rect {
@@ -369,7 +373,7 @@ test "unloaded library entry requests host load and open_loaded_book clamps and 
         ]
     }
     let hist: Vec<app_ui.Exchange> = [app_ui.Exchange { question: "Earlier Q", answer: "Earlier A" }]
-    s.open_loaded_book(move loaded, "txt", "/tmp/harbour.txt", 99u32, move book1_horizon, move hist)
+    s.open_loaded_book(move loaded, "txt", "/tmp/harbour.txt", core.ReadingPos { chapter: 99u32 }, move book1_horizon, move hist)
     render(mut w, s)
     assert s.screen == .Reader
     assert s.book.id == "disk-book-1"
@@ -387,7 +391,7 @@ test "empty book guards prevent chapter indexing traps" {
     let w = open_scene()
     let s = app_ui.State.default()
     let empty_book = core.Book { id: "empty-book", title: "Empty", author: "", chapters: [] }
-    s.open_loaded_book(move empty_book, "txt", "/tmp/empty.txt", 3u32, core.ReadingHorizon {}, [])
+    s.open_loaded_book(move empty_book, "txt", "/tmp/empty.txt", core.ReadingPos { chapter: 3u32 }, core.ReadingHorizon {}, [])
     assert s.chapter == 0u32
     send(mut w, mut s, .PrevChapter)
     send(mut w, mut s, .NextChapter)
@@ -396,4 +400,44 @@ test "empty book guards prevent chapter indexing traps" {
     send(mut w, mut s, .FinishChapter)
     assert s.chapter == 0u32
     assert (s.horizon.confirmed == core.ReadingPos {})
+}
+
+test "unvalidated u32.MAX library progress renders safely without overflow" {
+    let w = open_scene()
+    let s = app_ui.State.for_desktop()
+    s.register_library_entry(app_ui.LibraryEntry {
+        id: "max-int-book"
+        title: "Damaged Progress"
+        author: "Tester"
+        format: "epub"
+        file_path: "/tmp/damaged.epub"
+        chapter_count: 0u32
+        current_pos: core.ReadingPos { chapter: std.u32.MAX, para: std.u32.MAX, byte_offset: 0u64 }
+        horizon: core.ReadingHorizon {
+            book_id: "max-int-book"
+            confirmed: core.ReadingPos { chapter: std.u32.MAX, para: std.u32.MAX, byte_offset: 0u64 }
+            parser_version: core.PARSER_VERSION
+            anchor: "abc"
+        }
+        horizon_validated: false
+    })
+    let badge = app_ui.entry_progress_badge(s.library[s.library.len() - 1u64], false)
+    assert badge == "Saved · Ch. 4294967296, Para 4294967296"
+    send(mut w, mut s, .OpenLibrary)
+    assert w.node_count() > 20u64
+}
+
+test "reader and chat scroll containers are keyed per book identity" {
+    let w = open_scene()
+    let s = app_ui.State.default()
+    render(mut w, s)
+    assert w.rect_of(column_id_for("sample-tidewright", 0u64)).is_some()
+    assert w.rect_of(column_id_for("sample-observatory", 0u64)).is_none()
+    assert w.rect_of(ui.key("root").child("body").child("panel").child("sample-tidewright").child("chat_scroll")).is_some()
+
+    send(mut w, mut s, .OpenLibrary)
+    send(mut w, mut s, .SelectBook { index: 1u64 })
+    assert w.rect_of(column_id_for("sample-observatory", 0u64)).is_some()
+    assert w.rect_of(column_id_for("sample-tidewright", 0u64)).is_none()
+    assert w.rect_of(ui.key("root").child("body").child("panel").child("sample-observatory").child("chat_scroll")).is_some()
 }

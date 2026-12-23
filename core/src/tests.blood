@@ -126,6 +126,19 @@ test "wrap never splits a code point in a long word" {
     assert core.wrap_paragraph("", 0u32, 100.0, mono).len() == 1u64
 }
 
+test "wrap handles long uninterrupted tokens linearly without quadratic blowup" {
+    let big = ""
+    for _i in 0..2000u64 { big.push("a") }
+    let lines = core.wrap_paragraph(big, 0u32, 100.0, mono)
+    assert lines.len() == 200u64
+    let total: u64 = 0u64
+    for l in lines {
+        assert l.text.len() == 10u64
+        total = total + l.text.len()
+    }
+    assert total == 2000u64
+}
+
 test "word bounds" {
     let t = "Don't “éclair” go."
     let (a, b) = core.word_bounds_at(t, 2u64)
