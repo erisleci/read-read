@@ -1,0 +1,5 @@
+namespace storage
+
+pub fn version() -> str {
+    "0.1.0"
+}

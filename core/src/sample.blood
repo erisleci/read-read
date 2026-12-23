@@ -9,6 +9,37 @@ pub fn sample_book() -> Book {
     Book { id: "sample-tidewright", title: "The Tidewright's Daughter", author: "read-read sample", chapters }
 }
 
+/// A second short built-in sample so the Library view and book switching can be
+/// exercised out of the box (including in the Wasm browser preview).
+pub fn sample_book_observatory() -> Book {
+    let chapters = Vec.new<Chapter>()
+    chapters.push(Chapter {
+        title: "The Copper Meridian",
+        paragraphs: [
+            "Every clear November, the glass dome above Halcyon Ridge clicked softly as the frost tightened its brass ribs. Clara Vermeer kept a notebook of those clicks alongside the transit times of Jupiter's moons.",
+            "Her predecessor, Dr. Soren Lind, had left three locked cabinets and a single brass key tagged with a wax seal showing two crossed compasses. The key did not fit any of the three cabinets.",
+            "On the seventh night of her watch, while calibrating the equatorial circle, Clara noticed a hairline seam beneath the meridian scale. When she pressed the copper rivet beside forty degrees north, a shallow drawer slid out with a smell of cedar and lampblack.",
+            "Inside lay a folded star chart drawn in iron-gall ink. Between Cassiopeia and Perseus, somebody had inked a neat ring around a patch of empty sky and written a single date in the margin: 14 October 1898.",
+            "Clara checked the observatory logbook for that autumn. The pages for October had been cleanly cut away with a sharp blade, leaving only a thin fringe of paper along the sewn spine.",
+        ],
+    })
+    chapters.push(Chapter {
+        title: "The Missing October",
+        paragraphs: [
+            "The village postmistress remembered Dr. Lind well, though she claimed he rarely spoke to anyone down in the valley. Once a month he posted a thick parcel to Greenwich and collected a crate of glass photographic plates from the carrier.",
+            "\"Except in ninety-eight,\" she said, tapping her spectacles against the counter. \"That October a stranger came up from the station in a hired trap, stayed two nights at the ridge, and carried the wooden plate-box away himself.\"",
+            "Back under the dome, Clara held the iron-gall star chart up to the green shade of her desk lamp. Faint pinpricks pierced the heavy paper, arranged not in the pattern of any constellation, but in the unmistakable shape of the ridge road and the old quarry below it.",
+            "She took the brass key from her pocket and turned it over in the lamplight. The crossed compasses were not an observatory emblem at all; they were the mark of the surveyor's office that had sealed the quarry tunnel thirty years before.",
+        ],
+    })
+    Book { id: "sample-observatory", title: "Letters from the Glass Observatory", author: "read-read sample", chapters }
+}
+
+/// Built-in sample books always available in the Library (including Wasm preview).
+pub fn sample_library() -> Vec<Book> {
+    [sample_book(), sample_book_observatory()]
+}
+
 priv fn sample_chapter_one() -> Vec<str> {
     [
         "The town of Ansel Quay kept its clocks by the tide, and nobody kept them more faithfully than Maren Hollis. Each evening, when the water reached the third iron ring on the harbour wall, she climbed Gull Stair with a can of oil and lit the lamp that her father had lit before her.",

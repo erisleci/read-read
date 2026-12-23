@@ -1,0 +1,8 @@
+Package {
+    name: "storage"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
