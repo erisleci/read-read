@@ -1,0 +1,259 @@
+namespace sync_srv
+
+priv fn feed_sse_chunked(provider: AiProviderKind, wire: str, step: u64) -> Vec<AiStreamEvent> {
+    let dec: AiSseDecoder = AiSseDecoder.new(provider)
+    let out: Vec<AiStreamEvent> = []
+    let raw: [u8] = wire
+    let stopped: bool = false
+    loop (pos: u64 = 0u64) {
+        if pos >= raw.len || stopped {
+            break
+        }
+        let end: u64 = if pos + step < raw.len { pos + step } else { raw.len }
+        let keep: bool = dec.feed_bytes(raw[pos..end], |ev: AiStreamEvent| -> bool {
+            out.push(ev.clone())
+            true
+        })
+        if !keep {
+            stopped = true
+            break
+        }
+        continue(end)
+    }
+    if !stopped {
+        dec.finish(|ev: AiStreamEvent| -> bool {
+            out.push(ev.clone())
+            true
+        })
+    }
+    out
+}
+
+test "spoiler_safe_system_prompt includes book title, horizon, and refusal rule" {
+    let prompt: str = spoiler_safe_system_prompt("Dune", "Chapter 4, page 52")
+    assert prompt.contains("Dune")
+    assert prompt.contains("Chapter 4, page 52")
+    assert prompt.contains("not revealed yet")
+}
+
+test "provider defaults and endpoint URLs" {
+    assert AiProviderKind.OpenAi.default_model() == "gpt-4o-mini"
+    assert AiProviderKind.Gemini.default_model() == "gemini-2.5-flash"
+
+    let oai: AiRequest = AiRequest.new(.OpenAi, "sk-test", "sys", "hi")
+    assert oai.endpoint_url() == "https://api.openai.com/v1/chat/completions"
+
+    let gem: AiRequest = AiRequest.new(.Gemini, "gem-test", "sys", "hi")
+    assert gem.endpoint_url() == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+
+    let gem_custom: AiRequest = gem.with_model("gemini-2.5-pro")
+    assert gem_custom.endpoint_url() == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+}
+
+test "openai request body JSON escapes quotes, backslashes, newlines, and UTF-8" {
+    let sys: str = "Rule \"1\": stay safe\\strict\nLine 2"
+    let user: str = "Who said \"café 日本語 🦀\"?\r\nExplain \\carefully\\."
+    let body: str = build_openai_request_body("gpt-4o-mini", sys, user)
+
+    let parsed: std.json.Value = std.json.Value.parse(body)?
+    assert parsed.get("model")?.as_str() == .Some("gpt-4o-mini")
+    assert parsed.get("stream")?.as_bool() == .Some(true)
+
+    let msgs: std.json.Value = parsed.get("messages")?
+    assert msgs.len() == 2u64
+    let m0: std.json.Value = msgs.at(0u64)?
+    let m1: std.json.Value = msgs.at(1u64)?
+    assert m0.get("role")?.as_str() == .Some("system")
+    assert m0.get("content")?.as_str() == .Some(sys)
+    assert m1.get("role")?.as_str() == .Some("user")
+    assert m1.get("content")?.as_str() == .Some(user)
+}
+
+test "gemini request body JSON escapes quotes, backslashes, newlines, and UTF-8" {
+    let sys: str = "No spoilers for \"The Name of the Wind\"\\nOnly up to Ch. 3\nSay \"not revealed yet\"."
+    let user: str = "What is Kvothe's café secret? 🦀 \\path\\to\\note\r\nThanks!"
+    let body: str = build_gemini_request_body(sys, user)
+
+    let parsed: std.json.Value = std.json.Value.parse(body)?
+    let sys_inst: std.json.Value = parsed.get("system_instruction")?
+    let sys_parts: std.json.Value = sys_inst.get("parts")?
+    assert sys_parts.len() == 1u64
+    assert sys_parts.at(0u64)?.get("text")?.as_str() == .Some(sys)
+
+    let contents: std.json.Value = parsed.get("contents")?
+    assert contents.len() == 1u64
+    let c0: std.json.Value = contents.at(0u64)?
+    assert c0.get("role")?.as_str() == .Some("user")
+    let parts: std.json.Value = c0.get("parts")?
+    assert parts.len() == 1u64
+    assert parts.at(0u64)?.get("text")?.as_str() == .Some(user)
+
+    // Empty system prompt omits system_instruction cleanly.
+    let no_sys: str = build_gemini_request_body("", "hello")
+    let parsed_no_sys: std.json.Value = std.json.Value.parse(no_sys)?
+    assert parsed_no_sys.get_view("system_instruction").is_none()
+}
+
+test "openai SSE streaming handles 1-byte splits, CRLF, keep-alive comments, null deltas, and DONE" {
+    let wire: str =
+        ": keep-alive\r\n\r\n"
+        .concat("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\r\n\r\n")
+        .concat("data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\r\n\r\n")
+        .concat(":\n")
+        .concat("data: {\"choices\":[{\"delta\":{\"content\":\"café 🦀\"}}]}\n\n")
+        .concat("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+        .concat("data: [DONE]\n\n")
+        .concat("data: {\"choices\":[{\"delta\":{\"content\":\"ignored-after-done\"}}]}\n\n")
+
+    let whole: Vec<AiStreamEvent> = feed_sse_chunked(.OpenAi, wire, wire.len())
+    let by1: Vec<AiStreamEvent> = feed_sse_chunked(.OpenAi, wire, 1u64)
+    let by7: Vec<AiStreamEvent> = feed_sse_chunked(.OpenAi, wire, 7u64)
+
+    let expected: Vec<AiStreamEvent> = [
+        AiStreamEvent.Delta { text: "Hello " },
+        AiStreamEvent.Delta { text: "café 🦀" },
+        AiStreamEvent.Done,
+    ]
+    assert whole == expected
+    assert by1 == expected
+    assert by7 == expected
+}
+
+test "gemini SSE streaming handles fragmented chunks, CRLF/LF, comments, multi-line data, and EOF Done" {
+    let wire: str =
+        ": keep-alive\r\n"
+        .concat("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Not \"}]}}]}\r\n\r\n")
+        .concat("data: {\"candidates\":[\n")
+        .concat("data:   {\"content\":{\"parts\":[{\"text\":\"revealed \"},{\"text\":\"yet.\"}]}}\n")
+        .concat("data: ]}\n\n")
+        .concat("data: {\"usageMetadata\":{\"totalTokenCount\":12}}\n\n")
+
+    let whole: Vec<AiStreamEvent> = feed_sse_chunked(.Gemini, wire, wire.len())
+    let by1: Vec<AiStreamEvent> = feed_sse_chunked(.Gemini, wire, 1u64)
+    let by5: Vec<AiStreamEvent> = feed_sse_chunked(.Gemini, wire, 5u64)
+
+    let expected: Vec<AiStreamEvent> = [
+        AiStreamEvent.Delta { text: "Not " },
+        AiStreamEvent.Delta { text: "revealed yet." },
+        AiStreamEvent.Done,
+    ]
+    assert whole == expected
+    assert by1 == expected
+    assert by5 == expected
+}
+
+test "SSE decoder reports malformed JSON and provider error objects for OpenAI and Gemini" {
+    let bad_json_wire: str = "data: {not-valid-json\n\n"
+    let bad_oai: Vec<AiStreamEvent> = feed_sse_chunked(.OpenAi, bad_json_wire, 3u64)
+    assert bad_oai.len() >= 1u64
+    assert bad_oai[0] is .Error { .. }
+
+    let bad_gem: Vec<AiStreamEvent> = feed_sse_chunked(.Gemini, bad_json_wire, 2u64)
+    assert bad_gem.len() >= 1u64
+    assert bad_gem[0] is .Error { .. }
+
+    let oai_err_wire: str =
+        "data: {\"error\":{\"message\":\"Rate limit exceeded\",\"type\":\"rate_limit_error\",\"code\":\"rate_limit\"}}\n\n"
+    let oai_err: Vec<AiStreamEvent> = feed_sse_chunked(.OpenAi, oai_err_wire, 11u64)
+    assert oai_err.len() >= 1u64
+    match oai_err[0] {
+        .Error { message } => {
+            assert message.contains("Rate limit exceeded")
+            assert message.contains("rate_limit")
+        },
+        _ => assert false,
+    }
+
+    let gem_err_wire: str =
+        "data: {\"error\":{\"code\":429,\"message\":\"Resource has been exhausted\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n"
+    let gem_err: Vec<AiStreamEvent> = feed_sse_chunked(.Gemini, gem_err_wire, 9u64)
+    assert gem_err.len() >= 1u64
+    match gem_err[0] {
+        .Error { message } => {
+            assert message.contains("Resource has been exhausted")
+            assert message.contains("RESOURCE_EXHAUSTED")
+        },
+        _ => assert false,
+    }
+}
+
+test "SSE decoder respects early callback cancellation" {
+    let wire: str =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\n"
+        .concat("data: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\n\n")
+        .concat("data: [DONE]\n\n")
+    let dec: AiSseDecoder = AiSseDecoder.new(.OpenAi)
+    let got: Vec<AiStreamEvent> = []
+    let kept: bool = dec.feed_bytes(wire, |ev: AiStreamEvent| -> bool {
+        got.push(ev.clone())
+        false
+    })
+    assert !kept
+    assert got.len() == 1u64
+    assert got[0] == AiStreamEvent.Delta { text: "one" }
+}
+
+test "HTTP error formatting parses provider errors and never leaks API key" {
+    let oai_secret: str = "sk-live-SUPER-SECRET-987654321"
+    let oai_body: str = "{\"error\":{\"message\":\"Incorrect API key provided: sk-live-SUPER-SECRET-987654321.\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}"
+    let oai_err: str = format_http_error(.OpenAi, 401u16, oai_body, oai_secret)
+    assert !oai_err.contains(oai_secret)
+    assert oai_err.contains("[REDACTED]")
+    assert oai_err.contains("401")
+    assert oai_err.contains("invalid_api_key")
+
+    let gem_secret: str = "AIzaSySecretKeyTokenXYZ123"
+    let gem_body: str = "[{\"error\":{\"code\":400,\"message\":\"API key AIzaSySecretKeyTokenXYZ123 not valid.\",\"status\":\"INVALID_ARGUMENT\"}}]"
+    let gem_err: str = format_http_error(.Gemini, 400u16, gem_body, gem_secret)
+    assert !gem_err.contains(gem_secret)
+    assert gem_err.contains("[REDACTED]")
+    assert gem_err.contains("400")
+    assert gem_err.contains("INVALID_ARGUMENT")
+
+    // Raw non-JSON error body echoing secret must also be redacted.
+    let raw_err: str = format_http_error(.OpenAi, 502u16, "upstream rejected key=${oai_secret}", oai_secret)
+    assert !raw_err.contains(oai_secret)
+    assert raw_err.contains("[REDACTED]")
+    assert raw_err.contains("502")
+}
+
+test "transport error formatting redacts API key from URL or details" {
+    let secret: str = "AIzaSySecretInUrl999"
+    let ce: http.ClientError = http.ClientError.Request {
+        method: http.Method.Post,
+        url: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?key=${secret}",
+        kind: http.RequestError.Connect { detail: "refused with ${secret}" },
+    }
+    let formatted: str = format_transport_error(.Gemini, ce, secret)
+    assert !formatted.contains(secret)
+    assert formatted.contains("[REDACTED]")
+}
+
+test "build_http_request configures headers and auth per provider" {
+    let oai_req: AiRequest = AiRequest.new(.OpenAi, "sk-abc123", "sys", "hello")
+    let oai_http: http.ClientRequest = build_http_request(oai_req, http.ClientTimeout.streaming())?
+    assert oai_http.method == http.Method.Post
+    assert oai_http.url == "https://api.openai.com/v1/chat/completions"
+    assert oai_http.headers.get("Accept") == .Some("text/event-stream")
+    assert oai_http.headers.get("Authorization") == .Some("Bearer sk-abc123")
+
+    let gem_req: AiRequest = AiRequest.new(.Gemini, "gem-xyz789", "sys", "hello")
+    let gem_http: http.ClientRequest = build_http_request(gem_req, http.ClientTimeout.streaming())?
+    assert gem_http.method == http.Method.Post
+    assert gem_http.url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+    assert gem_http.headers.get("Accept") == .Some("text/event-stream")
+    assert gem_http.headers.get("x-goog-api-key") == .Some("gem-xyz789")
+    assert gem_http.headers.get("Authorization").is_none()
+
+    // Invalid control byte in API key fails with AiError.InvalidRequest and never leaks key.
+    let bad_key: str = "sk-secret-bad\r\ninjected"
+    let bad_req: AiRequest = AiRequest.new(.OpenAi, bad_key, "sys", "hello")
+    let bad_res: Result<http.ClientRequest, AiError> = try build_http_request(bad_req, http.ClientTimeout.streaming())
+    match bad_res {
+        .Err(AiError.InvalidRequest { detail }) => {
+            assert !detail.contains("sk-secret-bad")
+            assert !detail.contains(bad_key)
+        },
+        _ => assert false,
+    }
+}

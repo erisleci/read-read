@@ -1,0 +1,346 @@
+namespace sync_srv
+
+/// Errors returned by the streaming AI HTTPS client. All formatted details are guaranteed to have
+/// the request's API key redacted.
+@derive(std.Eq, std.Show)
+pub enum AiError {
+    InvalidRequest { detail: str },
+    Transport { detail: str },
+    HttpStatus { status: u16, detail: str },
+    Stream { detail: str },
+}
+
+/// Returns a concise, human-readable error message.
+pub fn AiError.message(err: AiError) -> str {
+    match err {
+        .InvalidRequest { detail } => detail.clone(),
+        .Transport { detail } => detail.clone(),
+        .HttpStatus { detail, .. } => detail.clone(),
+        .Stream { detail } => detail.clone(),
+    }
+}
+
+/// Builds the outbound `http.ClientRequest` for a streaming AI `POST`.
+///
+/// Sets `Accept: text/event-stream`, `Content-Type: application/json`, `Cache-Control: no-cache`,
+/// and the provider's auth header (`Authorization: Bearer <key>` for OpenAI, `x-goog-api-key`
+/// for Gemini) whenever `req.api_key` is non-empty.
+pub fn build_http_request(req: AiRequest, timeout: http.ClientTimeout) -> http.ClientRequest fails { AiError } {
+    let url: str = req.endpoint_url()
+    let body: str = build_request_body(req)
+    let base: http.ClientRequest = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(timeout)
+    let with_headers: http.ClientRequest = try {
+        let r1: http.ClientRequest = base
+            .with_header("Accept", "text/event-stream")?
+            .with_header("Cache-Control", "no-cache")?
+        if req.api_key.is_empty() {
+            r1
+        } else {
+            match req.provider {
+                .OpenAi => r1.with_bearer(req.api_key)?,
+                .Gemini => r1.with_header("x-goog-api-key", req.api_key)?,
+            }
+        }
+    } catch {
+        err => {
+            let desc: str = ""
+            err.show(mut desc)
+            let safe: str = redact_secret("invalid request header: ${desc}", req.api_key)
+            fail AiError.InvalidRequest { detail: safe }
+        },
+    }
+    with_headers
+}
+
+priv fn read_error_body(mut stream: http.HttpStream, api_key: str) -> str
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        stream.read_all_text()?
+    } catch {
+        err => redact_secret("(unable to read error body: ${err.describe()})", api_key),
+    }
+}
+
+/// Streams a completion over HTTPS (`http.HttpStream` + `http.tls.Live`) using explicit
+/// `stream_cfg` and `timeout`, delivering incremental `AiStreamEvent` values to `on_event`.
+///
+/// Returns `AiError.HttpStatus` on non-2xx HTTP responses without leaking `req.api_key`.
+pub fn stream_chat_with_config(
+    req: AiRequest,
+    stream_cfg: http.StreamConfig,
+    timeout: http.ClientTimeout,
+    on_event: |AiStreamEvent| -> bool,
+) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { AiError } {
+    let http_req: http.ClientRequest = build_http_request(req, timeout)?
+    let stream: http.HttpStream = try {
+        http.HttpStream.open(http_req, stream_cfg)?
+    } catch {
+        err => fail AiError.Transport {
+            detail: format_transport_error(req.provider, err, req.api_key),
+        },
+    }
+    defer http.HttpStream.close(move stream)
+
+    let status: u16 = stream.status()
+    if !stream.is_ok() {
+        let err_body: str = read_error_body(mut stream, req.api_key)
+        fail AiError.HttpStatus {
+            status,
+            detail: format_http_error(req.provider, status, err_body, req.api_key),
+        }
+    }
+
+    let secure: bool = stream.is_tls()
+    let decoder: AiSseDecoder = AiSseDecoder.new(req.provider)
+    let cancelled: bool = false
+    loop {
+        let next: Option<Vec<u8>> = try {
+            stream.next_chunk()?
+        } catch {
+            err => fail AiError.Transport {
+                detail: format_transport_error(req.provider, err, req.api_key),
+            },
+        }
+        let .Some(chunk) = move next else { break }
+        defer { if secure { std.crypto.Wipe.wipe_in_place(mut chunk) } }
+        if !decoder.feed_bytes(chunk.view_of(), on_event) {
+            if !decoder.done {
+                cancelled = true
+            }
+            stream.abort()
+            break
+        }
+    }
+    if !cancelled {
+        decoder.finish(on_event)
+    }
+}
+
+/// Streams a completion over HTTPS with default streaming policy (`StreamConfig.default()` and
+/// `ClientTimeout.streaming()`).
+pub fn stream_chat(
+    req: AiRequest,
+    on_event: |AiStreamEvent| -> bool,
+) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { AiError } {
+    stream_chat_with_config(req, http.StreamConfig.default(), http.ClientTimeout.streaming(), on_event)?
+}
+
+/// Streams a completion and collects all `.Delta` text chunks into one string.
+/// Fails with `AiError.Stream` if the SSE stream emits an `.Error` event.
+pub fn collect_chat(
+    req: AiRequest,
+) -> str needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { AiError } {
+    let out: str = ""
+    let stream_err: Option<str> = .None
+    stream_chat(req, |ev: AiStreamEvent| -> bool {
+        match ev {
+            .Delta { text } => {
+                out.push(text)
+                true
+            },
+            .Done => false,
+            .Error { message } => {
+                stream_err = .Some(message.clone())
+                false
+            },
+        }
+    })?
+    if stream_err is .Some(msg) {
+        fail AiError.Stream { detail: redact_secret(msg, req.api_key) }
+    }
+    out
+}
+
+/// Structured outcome of probing one upstream AI host over `http.tls.Live`.
+@derive(std.Eq, std.Show)
+pub struct AiProbeResult {
+    pub provider: AiProviderKind,
+    pub url: str,
+    pub live_stream: bool,
+    pub tls_ok: bool,
+    pub http_status: u16,
+    pub content_type: str,
+    pub delta_count: u64,
+    pub preview: str,
+    pub transport_error: Option<str>,
+}
+
+/// Whether `res` completed a real TLS 1.3 + HTTPS POST roundtrip (and, if `live_stream` was
+/// active with a real API key, received a 2xx response).
+pub fn AiProbeResult.succeeded(res: AiProbeResult) -> bool {
+    if !res.tls_ok || res.transport_error.is_some() || res.http_status == 0u16 {
+        return false
+    }
+    if res.live_stream {
+        res.http_status >= 200u16 && res.http_status < 300u16
+    } else {
+        true
+    }
+}
+
+/// Timeout budget used by `--probe-tls`.
+pub fn probe_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: 20_000u64,
+        total_ms: 45_000u64,
+        idle_ms: 20_000u64,
+    }
+}
+
+/// Empirically probes outbound HTTPS `POST` over `http.tls.Live` against `provider`.
+///
+/// - When `api_key` is `.Some(k)` (non-empty), executes a real streaming request and invokes
+///   `on_delta` live for each streamed text delta.
+/// - When `api_key` is `.None` or empty, sends a minimal JSON `POST` with a dummy auth header
+///   and verifies TLS 1.3 handshake + HTTP POST + structured 401/400 JSON response parsing.
+pub fn probe_provider(
+    provider: AiProviderKind,
+    api_key: Option<str>,
+    model_override: Option<str>,
+    on_delta: |str| -> (),
+) -> AiProbeResult needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let real_key: str = match api_key {
+        .Some(k) => k.trim(),
+        .None => "",
+    }
+    let live_stream: bool = !real_key.is_empty()
+    let effective_key: str = if live_stream { real_key.clone() } else { "probe-invalid-key" }
+    let base_req: AiRequest = AiRequest.new(
+        provider,
+        effective_key,
+        spoiler_safe_system_prompt("Probe Book", "Chapter 1"),
+        "Reply with the single word: ok",
+    )
+    let req: AiRequest = match model_override {
+        .Some(m) => {
+            let trimmed_model: str = m.trim()
+            if trimmed_model.is_empty() { base_req } else { base_req.with_model(trimmed_model) }
+        },
+        .None => base_req,
+    }
+    let url: str = req.endpoint_url()
+
+    if live_stream {
+        let delta_count: u64 = 0u64
+        let preview: str = ""
+        let stream_err: Option<str> = .None
+        let res: Result<(), AiError> = try stream_chat_with_config(
+            req,
+            http.StreamConfig.default(),
+            probe_timeout(),
+            |ev: AiStreamEvent| -> bool {
+                match ev {
+                    .Delta { text } => {
+                        delta_count = delta_count + 1u64
+                        if preview.len() < 240u64 {
+                            preview.push(text)
+                        }
+                        on_delta(text)
+                        true
+                    },
+                    .Done => false,
+                    .Error { message } => {
+                        stream_err = .Some(message.clone())
+                        false
+                    },
+                }
+            },
+        )
+        return match res {
+            .Ok(()) => AiProbeResult {
+                provider,
+                url,
+                live_stream: true,
+                tls_ok: true,
+                http_status: 200u16,
+                content_type: "text/event-stream",
+                delta_count,
+                preview: redact_secret(truncate_utf8(preview, 240u64), effective_key),
+                transport_error: match stream_err {
+                    .Some(msg) => .Some(redact_secret(msg, effective_key)),
+                    .None => .None,
+                },
+            },
+            .Err(AiError.HttpStatus { status, detail }) => AiProbeResult {
+                provider,
+                url,
+                live_stream: true,
+                tls_ok: true,
+                http_status: status,
+                content_type: "",
+                delta_count,
+                preview: detail,
+                transport_error: .None,
+            },
+            .Err(err) => AiProbeResult {
+                provider,
+                url,
+                live_stream: true,
+                tls_ok: false,
+                http_status: 0u16,
+                content_type: "",
+                delta_count,
+                preview: "",
+                transport_error: .Some(err.message()),
+            },
+        }
+    }
+
+    let http_req: http.ClientRequest = try {
+        build_http_request(req, probe_timeout())?
+    } catch {
+        err => {
+            return AiProbeResult {
+                provider,
+                url,
+                live_stream: false,
+                tls_ok: false,
+                http_status: 0u16,
+                content_type: "",
+                delta_count: 0u64,
+                preview: "",
+                transport_error: .Some(err.message()),
+            }
+        },
+    }
+
+    let stream: http.HttpStream = try {
+        http.HttpStream.open(http_req, http.StreamConfig.default())?
+    } catch {
+        err => {
+            return AiProbeResult {
+                provider,
+                url,
+                live_stream: false,
+                tls_ok: false,
+                http_status: 0u16,
+                content_type: "",
+                delta_count: 0u64,
+                preview: "",
+                transport_error: .Some(format_transport_error(provider, err, effective_key)),
+            }
+        },
+    }
+    defer http.HttpStream.close(move stream)
+
+    let status: u16 = stream.status()
+    let tls_ok: bool = stream.is_tls()
+    let content_type: str = stream.header("content-type") ?? ""
+    let body: str = read_error_body(mut stream, effective_key)
+    let formatted: str = format_http_error(provider, status, body, effective_key)
+
+    AiProbeResult {
+        provider,
+        url,
+        live_stream: false,
+        tls_ok,
+        http_status: status,
+        content_type,
+        delta_count: 0u64,
+        preview: formatted,
+        transport_error: .None,
+    }
+}

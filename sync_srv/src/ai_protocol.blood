@@ -1,0 +1,320 @@
+namespace sync_srv
+
+/// Supported upstream AI providers (structured so `.OpenAiOAuth` can be added without breaking callers).
+@derive(std.Eq, std.Show, Copy)
+pub enum AiProviderKind {
+    OpenAi,
+    Gemini,
+}
+
+/// Default model identifier for `provider` when an `AiRequest` leaves `model` empty.
+pub fn AiProviderKind.default_model(provider: AiProviderKind) -> str {
+    match provider {
+        .OpenAi => "gpt-4o-mini",
+        .Gemini => "gemini-2.5-flash",
+    }
+}
+
+/// Stable human-readable label for diagnostics and error formatting.
+pub fn AiProviderKind.label(provider: AiProviderKind) -> str {
+    match provider {
+        .OpenAi => "openai",
+        .Gemini => "gemini",
+    }
+}
+
+/// Streaming HTTPS endpoint URL for `provider` and `model`.
+pub fn AiProviderKind.endpoint_url(provider: AiProviderKind, model: str) -> str {
+    let resolved: str = if model.is_empty() { provider.default_model() } else { model.clone() }
+    match provider {
+        .OpenAi => "https://api.openai.com/v1/chat/completions",
+        .Gemini => "https://generativelanguage.googleapis.com/v1beta/models/${resolved}:streamGenerateContent?alt=sse",
+    }
+}
+
+/// Provider-agnostic streaming AI completion request.
+@derive(std.Eq)
+pub struct AiRequest {
+    pub provider: AiProviderKind,
+    pub model: str = "",
+    pub api_key: str = "",
+    pub system_prompt: str = "",
+    pub user_prompt: str = "",
+}
+
+/// Builds an `AiRequest` with the provider's default model.
+pub fn AiRequest.new(
+    provider: AiProviderKind,
+    api_key: str,
+    system_prompt: str,
+    user_prompt: str,
+) -> AiRequest {
+    AiRequest {
+        provider,
+        model: provider.default_model(),
+        api_key: api_key.clone(),
+        system_prompt: system_prompt.clone(),
+        user_prompt: user_prompt.clone(),
+    }
+}
+
+/// Returns a copy of `req` with an explicit model override.
+pub fn AiRequest.with_model(move req: AiRequest, model: str) -> AiRequest {
+    AiRequest { model: model.clone(), ..req }
+}
+
+/// Returns `req.model` when non-empty, otherwise `req.provider.default_model()`.
+pub fn AiRequest.resolved_model(req: AiRequest) -> str {
+    if req.model.is_empty() {
+        req.provider.default_model()
+    } else {
+        req.model.clone()
+    }
+}
+
+/// Streaming HTTPS endpoint URL for `req`.
+pub fn AiRequest.endpoint_url(req: AiRequest) -> str {
+    req.provider.endpoint_url(req.resolved_model())
+}
+
+/// Incremental event emitted while consuming a streaming AI completion response.
+@derive(std.Eq, std.Show)
+pub enum AiStreamEvent {
+    Delta { text: str },
+    Done,
+    Error { message: str },
+}
+
+/// Builds a spoiler-resistant system prompt anchoring the assistant strictly to supplied read
+/// passages up to `horizon_label` in `book_title`.
+pub fn spoiler_safe_system_prompt(book_title: str, horizon_label: str) -> str {
+    let title: str = if book_title.trim().is_empty() { "this book" } else { book_title.trim() }
+    let horizon: str = if horizon_label.trim().is_empty() { "the reader's current position" } else { horizon_label.trim() }
+    "You are a spoiler-safe reading companion for \"${title}\". The reader has only read up to ${horizon}. Answer strictly from the supplied read passages. Do not use outside knowledge of later chapters, plot twists, character fates, or endings. If the answer depends on events after ${horizon} or is not supported by the supplied passages, explicitly say \"not revealed yet\"."
+}
+
+@derive(std.Json)
+priv struct OpenAiMessagePayload {
+    role: str,
+    content: str,
+}
+
+@derive(std.Json)
+priv struct OpenAiChatRequestPayload {
+    model: str,
+    stream: bool,
+    messages: Vec<OpenAiMessagePayload>,
+}
+
+@derive(std.Json)
+priv struct GeminiPartPayload {
+    text: str,
+}
+
+@derive(std.Json)
+priv struct GeminiSystemInstructionPayload {
+    parts: Vec<GeminiPartPayload>,
+}
+
+@derive(std.Json)
+priv struct GeminiContentPayload {
+    role: str,
+    parts: Vec<GeminiPartPayload>,
+}
+
+@derive(std.Json)
+priv struct GeminiStreamRequestPayload {
+    system_instruction: GeminiSystemInstructionPayload,
+    contents: Vec<GeminiContentPayload>,
+}
+
+@derive(std.Json)
+priv struct GeminiStreamRequestNoSystemPayload {
+    contents: Vec<GeminiContentPayload>,
+}
+
+/// Builds a JSON body for OpenAI `POST /v1/chat/completions` with `"stream": true`.
+pub fn build_openai_request_body(model: str, system_prompt: str, user_prompt: str) -> str {
+    let resolved_model: str = if model.is_empty() { AiProviderKind.OpenAi.default_model() } else { model.clone() }
+    let messages: Vec<OpenAiMessagePayload> = []
+    if !system_prompt.is_empty() {
+        messages.push(OpenAiMessagePayload {
+            role: "system",
+            content: system_prompt.clone(),
+        })
+    }
+    messages.push(OpenAiMessagePayload {
+        role: "user",
+        content: user_prompt.clone(),
+    })
+    let payload: OpenAiChatRequestPayload = OpenAiChatRequestPayload {
+        model: resolved_model,
+        stream: true,
+        messages,
+    }
+    std.json.encode<OpenAiChatRequestPayload>(payload)
+}
+
+/// Builds a JSON body for Gemini `POST /v1beta/models/<model>:streamGenerateContent?alt=sse`.
+pub fn build_gemini_request_body(system_prompt: str, user_prompt: str) -> str {
+    let contents: Vec<GeminiContentPayload> = [
+        GeminiContentPayload {
+            role: "user",
+            parts: [GeminiPartPayload { text: user_prompt.clone() }],
+        },
+    ]
+    if !system_prompt.is_empty() {
+        let payload: GeminiStreamRequestPayload = GeminiStreamRequestPayload {
+            system_instruction: GeminiSystemInstructionPayload {
+                parts: [GeminiPartPayload { text: system_prompt.clone() }],
+            },
+            contents,
+        }
+        std.json.encode<GeminiStreamRequestPayload>(payload)
+    } else {
+        let payload: GeminiStreamRequestNoSystemPayload = GeminiStreamRequestNoSystemPayload {
+            contents,
+        }
+        std.json.encode<GeminiStreamRequestNoSystemPayload>(payload)
+    }
+}
+
+/// Builds the provider-specific streaming JSON request body for `req`.
+pub fn build_request_body(req: AiRequest) -> str {
+    match req.provider {
+        .OpenAi => build_openai_request_body(req.resolved_model(), req.system_prompt, req.user_prompt),
+        .Gemini => build_gemini_request_body(req.system_prompt, req.user_prompt),
+    }
+}
+
+/// Replaces any occurrence of `secret` in `text` with `"[REDACTED]"` (no-op when `secret` is empty).
+pub fn redact_secret(text: str, secret: str) -> str {
+    if secret.is_empty() {
+        return text.clone()
+    }
+    let out: str = text.replace(secret, "[REDACTED]")
+    let trimmed: str = secret.trim()
+    if !trimmed.is_empty() && trimmed != secret {
+        out.replace(trimmed, "[REDACTED]")
+    } else {
+        out
+    }
+}
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 character boundary, appending `"..."` if truncated.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut: u64 = s.floor_char_boundary(max_bytes)
+    let out: str = s[0..cut].clone()
+    out.push("...")
+    out
+}
+
+/// Extracts a concise error message from an OpenAI or Gemini JSON error object (or array of error objects).
+pub fn extract_json_error_message(body: str) -> Option<str> {
+    let trimmed: str = body.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    extract_error_from_value(parsed)
+}
+
+priv fn extract_error_from_value(val: std.json.Value) -> Option<str> {
+    if val.is_array() {
+        if val.at_view(0u64) is .Some(first) {
+            return extract_error_from_object(first)
+        }
+        return .None
+    }
+    extract_error_from_object(val)
+}
+
+priv fn extract_error_from_object(val: std.json.Value) -> Option<str> {
+    let .Some(err_v) = val.get_view("error") else { return .None }
+    if err_v.as_str() is .Some(plain) {
+        if !plain.is_empty() {
+            return .Some(plain)
+        }
+    }
+    if !err_v.is_object() {
+        return .None
+    }
+    let msg: str = match err_v.get_view("message") {
+        .Some(mv) => mv.as_str() ?? "",
+        .None => "",
+    }
+    let kind: str = match err_v.get_view("status") {
+        .Some(sv) => sv.as_str() ?? "",
+        .None => match err_v.get_view("type") {
+            .Some(tv) => tv.as_str() ?? "",
+            .None => "",
+        },
+    }
+    let code: str = match err_v.get_view("code") {
+        .Some(cv) => match cv.as_str() {
+            .Some(cs) => cs,
+            .None => match cv.as_i64() {
+                .Some(n) => {
+                    let s: str = ""
+                    std.text.push_i64(mut s, n)
+                    s
+                },
+                .None => "",
+            },
+        },
+        .None => "",
+    }
+    if msg.is_empty() && kind.is_empty() && code.is_empty() {
+        return .None
+    }
+    let out: str = ""
+    if !kind.is_empty() {
+        out.push(kind)
+    }
+    if !code.is_empty() && code != kind {
+        if !out.is_empty() { out.push("/") }
+        out.push(code)
+    }
+    if !msg.is_empty() {
+        if !out.is_empty() { out.push(": ") }
+        out.push(msg)
+    }
+    .Some(out)
+}
+
+/// Formats a non-2xx HTTP response into a concise, API-key-redacted error description.
+pub fn format_http_error(provider: AiProviderKind, status: u16, body: str, api_key: str) -> str {
+    let label: str = provider.label()
+    let reason: str = http.reason(status)
+    let detail: str = match extract_json_error_message(body) {
+        .Some(msg) => truncate_utf8(msg, 320u64),
+        .None => {
+            let trimmed: str = body.trim()
+            if trimmed.is_empty() {
+                if reason.is_empty() { "request failed" } else { reason.clone() }
+            } else {
+                truncate_utf8(trimmed, 320u64)
+            }
+        },
+    }
+    let raw: str = if reason.is_empty() {
+        "${label} HTTP ${status}: ${detail}"
+    } else {
+        "${label} HTTP ${status} (${reason}): ${detail}"
+    }
+    redact_secret(raw, api_key)
+}
+
+/// Formats an `http.ClientError` into a concise, API-key-redacted error description.
+pub fn format_transport_error(provider: AiProviderKind, err: http.ClientError, api_key: str) -> str {
+    let label: str = provider.label()
+    let desc: str = err.describe()
+    redact_secret("${label} transport error: ${desc}", api_key)
+}

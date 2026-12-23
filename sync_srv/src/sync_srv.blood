@@ -1,6 +1,93 @@
 namespace sync_srv
 
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn println_stdout(line: str) needs { std.sys.Stdio } {
+    write_stdout("${line}\n")
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let ver: str = core.version()
+    println_stdout("sync_srv ${ver}")
+    println_stdout("Usage:")
+    println_stdout("  sync_srv --probe-tls   Verify outbound HTTPS POST over http.tls.Live (OpenAI & Gemini)")
+    println_stdout("  sync_srv --help        Show this help message")
+}
+
+priv fn run_probe_for(provider: AiProviderKind, key_env: str, model_env: str) -> bool
+    needs { std.sys.Env, std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let key: Option<str> = std.sys.Env.var(key_env)
+    let model: Option<str> = std.sys.Env.var(model_env)
+    let has_key: bool = match key {
+        .Some(k) => !k.trim().is_empty(),
+        .None => false,
+    }
+    let label: str = provider.label()
+    let mode: str = if has_key { "live-stream (${key_env} set)" } else { "tls-post-probe (${key_env} unset)" }
+    println_stdout("[probe] ${label}: mode=${mode}")
+    if has_key {
+        write_stdout("[probe] ${label}: stream> ")
+    }
+    let res: AiProbeResult = probe_provider(provider, key, model, |delta: str| {
+        write_stdout(delta)
+    })
+    if has_key {
+        println_stdout("")
+    }
+    println_stdout("[probe] ${label}: url=${res.url}")
+    if res.transport_error is .Some(err_msg) {
+        println_stdout("[probe] ${label}: FAILED transport=${err_msg}")
+        return false
+    }
+    let tls_str: str = if res.tls_ok { "ok" } else { "none" }
+    let ct: str = if res.content_type.is_empty() { "<none>" } else { res.content_type.clone() }
+    println_stdout("[probe] ${label}: tls=${tls_str} status=${res.http_status} content_type=${ct} deltas=${res.delta_count}")
+    if !res.preview.is_empty() {
+        println_stdout("[probe] ${label}: detail=${res.preview}")
+    }
+    res.succeeded()
+}
+
+priv fn run_probe_tls() -> u8
+    needs { std.sys.Env, std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    println_stdout("sync_srv --probe-tls (core ${core.version()})")
+    let openai_ok: bool = run_probe_for(.OpenAi, "OPENAI_API_KEY", "OPENAI_MODEL")
+    let gemini_ok: bool = run_probe_for(.Gemini, "GEMINI_API_KEY", "GEMINI_MODEL")
+    if openai_ok && gemini_ok {
+        println_stdout("[probe] PASS: both OpenAI and Gemini completed outbound HTTPS POST over http.tls.Live")
+        0u8
+    } else {
+        println_stdout("[probe] FAIL: one or more HTTPS probes failed")
+        1u8
+    }
+}
+
+/// CLI entrypoint for `sync_srv` (kept modular so Milestone 3 sync server commands slot directly in).
 pub fn main() -> u8 {
     let _ = core.version()
-    0u8
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let args: Vec<str> = std.os.args()
+        if args.is_empty() {
+            print_usage()
+            return 0u8
+        }
+        let cmd: str = args[0].clone()
+        if cmd == "--probe-tls" {
+            return run_probe_tls()
+        }
+        if cmd == "--help" || cmd == "-h" {
+            print_usage()
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("sync_srv: unknown argument: ${cmd}")
+        print_usage()
+        2u8
+    }
 }

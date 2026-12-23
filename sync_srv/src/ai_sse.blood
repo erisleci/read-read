@@ -1,0 +1,163 @@
+namespace sync_srv
+
+/// Stateful incremental SSE decoder over `pkg/http`'s WHATWG §9.2.6 `http.SseParser`,
+/// translating raw SSE `data:` frames into provider-normalized `AiStreamEvent` values.
+pub struct AiSseDecoder {
+    pub provider: AiProviderKind,
+    priv parser: http.SseParser,
+    pub done: bool,
+}
+
+/// Creates a fresh incremental SSE decoder for `provider`.
+pub fn AiSseDecoder.new(provider: AiProviderKind) -> AiSseDecoder {
+    AiSseDecoder {
+        provider,
+        parser: http.SseParser.new(),
+        done: false,
+    }
+}
+
+/// Parses one dispatched SSE `data` payload for `provider`.
+///
+/// Returns:
+/// - `.Some(.Delta(text))` for text tokens
+/// - `.Some(.Done)` for the `[DONE]` sentinel
+/// - `.Some(.Error(msg))` for malformed JSON or provider error objects
+/// - `.None` for valid non-content control frames (e.g. role-only or finish-reason frames)
+pub fn parse_sse_payload(provider: AiProviderKind, data: str) -> Option<AiStreamEvent> {
+    let trimmed: str = data.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed == "[DONE]" {
+        return .Some(AiStreamEvent.Done)
+    }
+    let val: std.json.Value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => {
+            return .Some(AiStreamEvent.Error {
+                message: "malformed SSE JSON payload",
+            })
+        },
+    }
+    if extract_json_error_message(trimmed) is .Some(err_msg) {
+        return .Some(AiStreamEvent.Error { message: err_msg })
+    }
+    match provider {
+        .OpenAi => extract_openai_delta(val),
+        .Gemini => extract_gemini_delta(val),
+    }
+}
+
+priv fn extract_openai_delta(val: std.json.Value) -> Option<AiStreamEvent> {
+    if !val.is_object() {
+        return .Some(AiStreamEvent.Error {
+            message: "openai SSE payload is not a JSON object",
+        })
+    }
+    let .Some(choices) = val.get_view("choices") else { return .None }
+    if !choices.is_array() {
+        return .None
+    }
+    let .Some(first) = choices.at_view(0u64) else { return .None }
+    let .Some(delta) = first.get_view("delta") else { return .None }
+    let .Some(content) = delta.get_view("content") else { return .None }
+    if content.is_null() {
+        return .None
+    }
+    match content.as_str() {
+        .Some(text) => {
+            if text.is_empty() {
+                .None
+            } else {
+                .Some(AiStreamEvent.Delta { text })
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn extract_gemini_delta(val: std.json.Value) -> Option<AiStreamEvent> {
+    if !val.is_object() {
+        return .Some(AiStreamEvent.Error {
+            message: "gemini SSE payload is not a JSON object",
+        })
+    }
+    let .Some(candidates) = val.get_view("candidates") else { return .None }
+    if !candidates.is_array() {
+        return .None
+    }
+    let .Some(first) = candidates.at_view(0u64) else { return .None }
+    let .Some(content) = first.get_view("content") else { return .None }
+    let .Some(parts) = content.get_view("parts") else { return .None }
+    if !parts.is_array() {
+        return .None
+    }
+    let combined: str = ""
+    let count: u64 = parts.len()
+    for i in 0..count {
+        if parts.at_view(i) is .Some(part) {
+            if part.get_view("text") is .Some(tv) {
+                if tv.as_str() is .Some(seg) {
+                    if !seg.is_empty() {
+                        combined.push(seg)
+                    }
+                }
+            }
+        }
+    }
+    if combined.is_empty() {
+        .None
+    } else {
+        .Some(AiStreamEvent.Delta { text: combined })
+    }
+}
+
+/// Feeds an arbitrary chunk of decoded HTTP body bytes (even 1-byte or mid-UTF-8 splits) into
+/// `dec`, invoking `on_event` for each parsed `AiStreamEvent`. Returns `false` if the stream
+/// finished (`.Done`), failed with a protocol error, or `on_event` requested cancellation.
+pub fn AiSseDecoder.feed_bytes(
+    mut dec: AiSseDecoder,
+    chunk: [u8],
+    on_event: |AiStreamEvent| -> bool,
+) -> bool {
+    if dec.done {
+        return false
+    }
+    let at: u64 = 0u64
+    loop {
+        let stepped: Result<Option<http.SseEvent>, http.BadReply> =
+            try dec.parser.step(chunk, mut at)
+        let emit: Option<AiStreamEvent> = match stepped {
+            .Err(http.BadReply { at: bad_at }) => {
+                dec.done = true
+                .Some(AiStreamEvent.Error {
+                    message: "malformed SSE frame at byte ${bad_at}",
+                })
+            },
+            .Ok(.None) => break true,
+            .Ok(.Some(ev)) => parse_sse_payload(dec.provider, ev.data),
+        }
+        if emit is .Some(ai_ev) {
+            let terminal: bool = (ai_ev is .Done) || dec.done
+            if ai_ev is .Done {
+                dec.done = true
+            }
+            let keep: bool = on_event(ai_ev)
+            if terminal || !keep {
+                dec.parser.cancelled = true
+                break false
+            }
+        }
+    }
+}
+
+/// Signals clean HTTP response EOF. If the stream did not already emit `.Done` (for example
+/// Gemini SSE streams terminate on EOF without a `[DONE]` sentinel), emits `.Done` once.
+pub fn AiSseDecoder.finish(mut dec: AiSseDecoder, on_event: |AiStreamEvent| -> bool) {
+    if !dec.done {
+        dec.done = true
+        let _ = on_event(AiStreamEvent.Done)
+    }
+}
