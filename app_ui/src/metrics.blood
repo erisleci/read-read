@@ -52,12 +52,14 @@ priv const CYR_SANS_EM: [f32; 64] = [
     556.2, 500.0, 458.0, 500.0, 822.8, 500.0, 572.8, 521.0, 802.2, 822.8, 625.0, 718.8, 521.0, 510.3, 750.0, 541.5
 ]
 
-/// Greek advances (`Α..Ω`, `α..ω`, U+0391..=U+03C9) in thousandths of an em.
+/// Greek advances (`Α..Ω`, `α..ω`, U+0391..=U+03C9) in thousandths of an em,
+/// taking the widest across Georgia, Liberation Serif/Sans and DejaVu Serif so no
+/// Greek line can overflow the column on any installed face.
 priv const GREEK_EM: [f32; 57] = [
-    670.9, 653.8, 583.5, 660.6, 653.3, 601.6, 814.9, 744.1, 389.6, 694.3, 673.8, 927.2, 767.1, 693.4, 744.1, 808.1,
-    609.9, 600.0, 603.5, 618.7, 615.2, 766.6, 710.4, 874.5, 778.8, 389.6, 615.2, 597.7, 468.3, 570.8, 295.4, 541.0,
-    597.7, 565.4, 513.7, 539.1, 468.3, 403.8, 570.8, 556.2, 295.4, 536.1, 487.8, 579.1, 501.5, 440.9, 539.1, 601.1,
-    557.6, 445.8, 572.8, 450.7, 541.0, 695.8, 506.3, 730.5, 714.8
+    722.2, 734.9, 693.8, 722.2, 730.0, 694.8, 872.1, 819.8, 395.0, 747.1, 725.1, 1023.9, 875.0, 703.6, 819.8, 872.1,
+    672.9, 700.0, 707.0, 667.0, 722.2, 819.8, 722.2, 877.0, 829.1, 395.0, 722.2, 675.3, 518.1, 599.1, 392.1, 607.9,
+    675.3, 578.1, 597.7, 602.1, 518.1, 542.0, 599.1, 602.1, 392.1, 625.0, 633.8, 649.9, 607.9, 550.8, 602.1, 689.9,
+    587.9, 560.1, 682.6, 553.2, 607.9, 700.2, 606.0, 784.2, 815.4
 ]
 
 /// How much wider the semibold cut of a face runs than the regular one its table holds.
@@ -253,21 +255,33 @@ priv fn cyrillic_width(m: Metrics, c: u32) -> Option<f32> {
 }
 
 priv fn greek_width(m: Metrics, c: u32) -> Option<f32> {
+    // Accented Greek capitals place the tonos to the left of the glyph, making them
+    // significantly wider than their unaccented base letters (e.g. Ί is 562 vs Ι 395).
+    let accented_cap: Option<f32> = match c {
+        0x0386u32 => .Some(722.2)   // Ά
+        0x0388u32 => .Some(899.9)   // Έ
+        0x0389u32 => .Some(1039.1)  // Ή
+        0x038au32 => .Some(562.0)   // Ί
+        0x038cu32 => .Some(851.6)   // Ό
+        0x038eu32 => .Some(897.5)   // Ύ
+        0x038fu32 => .Some(876.5)   // Ώ
+        _ => .None
+    }
+    if accented_cap is .Some(adv) {
+        return .Some(if m.script_style == 2u8 { m.em * MONO_EM } else { m.em * adv / 1000.0 })
+    }
     let base: u32 = match c {
-        0x0386u32 => 0x0391u32
-        0x0388u32 => 0x0395u32
-        0x0389u32 => 0x0397u32
-        0x038au32 => 0x0399u32
-        0x038cu32 => 0x039fu32
-        0x038eu32 => 0x03a5u32
-        0x038fu32 => 0x03a9u32
-        0x03acu32 => 0x03b1u32
-        0x03adu32 => 0x03b5u32
-        0x03aeu32 => 0x03b7u32
-        0x03afu32 => 0x03b9u32
-        0x03ccu32 => 0x03bfu32
-        0x03cdu32 => 0x03c5u32
-        0x03ceu32 => 0x03c9u32
+        0x0390u32 => 0x03b9u32  // ΐ -> ι
+        0x03acu32 => 0x03b1u32  // ά -> α
+        0x03adu32 => 0x03b5u32  // έ -> ε
+        0x03aeu32 => 0x03b7u32  // ή -> η
+        0x03afu32 => 0x03b9u32  // ί -> ι
+        0x03b0u32 => 0x03c5u32  // ΰ -> υ
+        0x03cau32 => 0x03b9u32  // ϊ -> ι
+        0x03cbu32 => 0x03c5u32  // ϋ -> υ
+        0x03ccu32 => 0x03bfu32  // ό -> ο
+        0x03cdu32 => 0x03c5u32  // ύ -> υ
+        0x03ceu32 => 0x03c9u32  // ώ -> ω
         _ => c
     }
     if base < 0x0391u32 || base > 0x03c9u32 { return .None }

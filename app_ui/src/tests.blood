@@ -242,7 +242,8 @@ test "borrowed characters measure as wide as they are drawn" {
     // while lowercase prose letters match rendered widths for accurate selection hit-testing).
     assert m.width("Ш") >= 21.6 && m.width("Ю") >= 21.0
     assert m.width("Привет") > 60.0 && m.width("Привет") < 78.0
-    assert m.width("Ω") > 14.0 && m.width("α") < 13.0
+    assert m.width("Ω") > 16.0 && m.width("α") < 14.0
+    assert m.width("Ί") >= 11.2 && m.width("Ή") >= 20.5
     // Unrecognized symbols/ligatures (e.g. Roman numeral Ⅷ at 1.58em, ‱ at 1.73em) get conservative 1.85em room.
     for c in ["Ⅷ", "‱", "ع", "ł"] { assert std.f32.abs(m.width(c) - 37.0) < 0.01 }
     // Noto Color Emoji draws these 1.245 em wide. A keycap widens the digit it follows.
@@ -2167,4 +2168,21 @@ test "Cyrillic hit testing selects the clicked word and Roman numeral VIII wraps
         }
     }
     assert para1_lines >= 2u64
+
+    // 38 accented Greek capital Ί (U+038A, 0.533em in Georgia / 0.562em in DejaVu Serif)
+    // at 390x760 must wrap inside the 346px column (<= 32 per line; 32 * 0.562 * 19 = 341.7px).
+    let greek = with_book(unbroken_book("Ί", 38u64))
+    let w3 = open_scene(390.0, 760.0)
+    render(mut w3, greek)
+    let room3 = rect(w3, line_id(0u64)).w
+    let gpgs = pages_at(greek, 390.0, 760.0)
+    let g_lines: u64 = 0u64
+    for ln in gpgs[0u64].lines {
+        if ln.para == 1u32 {
+            g_lines += 1u64
+            let count = (ln.end_byte - ln.start_byte) / "Ί".len()
+            assert count.to_f32() * 0.562 * 19.0 <= room3
+        }
+    }
+    assert g_lines >= 2u64
 }
