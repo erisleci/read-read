@@ -48,7 +48,7 @@ test "initial draw lays out the reader" {
     let w = open_scene()
     let s = app_ui.State.default()
     render(mut w, s)
-    assert w.node_count() > 100u64
+    assert w.node_count() > 40u64
     let first = line_rect(w, 0u64, 0u64)
     assert first.w > 0.0 && first.w <= 680.0 && first.h > 0.0
     assert app_ui.shield_label(s) == "Spoiler shield: nothing confirmed"
@@ -483,4 +483,48 @@ test "chapters table of contents jumps cleanly without moving the spoiler horizo
     assert s.screen == .Reader
     assert s.chapter == 2u32
     assert s.horizon.confirmed == saved_horizon
+}
+
+test "pagination splits chapters cleanly and Next/Prev turn pages across chapters" {
+    let w = open_scene()
+    let s = app_ui.State.default()
+    render(mut w, s)
+    // Sample chapter 1 has 15 paragraphs, so at 1100x760 it splits across multiple pages.
+    let v = ui.View.new<app_ui.Msg>(64u64, 1100.0, 760.0)
+    let m = app_ui.Metrics.of(mut v, ui.Font.sized(s.font_pt, ui.FACE_REGULAR))
+    let cp = app_ui.paginate_chapter(s.book.chapters[0], 680.0 * 0.97, 560.0, s.font_pt * 1.6, 86.0, false, 0u32, m)
+    assert cp.pages.len() >= 2u64
+    assert cp.pages[0].show_header
+    assert !cp.pages[0].show_finish
+    assert cp.pages[cp.pages.len() - 1u64].show_finish
+    // Every wrapped line of every paragraph appears on exactly one page.
+    let total_wrapped: u64 = 0u64
+    for pl in cp.para_lines { total_wrapped = total_wrapped + pl.len() }
+    let total_paged: u64 = 0u64
+    for pg in cp.pages { total_paged = total_paged + pg.lines.len() }
+    assert total_paged == total_wrapped
+
+    // Clicking Next advances page 0 -> page 1 within chapter 0 without moving the horizon.
+    let next_id = ui.key("root").child("bar").child("nav").child("next")
+    input(mut w, mut s, .Activate { id: next_id })
+    assert s.chapter == 0u32
+    assert s.page == 1u32
+    assert (s.horizon.confirmed == core.ReadingPos {})
+
+    // Clicking Next on the last page of chapter 0 advances to chapter 1, page 0.
+    let last_pg = (cp.pages.len() - 1u64).to_u32()
+    send(mut w, mut s, .GoPage { chapter: 0u32, page: last_pg, para: cp.pages[last_pg.to_u64()].first_para })
+    input(mut w, mut s, .Activate { id: next_id })
+    assert s.chapter == 1u32
+    assert s.page == 0u32
+
+    // Clicking Prev on chapter 1, page 0 goes back to the last page of chapter 0.
+    let prev_id = ui.key("root").child("bar").child("nav").child("prev")
+    input(mut w, mut s, .Activate { id: prev_id })
+    assert s.chapter == 0u32
+    assert s.page == std.u32.MAX
+    // Clicking Prev once more moves to the second-to-last page of chapter 0.
+    input(mut w, mut s, .Activate { id: prev_id })
+    assert s.chapter == 0u32
+    assert s.page < last_pg
 }

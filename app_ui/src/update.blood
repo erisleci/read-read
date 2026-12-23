@@ -2,7 +2,21 @@ namespace app_ui
 
 priv fn show_chapter(mut s: State, chapter: u32) {
     s.chapter = chapter
+    s.page = 0u32
+    s.page_from_para = .None
     s.current_pos = core.ReadingPos { chapter, para: 0u32, byte_offset: 0u64 }
+    s.selection = .None
+    s.anchor = .None
+    s.cursor_para = .None
+    s.active_progress_dirty = true
+    s.dirty_seq = s.dirty_seq + 1u64
+}
+
+priv fn show_page(mut s: State, chapter: u32, page: u32, para: u32) {
+    s.chapter = chapter
+    s.page = page
+    s.page_from_para = .None
+    s.current_pos = clamp_pos(s.book, core.ReadingPos { chapter, para, byte_offset: 0u64 })
     s.selection = .None
     s.anchor = .None
     s.cursor_para = .None
@@ -95,8 +109,19 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .NextChapter => if s.chapter.to_u64() + 1u64 < s.book.chapters.len() {
             show_chapter(mut s, s.chapter + 1u32)
         }
-        .FontSmaller => s.font_pt = std.num.max(s.font_pt - 2.0, FONT_MIN)
-        .FontLarger => s.font_pt = std.num.min(s.font_pt + 2.0, FONT_MAX)
+        .GoPage { chapter, page, para } => {
+            if chapter.to_u64() < s.book.chapters.len() {
+                show_page(mut s, chapter, page, para)
+            }
+        }
+        .FontSmaller => {
+            s.font_pt = std.num.max(s.font_pt - 2.0, FONT_MIN)
+            s.page_from_para = .Some(s.current_pos.para)
+        }
+        .FontLarger => {
+            s.font_pt = std.num.min(s.font_pt + 2.0, FONT_MAX)
+            s.page_from_para = .Some(s.current_pos.para)
+        }
         .ConfirmHere => if s.cursor_para is .Some(p) { confirm_to(mut s, p) }
         .FinishChapter => {
             if s.chapter.to_u64() < s.book.chapters.len() {
@@ -190,6 +215,8 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 let history = s.library[index].history.clone()
                 s.book = book
                 s.chapter = pos.chapter
+                s.page = 0u32
+                s.page_from_para = if pos.para > 0u32 || pos.byte_offset > 0u64 { .Some(pos.para) } else { .None }
                 s.current_pos = pos
                 s.horizon = horizon
                 s.history = history

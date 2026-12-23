@@ -49,15 +49,61 @@ priv fn notice_bar(s: State, mut v: ui.View<Msg>, vw: f32, look: Look) {
     }
 }
 
-priv fn top_bar(s: State, mut v: ui.View<Msg>, look: Look) {
+priv struct PageNav {
+    cur_page: u32
+    page_count: u32
+    prev_msg: Option<Msg>
+    next_msg: Option<Msg>
+}
+
+priv fn compute_page_nav(s: State, pages: [PageSlice]) -> PageNav {
+    let ch_count = s.book.chapters.len()
+    let pg_count: u32 = if pages.is_empty() { 1u32 } else { pages.len().to_u32() }
+    let cur: u32 = if s.page_from_para is .Some(p) {
+        page_index_for_para(pages, p)
+    } else if s.page >= pg_count {
+        pg_count - 1u32
+    } else {
+        s.page
+    }
+    let prev_msg: Option<Msg> = if cur > 0u32 {
+        let prev_ix = (cur - 1u32).to_u64()
+        let first_p = if prev_ix < pages.len() { pages[prev_ix].first_para } else { 0u32 }
+        .Some(.GoPage { chapter: s.chapter, page: cur - 1u32, para: first_p })
+    } else if s.chapter > 0u32 && ch_count > 0u64 {
+        .Some(.GoPage { chapter: s.chapter - 1u32, page: std.u32.MAX, para: 0u32 })
+    } else {
+        .None
+    }
+    let next_msg: Option<Msg> = if cur + 1u32 < pg_count {
+        let next_ix = (cur + 1u32).to_u64()
+        let first_p = if next_ix < pages.len() { pages[next_ix].first_para } else { 0u32 }
+        .Some(.GoPage { chapter: s.chapter, page: cur + 1u32, para: first_p })
+    } else if s.chapter.to_u64() + 1u64 < ch_count {
+        .Some(.GoPage { chapter: s.chapter + 1u32, page: 0u32, para: 0u32 })
+    } else {
+        .None
+    }
+    PageNav { cur_page: cur, page_count: pg_count, prev_msg, next_msg }
+}
+
+priv fn nav_button(mut v: ui.View<Msg>, key: str, label: str, msg: Option<Msg>, look: Look) {
+    if msg is .Some(m) {
+        v.button_styled(key, label, look.button, m.clone())
+    } else {
+        v.button_styled(key, label, look.button_off, .DismissNotice)
+    }
+}
+
+priv fn top_bar(s: State, mut v: ui.View<Msg>, nav: PageNav, look: Look) {
     let count = s.book.chapters.len()
-    let chapter_label = if count == 0u64 {
+    let pos_label = if count == 0u64 {
         "No chapters"
     } else {
-        let number = s.chapter.to_u64() + 1u64
-        let para_count = if s.chapter.to_u64() < count { s.book.chapters[s.chapter.to_u64()].paragraphs.len() } else { 0u64 }
-        let p_word = if para_count == 1u64 { "para" } else { "paras" }
-        "Chapter $number of $count ($para_count $p_word)"
+        let ch_no = s.chapter.to_u64() + 1u64
+        let pg_no = nav.cur_page.to_u64() + 1u64
+        let pg_total = nav.page_count.to_u64()
+        "Ch. $ch_no/$count · Page $pg_no of $pg_total"
     }
     v.col("bar", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 10.0), style: look.bar }) { mut v =>
         v.row("main", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
@@ -70,9 +116,9 @@ priv fn top_bar(s: State, mut v: ui.View<Msg>, look: Look) {
             v.button_styled("panel", "AI Panel", if s.panel_open { look.accent_button } else { look.button }, .TogglePanel)
         }
         v.row("nav", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            v.button_styled("prev", "Prev", if s.chapter > 0u32 && count > 0u64 { look.button } else { look.button_off }, .PrevChapter)
-            v.text("chapter", chapter_label, look.muted)
-            v.button_styled("next", "Next", if s.chapter.to_u64() + 1u64 < count { look.button } else { look.button_off }, .NextChapter)
+            nav_button(mut v, "prev", "Prev", nav.prev_msg, look)
+            v.text("chapter", pos_label, look.muted)
+            nav_button(mut v, "next", "Next", nav.next_msg, look)
             v.spacer("gap", .Fill, .Fixed(1.0))
             if s.cursor_para is .Some(p) {
                 let para_no = p.to_u64() + 1u64
@@ -147,8 +193,16 @@ priv fn reader_line(
     }
 }
 
-priv fn chapter_body(s: State, mut v: ui.View<Msg>, column: f32, m: Metrics, ui_m: Metrics, look: Look) {
-    // A little slack keeps kerned text inside the column.
+priv fn page_body(
+    s: State,
+    mut v: ui.View<Msg>,
+    column: f32,
+    cp: ChapterPages,
+    cur_page: u32,
+    m: Metrics,
+    ui_m: Metrics,
+    look: Look,
+) {
     let width = column * 0.97
     if s.chapter.to_u64() >= s.book.chapters.len() {
         v.col("empty", ui.Box { w: .Fill }) { mut v =>
@@ -160,28 +214,67 @@ priv fn chapter_body(s: State, mut v: ui.View<Msg>, column: f32, m: Metrics, ui_
     let height = s.font_pt * 1.6
     let at = s.horizon.confirmed
     let confirmed = (at != core.ReadingPos {})
-    v.text("heading", ch.title, look.heading)
-    // Separate containers keep the indexed ids of status and paragraphs apart.
-    v.col("status", ui.Box { w: .Fill }) { mut v =>
-        paragraph_block(mut v, 0u64, chapter_status(s), width, ui_m, look.accent)
+    let pg_ix = cur_page.to_u64()
+    if pg_ix >= cp.pages.len() { return }
+    let pg = cp.pages[pg_ix]
+
+    if pg.show_header {
+        v.text("heading", ch.title, look.heading)
+        // Separate containers keep the indexed ids of status and paragraphs apart.
+        v.col("status", ui.Box { w: .Fill }) { mut v =>
+            paragraph_block(mut v, 0u64, chapter_status(s), width, ui_m, look.accent)
+        }
     }
+
+    // Group contiguous lines by paragraph index so each paragraph keeps its stable
+    // `col_ix(p)` container and exact `reader_line(..., i, ...)` index IDs.
     v.col("text", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
-        for p in 0..ch.paragraphs.len() {
-            let lines = core.wrap_paragraph(ch.paragraphs[p], p.to_u32(), width, |t: str| -> f32 { m.width(t) })
+        let idx: u64 = 0u64
+        while idx < pg.lines.len() {
+            let p = pg.lines[idx].para
+            let p_u64 = p.to_u64()
+            let end_idx = idx + 1u64
+            while end_idx < pg.lines.len() && pg.lines[end_idx].para == p {
+                end_idx = end_idx + 1u64
+            }
             let sel: Option<core.TextSelection> = Option.None
             if s.selection is .Some(r) {
-                if r.chapter == s.chapter && r.para == p.to_u32() { sel = .Some(r) }
+                if r.chapter == s.chapter && r.para == p { sel = .Some(r) }
             }
-            v.col_ix(p, ui.Box { w: .Fill }) { mut v =>
-                for i in 0..lines.len() { reader_line(mut v, lines, i, column, height, sel, m, look) }
-                if confirmed && at.chapter == s.chapter && at.para.to_u64() == p {
+            let lines = cp.para_lines[p_u64]
+            let para_ended = pg.lines[end_idx - 1u64].is_para_end
+            v.col_ix(p_u64, ui.Box { w: .Fill }) { mut v =>
+                for k in idx..end_idx {
+                    reader_line(mut v, lines, pg.lines[k].line_ix, column, height, sel, m, look)
+                }
+                if para_ended && confirmed && at.chapter == s.chapter && at.para == p {
                     v.text("horizon", "——  spoiler horizon: read up to here  ——", look.accent)
                 }
             }
+            idx = end_idx
         }
     }
-    v.button_styled("finish", "I've finished this chapter", look.button, .FinishChapter)
-    v.spacer("end", .Fill, .Fixed(48.0))
+    if pg.show_finish {
+        v.button_styled("finish", "I've finished this chapter", look.button, .FinishChapter)
+    }
+    v.spacer("end", .Fill, .Fixed(16.0))
+}
+
+priv fn page_footer(s: State, mut v: ui.View<Msg>, nav: PageNav, look: Look) {
+    let ch_title = if s.chapter.to_u64() < s.book.chapters.len() {
+        s.book.chapters[s.chapter.to_u64()].title.clone()
+    } else {
+        ""
+    }
+    let pg_no = nav.cur_page.to_u64() + 1u64
+    let pg_total = nav.page_count.to_u64()
+    v.row("page_footer", ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 8.0), style: look.bar }) { mut v =>
+        nav_button(mut v, "prev_page", "← Prev", nav.prev_msg, look)
+        v.spacer("l", .Fill, .Fixed(1.0))
+        v.text("foot_meta", "$ch_title · Page $pg_no of $pg_total", look.muted)
+        v.spacer("r", .Fill, .Fixed(1.0))
+        nav_button(mut v, "next_page", "Next →", nav.next_msg, look)
+    }
 }
 
 priv fn selection_bar(s: State, mut v: ui.View<Msg>, look: Look) {
@@ -197,25 +290,31 @@ priv fn selection_bar(s: State, mut v: ui.View<Msg>, look: Look) {
     }
 }
 
-priv fn reader_view(s: State, mut v: ui.View<Msg>, pane: f32, look: Look) {
-    let width = std.num.max(std.num.min(pane - 48.0, COLUMN_MAX), 120.0)
-    let body_font = ui.Font.sized(s.font_pt, ui.FACE_REGULAR)
-    let m = Metrics.of(mut v, body_font)
-    let ui_m = Metrics.of(mut v, ui.Font.sized(12.0, ui.FACE_SEMIBOLD))
+priv fn reader_view(
+    s: State,
+    mut v: ui.View<Msg>,
+    column: f32,
+    cp: ChapterPages,
+    nav: PageNav,
+    m: Metrics,
+    ui_m: Metrics,
+    look: Look,
+) {
     v.col("reader", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         // Keyed by book identity and chapter so scroll positions never bleed across books.
         v.col(s.book.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.col_ix(s.chapter.to_u64(), ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    v.col("page", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 24.0) }) { mut v =>
-                        v.col("column", ui.Box { w: .Fixed(width), gap: 14.0 }) { mut v =>
-                            chapter_body(s, mut v, width, m, ui_m, look)
+                    v.col("page", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 20.0) }) { mut v =>
+                        v.col("column", ui.Box { w: .Fixed(column), gap: 14.0 }) { mut v =>
+                            page_body(s, mut v, column, cp, nav.cur_page, m, ui_m, look)
                         }
                     }
                 }
             }
         }
         if s.selection is .Some(_) { selection_bar(s, mut v, look) }
+        page_footer(s, mut v, nav, look)
     }
 }
 
@@ -431,15 +530,33 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
     let narrow = vw < NARROW
     let panel_w = if narrow { vw } else { PANEL_W }
+    let pane = if s.panel_open && !narrow { vw - panel_w } else { vw }
+    let column = std.num.max(std.num.min(pane - 48.0, COLUMN_MAX), 120.0)
+    let body_font = ui.Font.sized(s.font_pt, ui.FACE_REGULAR)
+    let m = Metrics.of(mut v, body_font)
+    let ui_m = Metrics.of(mut v, ui.Font.sized(12.0, ui.FACE_SEMIBOLD))
+    let notice_h: f32 = if s.status_notice.is_empty() { 0.0 } else { 44.0 }
+    let sel_h: f32 = if s.selection is .Some(_) { 78.0 } else { 0.0 }
+    // Reserve space for top bar (~86px), page footer (~44px), and page vertical padding (40px).
+    let page_h = std.num.max(v.height() - 170.0 - notice_h - sel_h, s.font_pt * 4.8)
+    let at = s.horizon.confirmed
+    let has_horizon = (at != core.ReadingPos {}) && at.chapter == s.chapter
+    let empty_ch = core.Chapter { title: "", paragraphs: [] }
+    let cp = if s.chapter.to_u64() < s.book.chapters.len() {
+        paginate_chapter(s.book.chapters[s.chapter.to_u64()], column * 0.97, page_h, s.font_pt * 1.6, 86.0, has_horizon, at.para, m)
+    } else {
+        paginate_chapter(empty_ch, column * 0.97, page_h, s.font_pt * 1.6, 86.0, has_horizon, at.para, m)
+    }
+    let nav = compute_page_nav(s, cp.pages.view_of())
+
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: look.page }) { mut v =>
-        top_bar(s, mut v, look)
+        top_bar(s, mut v, nav, look)
         if !s.status_notice.is_empty() {
             notice_bar(s, mut v, vw, look)
         }
         v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             if !(narrow && s.panel_open) {
-                let pane = if s.panel_open { vw - panel_w } else { vw }
-                reader_view(s, mut v, pane, look)
+                reader_view(s, mut v, column, cp, nav, m, ui_m, look)
             }
             if s.panel_open { side_panel(s, mut v, panel_w, look) }
         }

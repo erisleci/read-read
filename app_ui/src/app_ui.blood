@@ -17,6 +17,7 @@ pub enum Screen {
 pub enum Msg {
     PrevChapter
     NextChapter
+    GoPage { chapter: u32, page: u32, para: u32 }
     FontSmaller
     FontLarger
     ConfirmHere
@@ -67,6 +68,11 @@ pub struct State {
     book: core.Book
     /// The chapter on screen. Moving it never moves the horizon.
     chapter: u32 = 0u32
+    /// Current 0-based page within `chapter` (`u32.MAX` means last page of chapter).
+    page: u32 = 0u32
+    /// When set (e.g. after restoring a saved position or changing font size),
+    /// `draw` resolves the page containing this paragraph.
+    page_from_para: Option<u32> = Option.None
     current_pos: core.ReadingPos = core.ReadingPos {}
     font_pt: f32 = 17.0
     panel_open: bool = true
@@ -215,6 +221,8 @@ priv fn activate_book_inner(
     s.register_library_entry(move entry)
     s.book = book
     s.chapter = clamped.chapter
+    s.page = 0u32
+    s.page_from_para = if clamped.para > 0u32 || clamped.byte_offset > 0u64 { .Some(clamped.para) } else { .None }
     s.current_pos = clamped
     s.horizon = valid_horizon
     s.history = history

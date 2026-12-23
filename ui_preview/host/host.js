@@ -1194,6 +1194,24 @@ export async function start(opts = {}) {
       }
       if (e.defaultPrevented || !noMod || e.isComposing) return
       if (isTextTarget(e.target)) { syncKeyMode(); return }
+      const isPageKey = e.key === 'ArrowRight' || e.key === 'ArrowLeft'
+        || e.key === 'PageDown' || e.key === 'PageUp'
+        || (e.key === ' ' && !isInteractiveOutside(e.target) && !access.contains(e.target) && !accessOverlay.contains(e.target))
+      if (isPageKey && lastFrame?.controls) {
+        const forward = e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)
+        const wantName = forward ? 'Next' : 'Prev'
+        const btn = lastFrame.controls.find(c => c.name === wantName && !(c.flags & A11Y_FLAG.disabled))
+        if (btn && (!e.shiftKey || e.key === ' ')) {
+          syncKeyMode()
+          const active = document.activeElement
+          if ((!active || isRootTarget(active) || inSurface(active))
+              && (inSurface(e.target) || (captureScroll && isRootTarget(e.target)))) {
+            e.preventDefault()
+            send(ev.access, press, Number(btn.id & 0xffffffffn), Number(btn.id >> 32n))
+            return
+          }
+        }
+      }
       const isScrollKey = e.key === 'PageDown' || e.key === 'PageUp'
         || e.key === 'ArrowDown' || e.key === 'ArrowUp'
         || e.key === 'Home' || e.key === 'End'

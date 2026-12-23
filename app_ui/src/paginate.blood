@@ -1,0 +1,118 @@
+namespace app_ui
+
+/// One wrapped line placed onto a reader page.
+@derive(Copy)
+pub struct PageLine {
+    para: u32
+    line_ix: u64
+    is_para_start: bool
+    is_para_end: bool
+}
+
+/// One viewport-sized page within a chapter.
+pub struct PageSlice {
+    lines: Vec<PageLine>
+    first_para: u32
+    last_para: u32
+    show_header: bool
+    show_finish: bool
+}
+
+/// All wrapped paragraphs of a chapter together with its computed pages.
+pub struct ChapterPages {
+    para_lines: Vec<Vec<core.WrappedLine>>
+    pages: Vec<PageSlice>
+}
+
+priv const PARA_GAP: f32 = 14.0
+priv const HORIZON_MARK_H: f32 = 26.0
+priv const FINISH_BTN_H: f32 = 44.0
+
+/// Wraps every paragraph of `ch` and slices the lines into viewport-sized pages
+/// so clicking Next/Prev turns one page at a time without clipping lines.
+pub fn paginate_chapter(
+    ch: core.Chapter,
+    wrap_width: f32,
+    page_height: f32,
+    line_height: f32,
+    header_height: f32,
+    has_horizon: bool,
+    horizon_para: u32,
+    m: Metrics,
+) -> ChapterPages {
+    let para_lines = Vec.with_capacity<Vec<core.WrappedLine>>(ch.paragraphs.len())
+    for p in 0..ch.paragraphs.len() {
+        let lines = core.wrap_paragraph(ch.paragraphs[p], p.to_u32(), wrap_width, |t: str| -> f32 { m.width(t) })
+        para_lines.push(lines)
+    }
+
+    let budget = std.num.max(page_height, line_height * 3.0)
+    let pages = Vec.new<PageSlice>()
+    let cur_lines = Vec.new<PageLine>()
+    let cur_first: u32 = 0u32
+    let cur_last: u32 = 0u32
+    let y: f32 = header_height
+
+    for p in 0..para_lines.len() {
+        let p_u32 = p.to_u32()
+        let n = para_lines[p].len()
+        for i in 0..n {
+            let is_start = i == 0u64
+            let is_end = i + 1u64 == n
+            let gap: f32 = if is_start && !cur_lines.is_empty() { PARA_GAP } else { 0.0 }
+            let extra: f32 = if is_end && has_horizon && p_u32 == horizon_para { HORIZON_MARK_H } else { 0.0 }
+            if !cur_lines.is_empty() && y + gap + line_height + extra > budget {
+                pages.push(PageSlice {
+                    lines: move cur_lines
+                    first_para: cur_first
+                    last_para: cur_last
+                    show_header: pages.is_empty()
+                    show_finish: false
+                })
+                cur_lines = Vec.new<PageLine>()
+                y = 0.0
+                gap = 0.0
+            }
+            if cur_lines.is_empty() {
+                cur_first = p_u32
+            }
+            cur_last = p_u32
+            cur_lines.push(PageLine {
+                para: p_u32
+                line_ix: i
+                is_para_start: is_start
+                is_para_end: is_end
+            })
+            y = y + gap + line_height + extra
+        }
+    }
+
+    if !cur_lines.is_empty() || pages.is_empty() {
+        // If the finish button wouldn't fit on the final non-empty page, still keep it
+        // cleanly at the bottom of the last page (the scroll wrapper ensures access on tiny screens).
+        let _ = FINISH_BTN_H
+        pages.push(PageSlice {
+            lines: move cur_lines
+            first_para: cur_first
+            last_para: cur_last
+            show_header: pages.is_empty()
+            show_finish: true
+        })
+    } else {
+        let last_ix = pages.len() - 1u64
+        pages[last_ix].show_finish = true
+    }
+
+    ChapterPages { para_lines, pages }
+}
+
+/// Finds the page index that contains `para`, or `0` if none matches.
+pub fn page_index_for_para(pages: [PageSlice], para: u32) -> u32 {
+    for i in 0..pages.len() {
+        let pg = pages[i]
+        if !pg.lines.is_empty() && para >= pg.first_para && para <= pg.last_para {
+            return i.to_u32()
+        }
+    }
+    if pages.is_empty() { 0u32 } else { (pages.len() - 1u64).to_u32() }
+}
