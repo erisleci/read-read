@@ -36,7 +36,7 @@ env:
 jobs:
   build:
     name: Build & package macOS (Apple Silicon arm64)
-    runs-on: macos-15
+    runs-on: macos-26
     permissions:
       contents: read
     outputs:
