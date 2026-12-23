@@ -125,10 +125,17 @@ test "asking appends a reply bounded by the horizon" {
     assert s.history[1].answer.starts_with("You asked about \"town\".")
     assert s.history[1].answer.contains("characters of spoiler-safe context")
 
-    // A word past the horizon is not echoed back through the context.
+    // A word past the horizon is not echoed back in either the generated question or the answer.
     send(mut w, mut s, .SelectStart { para: 2u32, at: 0u64 })
+    let unread_word = app_ui.selection_label(s)
+    assert !unread_word.is_empty()
     send(mut w, mut s, .WhoIs)
+    assert !s.history[2].question.contains(unread_word)
+    assert !s.history[2].answer.contains(unread_word)
     assert s.history[2].answer.starts_with("Your selection is past your horizon")
+    send(mut w, mut s, .Define)
+    assert !s.history[3].question.contains(unread_word)
+    assert !s.history[3].answer.contains(unread_word)
 }
 
 test "typing in the field and pressing Enter sends" {

@@ -142,20 +142,24 @@ test "gemini SSE streaming handles fragmented chunks, CRLF/LF, comments, multi-l
     assert by5 == expected
 }
 
-test "SSE decoder reports malformed JSON and provider error objects for OpenAI and Gemini" {
-    let bad_json_wire: str = "data: {not-valid-json\n\n"
+test "SSE decoder reports malformed JSON and provider error objects as terminal" {
+    let bad_json_wire: str =
+        "data: {not-valid-json\n\n"
+        .concat("data: {\"choices\":[{\"delta\":{\"content\":\"must-not-follow\"}}]}\n\n")
+        .concat("data: [DONE]\n\n")
     let bad_oai: Vec<AiStreamEvent> = feed_sse_chunked(.OpenAi, bad_json_wire, 3u64)
-    assert bad_oai.len() >= 1u64
+    assert bad_oai.len() == 1u64
     assert bad_oai[0] is .Error { .. }
 
     let bad_gem: Vec<AiStreamEvent> = feed_sse_chunked(.Gemini, bad_json_wire, 2u64)
-    assert bad_gem.len() >= 1u64
+    assert bad_gem.len() == 1u64
     assert bad_gem[0] is .Error { .. }
 
     let oai_err_wire: str =
         "data: {\"error\":{\"message\":\"Rate limit exceeded\",\"type\":\"rate_limit_error\",\"code\":\"rate_limit\"}}\n\n"
+        .concat("data: {\"choices\":[{\"delta\":{\"content\":\"ignored\"}}]}\n\n")
     let oai_err: Vec<AiStreamEvent> = feed_sse_chunked(.OpenAi, oai_err_wire, 11u64)
-    assert oai_err.len() >= 1u64
+    assert oai_err.len() == 1u64
     match oai_err[0] {
         .Error { message } => {
             assert message.contains("Rate limit exceeded")
@@ -167,7 +171,7 @@ test "SSE decoder reports malformed JSON and provider error objects for OpenAI a
     let gem_err_wire: str =
         "data: {\"error\":{\"code\":429,\"message\":\"Resource has been exhausted\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n"
     let gem_err: Vec<AiStreamEvent> = feed_sse_chunked(.Gemini, gem_err_wire, 9u64)
-    assert gem_err.len() >= 1u64
+    assert gem_err.len() == 1u64
     match gem_err[0] {
         .Error { message } => {
             assert message.contains("Resource has been exhausted")
@@ -175,6 +179,18 @@ test "SSE decoder reports malformed JSON and provider error objects for OpenAI a
         },
         _ => assert false,
     }
+}
+
+test "SSE decoder rejects incomplete OpenAI stream and empty Gemini stream on EOF" {
+    let truncated_oai: str = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+    let oai_events: Vec<AiStreamEvent> = feed_sse_chunked(.OpenAi, truncated_oai, 10u64)
+    assert oai_events.len() == 2u64
+    assert oai_events[0] == AiStreamEvent.Delta { text: "partial" }
+    assert oai_events[1] is .Error { .. }
+
+    let empty_gem: Vec<AiStreamEvent> = feed_sse_chunked(.Gemini, "", 4u64)
+    assert empty_gem.len() == 1u64
+    assert empty_gem[0] is .Error { .. }
 }
 
 test "SSE decoder respects early callback cancellation" {
@@ -215,6 +231,13 @@ test "HTTP error formatting parses provider errors and never leaks API key" {
     assert !raw_err.contains(oai_secret)
     assert raw_err.contains("[REDACTED]")
     assert raw_err.contains("502")
+
+    // Secret straddling the 320-byte truncation boundary must be redacted before truncation.
+    let pad: str = ""
+    for _ in 0u64..310u64 { pad.push("a") }
+    let boundary_err: str = format_http_error(.OpenAi, 401u16, "${pad}${oai_secret} trailing", oai_secret)
+    assert !boundary_err.contains("sk-live")
+    assert !boundary_err.contains(oai_secret)
 }
 
 test "transport error formatting redacts API key from URL or details" {
@@ -256,4 +279,15 @@ test "build_http_request configures headers and auth per provider" {
         },
         _ => assert false,
     }
+
+    // Invalid Gemini model path injection is rejected cleanly.
+    let bad_model_req: AiRequest = AiRequest.new(.Gemini, "gem-secret", "sys", "hi").with_model("../other?foo=bar")
+    let bad_model_res: Result<http.ClientRequest, AiError> = try build_http_request(bad_model_req, http.ClientTimeout.streaming())
+    assert bad_model_res is .Err(AiError.InvalidRequest { .. })
+
+    // SSE content-type validation and probe success checks.
+    assert is_sse_content_type("text/event-stream")
+    assert is_sse_content_type("Text/Event-Stream; charset=utf-8")
+    assert !is_sse_content_type("application/json")
+    assert !is_sse_content_type("")
 }

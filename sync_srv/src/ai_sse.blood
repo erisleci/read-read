@@ -6,6 +6,10 @@ pub struct AiSseDecoder {
     pub provider: AiProviderKind,
     priv parser: http.SseParser,
     pub done: bool,
+    pub failed: bool,
+    pub saw_done: bool,
+    pub saw_event: bool,
+    pub error_message: Option<str>,
 }
 
 /// Creates a fresh incremental SSE decoder for `provider`.
@@ -14,6 +18,10 @@ pub fn AiSseDecoder.new(provider: AiProviderKind) -> AiSseDecoder {
         provider,
         parser: http.SseParser.new(),
         done: false,
+        failed: false,
+        saw_done: false,
+        saw_event: false,
+        error_message: .None,
     }
 }
 
@@ -41,7 +49,7 @@ pub fn parse_sse_payload(provider: AiProviderKind, data: str) -> Option<AiStream
             })
         },
     }
-    if extract_json_error_message(trimmed) is .Some(err_msg) {
+    if extract_error_from_value(val) is .Some(err_msg) {
         return .Some(AiStreamEvent.Error { message: err_msg })
     }
     match provider {
@@ -132,17 +140,34 @@ pub fn AiSseDecoder.feed_bytes(
         let emit: Option<AiStreamEvent> = match stepped {
             .Err(http.BadReply { at: bad_at }) => {
                 dec.done = true
+                dec.failed = true
                 .Some(AiStreamEvent.Error {
                     message: "malformed SSE frame at byte ${bad_at}",
                 })
             },
             .Ok(.None) => break true,
-            .Ok(.Some(ev)) => parse_sse_payload(dec.provider, ev.data),
+            .Ok(.Some(ev)) => {
+                let parsed: Option<AiStreamEvent> = parse_sse_payload(dec.provider, ev.data)
+                if !ev.data.trim().is_empty() && !(parsed is .Some(.Error { .. })) {
+                    dec.saw_event = true
+                }
+                parsed
+            },
         }
         if emit is .Some(ai_ev) {
-            let terminal: bool = (ai_ev is .Done) || dec.done
-            if ai_ev is .Done {
-                dec.done = true
+            let terminal: bool = match ai_ev {
+                .Done => {
+                    dec.done = true
+                    dec.saw_done = true
+                    true
+                },
+                .Error { message } => {
+                    dec.done = true
+                    dec.failed = true
+                    dec.error_message = .Some(message.clone())
+                    true
+                },
+                .Delta { .. } => dec.done,
             }
             let keep: bool = on_event(ai_ev)
             if terminal || !keep {
@@ -153,11 +178,33 @@ pub fn AiSseDecoder.feed_bytes(
     }
 }
 
-/// Signals clean HTTP response EOF. If the stream did not already emit `.Done` (for example
-/// Gemini SSE streams terminate on EOF without a `[DONE]` sentinel), emits `.Done` once.
+/// Signals clean HTTP response EOF.
+///
+/// - OpenAI requires an explicit `[DONE]` sentinel; EOF without it is a truncated stream error.
+/// - Gemini terminates on EOF without `[DONE]`, but an empty 2xx response with no valid SSE
+///   payload is reported as an error rather than a clean completion.
 pub fn AiSseDecoder.finish(mut dec: AiSseDecoder, on_event: |AiStreamEvent| -> bool) {
-    if !dec.done {
-        dec.done = true
-        let _ = on_event(AiStreamEvent.Done)
+    if dec.done {
+        return
+    }
+    dec.done = true
+    match dec.provider {
+        .OpenAi => {
+            let msg: str = "openai stream ended before [DONE]"
+            dec.failed = true
+            dec.error_message = .Some(msg.clone())
+            let _ = on_event(AiStreamEvent.Error { message: msg })
+        },
+        .Gemini => {
+            if !dec.saw_event {
+                let msg: str = "gemini stream ended with empty response"
+                dec.failed = true
+                dec.error_message = .Some(msg.clone())
+                let _ = on_event(AiStreamEvent.Error { message: msg })
+            } else {
+                dec.saw_done = true
+                let _ = on_event(AiStreamEvent.Done)
+            }
+        },
     }
 }

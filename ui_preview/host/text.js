@@ -44,14 +44,28 @@ export function wrapText(text, width, measure) {
       if (token[0] === ' ' || measure(line + token) <= width) { line += token; continue }
       if (line.trimEnd()) { lines.push(line.trimEnd()); line = '' }
       let rest = line + token
-      while (measure(rest) > width) {
+      if (measure(rest) > width) {
         const parts = split(rest)
-        const n = fitPrefix(parts, width, measure, 1)
-        if (n >= parts.length) break
-        lines.push(parts.slice(0, n).join(''))
-        rest = parts.slice(n).join('')
+        let pos = 0
+        while (pos < parts.length) {
+          const tail = parts.slice(pos)
+          if (measure(tail.join('')) <= width) {
+            line = tail.join('')
+            pos = parts.length
+            break
+          }
+          const n = fitPrefix(tail, width, measure, 1)
+          if (n >= tail.length) {
+            line = tail.join('')
+            break
+          }
+          lines.push(tail.slice(0, n).join(''))
+          pos += n
+          line = ''
+        }
+      } else {
+        line = rest
       }
-      line = rest
     }
     lines.push(line.trimEnd())
   }

@@ -140,20 +140,39 @@ def blood_str(s):
     return json.dumps(s, ensure_ascii=False).replace("$", "\\$")
 
 
+PKG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+STAGE_MARKER = ".blood-ui-preview-stage"
+
+
+def validate_package_name(name, manifest_path):
+    if not isinstance(name, str) or not PKG_NAME_RE.fullmatch(name) or ".." in name:
+        raise PreviewError(f"{manifest_path}: invalid package name {name!r}")
+    return name
+
+
+def ensure_contained(base, path):
+    resolved_base = base.resolve()
+    resolved_path = path.resolve()
+    if resolved_path != resolved_base and resolved_base not in resolved_path.parents:
+        raise PreviewError(f"staging path escapes scratch directory: {path}")
+    return resolved_path
+
+
 class Package:
     def __init__(self, root):
         self.dir = root.resolve()
-        manifest = parse_manifest(self.dir / "package.blood")
-        self.name = manifest.get("name") if isinstance(manifest, Record) else None
-        if not isinstance(self.name, str):
-            raise PreviewError(f"{self.dir / 'package.blood'}: no package name")
+        manifest_path = self.dir / "package.blood"
+        manifest = parse_manifest(manifest_path)
+        raw_name = manifest.get("name") if isinstance(manifest, Record) else None
+        self.name = validate_package_name(raw_name, manifest_path)
         self.deps = [d for d in manifest.get("deps", []) if isinstance(d, Record)]
 
 
 class Workspace:
     """The app, the local packages it needs, and where they sit relative to each other."""
 
-    def __init__(self, app_dir):
+    def __init__(self, app_dir, exclude_dirs=()):
+        self.exclude_dirs = {Path(p).resolve() for p in exclude_dirs if p}
         self.app = Package(app_dir)
         self.root, self.grants, by_name = self.app.dir, [], {}
         for parent in [self.app.dir, *self.app.dir.parents]:
@@ -191,16 +210,24 @@ class Workspace:
         self.root = Path(os.path.commonpath([self.root, *(p.dir for p in self.local.values())]))
 
     def files(self, pkg):
-        """Every file of `pkg`, leaving out hidden, output and nested-package directories."""
+        """Every file of `pkg`, leaving out hidden, output, excluded and nested-package directories."""
         for base, dirs, names in os.walk(pkg.dir):
             here = Path(base)
-            dirs[:] = sorted(
-                d for d in dirs
-                if not d.startswith(".") and d not in SKIP_DIRS and not (here / d / "package.blood").exists()
-                and not (pkg.dir == TOOL and here == TOOL and d in ("host", "bin")))
+            kept = []
+            for d in sorted(dirs):
+                cand = here / d
+                if d.startswith(".") or d in SKIP_DIRS or (cand / "package.blood").exists():
+                    continue
+                if pkg.dir == TOOL and here == TOOL and d in ("host", "bin"):
+                    continue
+                if cand.resolve() in self.exclude_dirs:
+                    continue
+                kept.append(d)
+            dirs[:] = kept
             for name in sorted(names):
-                if not name.startswith(".") and (here / name).is_file():
-                    yield here / name
+                cand = here / name
+                if not name.startswith(".") and cand.is_file() and not cand.is_symlink():
+                    yield cand
 
     def watched(self):
         """Paths whose change means a rebuild, with a cheap stamp for each."""
@@ -377,25 +404,53 @@ pub fn read_surface_{name}(handle: u64, mut out: [{item}]) -> u32 {{
 """
         return out
 
+    def exclude_dirs(self):
+        out = []
+        if self.args.build_dir:
+            out.append(Path(self.args.build_dir).resolve())
+        if getattr(self.args, "out", None):
+            out.append(Path(self.args.out).resolve())
+        return tuple(out)
+
     def stage(self, ws):
         """Mirror the needed packages beside the shim. Blood wants every member to be a real
         directory inside one checkout, and this keeps the lock and store out of the user's tree."""
-        base = Path(self.args.build_dir).resolve() if self.args.build_dir else ws.root / BUILD_DIR
-        key = hashlib.sha256(str(ws.app.dir).encode()).hexdigest()[:8]
-        stage = base / f"{ws.app.name}-{key}"
-        write_if_changed(base / ".gitignore", "*\n")
+        base_raw = Path(self.args.build_dir) if self.args.build_dir else ws.root / BUILD_DIR
+        if base_raw.is_symlink():
+            raise PreviewError(f"refusing symlinked build directory: {base_raw}")
+        base = base_raw.resolve()
+        key = hashlib.sha256(f"{ws.app.name}\0{ws.app.dir}".encode()).hexdigest()[:12]
+        stage = base / f"stage-{key}"
+        if stage.is_symlink():
+            raise PreviewError(f"refusing symlinked staging directory: {stage}")
+        ensure_contained(base, stage)
+        gitignore = base / ".gitignore"
+        if not gitignore.exists():
+            write_if_changed(gitignore, "*\n")
+        marker = stage / STAGE_MARKER
+        if stage.exists() and not marker.is_file():
+            raise PreviewError(f"refusing to reuse non-tool directory: {stage}")
+        write_if_changed(marker, "blood-ui-preview\n")
 
         packages = {p.name: p for p in ws.local.values()}
         packages.setdefault("ui_preview", Package(TOOL))
         self.places = {}  # staged path -> original directory
-        keep = set()
+        keep = {marker}
         for pkg in packages.values():
-            rel = os.path.relpath(pkg.dir, ws.root)
-            if rel == "." or rel.startswith(".."):
-                rel = f"_{pkg.name}"
+            rel_path = Path(os.path.relpath(pkg.dir, ws.root))
+            if rel_path == Path(".") or ".." in rel_path.parts or rel_path.is_absolute():
+                pkg_key = hashlib.sha256(f"{pkg.name}\0{pkg.dir}".encode()).hexdigest()[:10]
+                rel = f"_pkg_{pkg_key}"
+            else:
+                rel = rel_path.as_posix()
+            dest_root = stage / rel
+            ensure_contained(stage, dest_root)
             self.places[rel] = pkg.dir
             for file in ws.files(pkg):
-                dest = stage / rel / file.relative_to(pkg.dir)
+                dest = dest_root / file.relative_to(pkg.dir)
+                ensure_contained(stage, dest)
+                if dest.is_symlink():
+                    raise PreviewError(f"refusing symlinked staging file: {dest}")
                 write_if_changed(dest, file.read_bytes())
                 keep.add(dest)
 
@@ -428,18 +483,25 @@ pub fn read_surface_{name}(handle: u64, mut out: [{item}]) -> u32 {{
             text += "    grants: [\n" + "".join(f"        {render(g)}\n" for g in grants) + "    ]\n"
         files[stage / "workspace.blood"] = text + "}\n"
         for path, content in files.items():
+            ensure_contained(stage, path)
             write_if_changed(path, content)
             keep.add(path)
 
-        # Drop what the app deleted, but leave Blood's store, the lock and our outputs alone.
-        for base_dir, dirs, names in os.walk(stage):
+        # Drop what the app deleted, only inside this tool-owned staging directory.
+        for base_dir, dirs, names in os.walk(stage, followlinks=False):
             here = Path(base_dir)
-            if here == stage:
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
+            if here.is_symlink():
+                dirs[:] = []
                 continue
+            if here == stage:
+                dirs[:] = [d for d in dirs if not d.startswith(".") and not (here / d).is_symlink()]
+                continue
+            dirs[:] = [d for d in dirs if not (here / d).is_symlink()]
             for name in names:
-                if here / name not in keep:
-                    (here / name).unlink()
+                cand = here / name
+                if cand not in keep and not cand.is_symlink():
+                    ensure_contained(stage, cand)
+                    cand.unlink()
         return stage
 
     def run(self, stage, *cmd):
@@ -490,7 +552,7 @@ pub fn read_surface_{name}(handle: u64, mut out: [{item}]) -> u32 {{
 
     def build(self):
         """Build once and return the module's bytes, or raise PreviewError."""
-        ws = Workspace(self.app_dir)
+        ws = Workspace(self.app_dir, self.exclude_dirs())
         stage = self.stage(ws)
         self.lock(ws, stage)
         self.check_vendored(stage)
@@ -659,7 +721,7 @@ def watch(site, builder, before, stop):
     """Rebuild once files stop changing. Polling needs no dependency and works on every mount."""
     def look(last):
         try:
-            return Workspace(builder.app_dir).watched()
+            return Workspace(builder.app_dir, builder.exclude_dirs()).watched()
         except (PreviewError, OSError):
             # The manifest is broken mid-edit: keep watching the same paths until it parses.
             return snapshot(map(Path, last))
@@ -686,7 +748,7 @@ def ssh_command(port):
 
 def serve(args):
     builder = Builder(args)
-    ws = Workspace(builder.app_dir)
+    ws = Workspace(builder.app_dir, builder.exclude_dirs())
     site = Site(ws.app.name, args.window, args.watch)
     try:
         server = Server((args.host, args.port), make_handler(site))
@@ -729,7 +791,7 @@ def serve(args):
 
 def build(args):
     builder = Builder(args)
-    app = Workspace(builder.app_dir).app.name
+    app = Workspace(builder.app_dir, builder.exclude_dirs()).app.name
     data = builder.build()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

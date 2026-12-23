@@ -34,6 +34,7 @@ pub struct ReadingPos {
 /// Everything strictly before `confirmed` has been read. It only changes through
 /// `ReadingHorizon.at`, which callers invoke on an explicit reader action.
 pub struct ReadingHorizon {
+    book_id: str = ""
     confirmed: ReadingPos = ReadingPos {}
     parser_version: u32 = 1u32
     anchor: str = ""
@@ -91,10 +92,10 @@ pub fn Chapter.locate(c: Chapter, offset: u64) -> (u32, u64) {
 /// UTF-8 boundary and the position is clamped to the book; a chapter past the end
 /// yields the empty horizon.
 pub fn ReadingHorizon.at(book: Book, pos: ReadingPos) -> ReadingHorizon {
-    if pos.chapter.to_u64() >= book.chapters.len() { return ReadingHorizon {} }
+    if pos.chapter.to_u64() >= book.chapters.len() { return ReadingHorizon { book_id: book.id.clone() } }
     let ch = book.chapters[pos.chapter.to_u64()]
     if ch.paragraphs.len() == 0u64 {
-        return ReadingHorizon { confirmed: ReadingPos { chapter: pos.chapter } }
+        return ReadingHorizon { book_id: book.id.clone(), confirmed: ReadingPos { chapter: pos.chapter } }
     }
     let last = ch.paragraphs.len() - 1u64
     let para = std.num.min(pos.para.to_u64(), last)
@@ -102,14 +103,16 @@ pub fn ReadingHorizon.at(book: Book, pos: ReadingPos) -> ReadingHorizon {
     let want = if pos.para.to_u64() > last { text.len() } else { std.num.min(pos.byte_offset, text.len()) }
     let off = text.floor_char_boundary(want)
     ReadingHorizon {
+        book_id: book.id.clone()
         confirmed: ReadingPos { chapter: pos.chapter, para: para.to_u32(), byte_offset: off }
         anchor: anchor_for(text, off)
     }
 }
 
-/// Whether the horizon still describes this book: same parser, a position that
-/// exists, and the same text just before it.
+/// Whether the horizon still describes this book: same book identity, same parser,
+/// a position that exists, and the same text just before it.
 pub fn ReadingHorizon.is_valid(h: ReadingHorizon, book: Book) -> bool {
+    if h.book_id.is_empty() || h.book_id != book.id { return false }
     if h.parser_version != PARSER_VERSION { return false }
     let pos = h.confirmed
     if pos.chapter.to_u64() >= book.chapters.len() { return false }
@@ -129,13 +132,14 @@ priv fn anchor_for(text: str, off: u64) -> str {
 }
 
 /// The selected text, or `""` when the selection does not fit the book. The range
-/// is widened inward to UTF-8 boundaries so it can never split a code point.
+/// is rounded inward to UTF-8 boundaries so it can never split a code point.
 pub fn selected_text(book: Book, sel: TextSelection) -> str {
     if sel.chapter.to_u64() >= book.chapters.len() { return "" }
     let ch = book.chapters[sel.chapter.to_u64()]
     if sel.para.to_u64() >= ch.paragraphs.len() { return "" }
     let text = ch.paragraphs[sel.para.to_u64()]
-    let start = text.floor_char_boundary(std.num.min(sel.start, text.len()))
+    let start = std.num.min(sel.start, text.len())
+    while start < text.len() && !text.is_char_boundary(start) { start = start + 1u64 }
     let end = text.floor_char_boundary(std.num.min(sel.end, text.len()))
     if end <= start { return "" }
     text[start..end].clone()

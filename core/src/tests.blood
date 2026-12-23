@@ -60,10 +60,25 @@ test "nothing is shared before progress is confirmed or with a stale horizon" {
     assert none.allowed_excerpt == "" && none.selected_text == "" && none.chapter_title == ""
 
     let good = core.ReadingHorizon.at(book, pos(0u32, 1u32, 6u64))
-    let old = core.ReadingHorizon { confirmed: good.confirmed, parser_version: 99u32, anchor: good.anchor.clone() }
+    let old = core.ReadingHorizon { book_id: good.book_id.clone(), confirmed: good.confirmed, parser_version: 99u32, anchor: good.anchor.clone() }
     assert core.build_spoiler_safe_context(book, old, .Some(sel), 1000u64).allowed_excerpt == ""
-    let moved = core.ReadingHorizon { confirmed: pos(2u32, 0u32, 5u64), anchor: good.anchor.clone() }
+    let moved = core.ReadingHorizon { book_id: good.book_id.clone(), confirmed: pos(2u32, 0u32, 5u64), anchor: good.anchor.clone() }
     assert core.build_spoiler_safe_context(book, moved, .None, 1000u64).allowed_excerpt == ""
+
+    // A horizon from another book must never validate, even at offset 0 (empty anchor)
+    // or when the text before the horizon matches identically.
+    let other_chapters = Vec.new<core.Chapter>()
+    other_chapters.push(core.Chapter { title: "One", paragraphs: ["First paragraph.", "Second paragraph, read."] })
+    other_chapters.push(core.Chapter { title: "Two", paragraphs: ["Known start. $SENTINEL tail."] })
+    let other_book = core.Book { id: "other", title: "Other", author: "b", chapters: other_chapters }
+    let other_zero = core.ReadingHorizon.at(other_book, pos(1u32, 0u32, 0u64))
+    assert other_zero.anchor == ""
+    assert other_zero.is_valid(other_book)
+    assert !other_zero.is_valid(book)
+    assert core.build_spoiler_safe_context(book, other_zero, .None, 1000u64).allowed_excerpt == ""
+    let other_match = core.ReadingHorizon.at(other_book, pos(0u32, 1u32, 6u64))
+    assert !other_match.is_valid(book)
+    assert core.build_spoiler_safe_context(book, other_match, .None, 1000u64).allowed_excerpt == ""
 }
 
 test "selection is clipped to the horizon" {
@@ -136,6 +151,13 @@ test "selected text stays on boundaries" {
     let sel = core.TextSelection { chapter: 0u32, para: 0u32, start: 0u64, end: 5u64 }
     assert core.selected_text(book, sel) == "First"
     assert core.selected_text(book, core.TextSelection { chapter: 8u32, ..sel }) == ""
+
+    // Mid-codepoint start rounds inward (up) and mid-codepoint end rounds inward (down).
+    let utf8_book = core.Book {
+        id: "u", title: "U", author: "a",
+        chapters: [core.Chapter { title: "c", paragraphs: ["éaé"] }],
+    }
+    assert core.selected_text(utf8_book, core.TextSelection { chapter: 0u32, para: 0u32, start: 1u64, end: 4u64 }) == "a"
 }
 
 test "sample book is substantial" {

@@ -95,7 +95,8 @@ priv fn reader_line(
             let to = std.num.min(range.end, line.end_byte)
             if from < to {
                 let left = m.width(line.text[0u64..from - line.start_byte].clone())
-                let span = m.width(line.text[from - line.start_byte..to - line.start_byte].clone())
+                let right = m.width(line.text[0u64..to - line.start_byte].clone())
+                let span = std.num.max(right - left, 0.0)
                 v.row("mark", ui.Box { w: .Fill, h: .Fixed(height) }) { mut v =>
                     v.spacer("lead", .Fixed(left), .Fixed(height))
                     v.rect("band", ui.Box { w: .Fixed(span), h: .Fixed(height), style: look.mark })

@@ -35,8 +35,14 @@ priv fn run_probe_for(provider: AiProviderKind, key_env: str, model_env: str) ->
     if has_key {
         write_stdout("[probe] ${label}: stream> ")
     }
+    let printed: u64 = 0u64
     let res: AiProbeResult = probe_provider(provider, key, model, |delta: str| {
-        write_stdout(delta)
+        if printed < 240u64 {
+            let room: u64 = 240u64 - printed
+            let shown: str = truncate_utf8(delta, room)
+            printed = printed + shown.len()
+            write_stdout(shown)
+        }
     })
     if has_key {
         println_stdout("")

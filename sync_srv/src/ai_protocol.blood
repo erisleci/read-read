@@ -23,6 +23,29 @@ pub fn AiProviderKind.label(provider: AiProviderKind) -> str {
     }
 }
 
+/// Validates a model identifier so it cannot inject path segments, query strings, or whitespace.
+pub fn is_valid_model_id(model: str) -> bool {
+    if model.is_empty() || model.contains("..") {
+        return false
+    }
+    let raw: [u8] = model
+    for i in 0u64..raw.len {
+        let b: u8 = raw[i]
+        let ok: bool =
+            (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 46u8
+            || b == 58u8
+            || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
 /// Streaming HTTPS endpoint URL for `provider` and `model`.
 pub fn AiProviderKind.endpoint_url(provider: AiProviderKind, model: str) -> str {
     let resolved: str = if model.is_empty() { provider.default_model() } else { model.clone() }
@@ -226,7 +249,7 @@ pub fn extract_json_error_message(body: str) -> Option<str> {
     extract_error_from_value(parsed)
 }
 
-priv fn extract_error_from_value(val: std.json.Value) -> Option<str> {
+pub fn extract_error_from_value(val: std.json.Value) -> Option<str> {
     if val.is_array() {
         if val.at_view(0u64) is .Some(first) {
             return extract_error_from_object(first)
@@ -290,17 +313,18 @@ priv fn extract_error_from_object(val: std.json.Value) -> Option<str> {
 }
 
 /// Formats a non-2xx HTTP response into a concise, API-key-redacted error description.
+/// Redaction always runs before truncation so a secret spanning the cut boundary cannot survive.
 pub fn format_http_error(provider: AiProviderKind, status: u16, body: str, api_key: str) -> str {
     let label: str = provider.label()
     let reason: str = http.reason(status)
     let detail: str = match extract_json_error_message(body) {
-        .Some(msg) => truncate_utf8(msg, 320u64),
+        .Some(msg) => truncate_utf8(redact_secret(msg, api_key), 320u64),
         .None => {
             let trimmed: str = body.trim()
             if trimmed.is_empty() {
                 if reason.is_empty() { "request failed" } else { reason.clone() }
             } else {
-                truncate_utf8(trimmed, 320u64)
+                truncate_utf8(redact_secret(trimmed, api_key), 320u64)
             }
         },
     }

@@ -82,11 +82,21 @@ pub fn wrap_paragraph(text: str, para_idx: u32, max_width: f32, measure: |str| -
             lines.push(line_of(text, para_idx, start, trim_end_at(text, start, pos)))
             start = pos
         } else {
-            let cut = fit_chars(text, start, visible, max_width, measure)
-            lines.push(line_of(text, para_idx, start, cut))
-            start = cut
-            while start < text.len() && text.byte(start) == 32u8 { start = start + 1u64 }
-            pos = start
+            // Split this oversized token without re-scanning `token_end` on every cut.
+            while start < visible {
+                if measure(text[start..visible].clone()) <= max_width {
+                    pos = next
+                    break
+                }
+                let cut = fit_chars(text, start, visible, max_width, measure)
+                lines.push(line_of(text, para_idx, start, cut))
+                start = cut
+                pos = start
+            }
+            if start >= visible {
+                start = next
+                pos = next
+            }
         }
     }
     if start < text.len() || lines.len() == 0u64 {
