@@ -42,22 +42,42 @@ priv const MONO_EM: f32 = 0.60
 
 /// A full-width character without host metrics. The em is what these scripts are drawn to,
 /// plus slack because the face standing in for them is not ours to choose.
-priv const WIDE_EM: f32 = 1.05
+priv const WIDE_EM: f32 = 1.08
 
-/// Any other character a face has to borrow, such as Cyrillic or Greek. It runs wide, so that
-/// a line of them ends inside the column rather than past it.
-priv const OTHER_EM: f32 = 0.65
+/// The least room given to any other character a face has to borrow, such as Cyrillic or Greek.
+/// Their widest letters, Ш and Ю, pass an em, and a line has to end inside the column whatever
+/// it is made of: what runs past the edge would be confirmed without being seen.
+priv const OTHER_EM: f32 = 1.08
 
-/// Characters drawn over the one before them, or not drawn at all.
-priv const ZERO_WIDTH: [(u32, u32); 10] = [
+/// An emoji without host metrics. Color faces draw them wider than their em.
+priv const EMOJI_EM: f32 = 1.40
+
+/// Latin-1 signs and letters with no plain letter to go by, such as £, ß and «.
+priv const NARROW_EM: f32 = 0.85
+
+/// The Latin-1 characters that run wider than that: © ® ¼ ½ ¾ Æ Ð Þ æ þ.
+priv const LATIN_WIDE: [u32; 10] = [169u32, 174u32, 188u32, 189u32, 190u32, 198u32, 208u32, 222u32, 230u32, 254u32]
+
+/// The widest letters of other scripts a host is asked about. Few, because each one takes a
+/// place in the host's measure cache for every font.
+priv const BORROWED: [str; 3] = ["Ш", "Ю", "W"]
+
+/// Characters drawn over the one before them, or not drawn at all. The keycap at 0x20e3 is left
+/// out, because it turns the digit before it into an emoji.
+priv const ZERO_WIDTH: [(u32, u32); 11] = [
     (0x0300u32, 0x036fu32), (0x1ab0u32, 0x1affu32), (0x1dc0u32, 0x1dffu32), (0x200bu32, 0x200fu32), (0x202au32, 0x202eu32),
-    (0x2060u32, 0x206fu32), (0x20d0u32, 0x20ffu32), (0xfe00u32, 0xfe0fu32), (0xfe20u32, 0xfe2fu32), (0xfeffu32, 0xfeffu32)
+    (0x2060u32, 0x206fu32), (0x20d0u32, 0x20e2u32), (0x20e4u32, 0x20ffu32), (0xfe00u32, 0xfe0fu32), (0xfe20u32, 0xfe2fu32), (0xfeffu32, 0xfeffu32)
 ]
 
-/// Hangul, kana, ideographs, full-width forms and emoji, which fill a whole em.
-priv const FULL_WIDTH: [(u32, u32); 12] = [
+/// Pictures, which a color face draws whatever the font is.
+priv const EMOJI: [(u32, u32); 6] = [
+    (0x20e3u32, 0x20e3u32), (0x231au32, 0x231bu32), (0x23e9u32, 0x23fau32), (0x2600u32, 0x27bfu32), (0x2b00u32, 0x2bffu32), (0x1f000u32, 0x1faffu32)
+]
+
+/// Hangul, kana, ideographs and full-width forms, which fill a whole em.
+priv const FULL_WIDTH: [(u32, u32); 11] = [
     (0x1100u32, 0x115fu32), (0x2329u32, 0x232au32), (0x2e80u32, 0x303eu32), (0x3040u32, 0xa4cfu32), (0xac00u32, 0xd7a3u32), (0xf900u32, 0xfaffu32),
-    (0xfe10u32, 0xfe19u32), (0xfe30u32, 0xfe6fu32), (0xff00u32, 0xff60u32), (0xffe0u32, 0xffe6u32), (0x1f000u32, 0x1faffu32), (0x20000u32, 0x3fffdu32)
+    (0xfe10u32, 0xfe19u32), (0xfe30u32, 0xfe6fu32), (0xff00u32, 0xff60u32), (0xffe0u32, 0xffe6u32), (0x20000u32, 0x3fffdu32)
 ]
 
 /// Glyph advances for one font. Summing them keeps the host's measure cache
@@ -65,9 +85,12 @@ priv const FULL_WIDTH: [(u32, u32); 12] = [
 pub struct Metrics {
     ascii: Vec<f32>
     punct: Vec<f32>
-    /// One ideograph, kana, hangul syllable or emoji.
+    /// One ideograph, kana or hangul syllable.
     wide: f32
-    /// Any character without an advance of its own.
+    emoji: f32
+    /// A Latin-1 character that is neither ASCII nor an accented letter.
+    narrow: f32
+    /// Any character without an advance of its own, at the width of the widest of them.
     other: f32
 }
 
@@ -111,15 +134,31 @@ pub fn Metrics.of(mut v: ui.View<Msg>, font: ui.Font) -> Metrics {
         punct.push(if w > 0.0 { w } else { em * table })
     }
     let ideograph: f32 = if uniform { 0.0 } else { v.measure_text("漢", font) }
-    let borrowed: f32 = if uniform { 0.0 } else { v.measure_text("ж", font) }
-    Metrics { ascii, punct, wide: wide_advance(ideograph, size), other: std.num.max(borrowed, size * OTHER_EM) }
+    let picture: f32 = if uniform { 0.0 } else { v.measure_text("😀", font) }
+    let borrowed: f32 = 0.0
+    if !uniform {
+        for letter in BORROWED { borrowed = std.num.max(borrowed, v.measure_text(letter, font)) }
+    }
+    Metrics {
+        ascii
+        punct
+        wide: wide_advance(ideograph, size, WIDE_EM)
+        emoji: wide_advance(picture, size, EMOJI_EM)
+        narrow: size * NARROW_EM
+        other: borrowed_advance(borrowed, size)
+    }
 }
 
-/// The advance of one ideograph, from what the host measured (0 when it does not measure).
-/// Anything much narrower than an em is the box a face shows for a glyph it lacks, and not the
-/// glyph another face will draw there.
-pub fn wide_advance(measured: f32, size: f32) -> f32 {
-    if measured >= size * 0.9 { measured } else { size * WIDE_EM }
+/// The advance of a letter from another script, from the widest one the host measured (0 when
+/// it does not measure). A bold or wide face can draw it past the usual limit, and a smaller
+/// measurement may only be the box of a face that lacks the glyph.
+pub fn borrowed_advance(widest: f32, size: f32) -> f32 { std.num.max(widest, size * OTHER_EM) }
+
+/// The advance of one ideograph or emoji, from what the host measured (0 when it does not
+/// measure). Anything much narrower than an em is the box a face shows for a glyph it lacks, and
+/// not the glyph another face will draw there, so `em` stands in for it.
+pub fn wide_advance(measured: f32, size: f32, em: f32) -> f32 {
+    if measured >= size * 0.9 { measured } else { size * em }
 }
 
 priv fn in_ranges(c: u32, ranges: [(u32, u32)]) -> bool {
@@ -165,9 +204,19 @@ pub fn Metrics.char_width(m: Metrics, c: u32) -> f32 {
     for i in 0..PUNCT_CODES.len() {
         if PUNCT_CODES[i] == b { return m.punct[i] }
     }
+    if b > 160u32 && b < 256u32 {
+        for wide in LATIN_WIDE { if b == wide { return m.other } }
+        return m.narrow
+    }
     if in_ranges(b, ZERO_WIDTH) { return 0.0 }
     if in_ranges(b, FULL_WIDTH) { return m.wide }
-    m.other
+    if in_ranges(b, EMOJI) { return m.emoji }
+    match b {
+        // The two-em and three-em dashes.
+        0x2e3au32 => m.other * 2.0
+        0x2e3bu32 => m.other * 3.0
+        _ => m.other
+    }
 }
 
 pub fn Metrics.width(m: Metrics, text: str) -> f32 {
@@ -183,8 +232,8 @@ pub fn Metrics.fingerprint(m: Metrics) -> u64 {
     let hash = FNV_START
     for w in m.ascii { hash = mix(hash, std.f32.to_bits(w).to_u64()) }
     for w in m.punct { hash = mix(hash, std.f32.to_bits(w).to_u64()) }
-    hash = mix(hash, std.f32.to_bits(m.wide).to_u64())
-    mix(hash, std.f32.to_bits(m.other).to_u64())
+    for w in [m.wide, m.emoji, m.narrow, m.other] { hash = mix(hash, std.f32.to_bits(w).to_u64()) }
+    hash
 }
 
 priv const FNV_START: u64 = 14695981039346656037u64

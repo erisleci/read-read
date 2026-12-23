@@ -152,7 +152,23 @@ priv fn window_title(s: app_ui.State) -> str {
     }
 }
 
-priv fn chat_records_to_exchanges(records: Vec<storage.ChatMessageRecord>) -> Vec<app_ui.Exchange> {
+/// How far reading must be confirmed before a message shows that was saved without saying so. Its
+/// row only names the paragraph it was about, so all of that paragraph has to be confirmed. When
+/// the length is not known, that takes a confirmation past it.
+priv fn legacy_horizon(r: storage.ChatMessageRecord, book: Option<core.Book>) -> core.ReadingPos {
+    let end = std.u64.MAX
+    if book is .Some(b) {
+        if r.chapter.to_u64() < b.chapters.len() {
+            let paragraphs = b.chapters[r.chapter.to_u64()].paragraphs.view_of()
+            // The start of an empty first paragraph is where every horizon begins.
+            if r.para.to_u64() < paragraphs.len() && !paragraphs[r.para.to_u64()].is_empty() { end = paragraphs[r.para.to_u64()].len() }
+        }
+    }
+    core.ReadingPos { chapter: r.chapter, para: r.para, byte_offset: end }
+}
+
+/// The saved chat of one book. `book` is its text, when that is at hand.
+priv fn chat_records_to_exchanges(records: Vec<storage.ChatMessageRecord>, book: Option<core.Book>) -> Vec<app_ui.Exchange> {
     let out = Vec.with_capacity<app_ui.Exchange>(records.len())
     for r in records {
         out.push(app_ui.Exchange {
@@ -161,9 +177,7 @@ priv fn chat_records_to_exchanges(records: Vec<storage.ChatMessageRecord>) -> Ve
             chapter: r.chapter
             para: r.para
             selection: r.selection.clone()
-            // The row does not say how far reading was confirmed, only where the exchange was
-            // about. A quoted passage lies past the start of its paragraph.
-            required_horizon: core.ReadingPos { chapter: r.chapter, para: r.para, byte_offset: if r.selection.is_empty() { 0u64 } else { 1u64 } }
+            required_horizon: r.required_horizon ?? legacy_horizon(r, book)
         })
     }
     out
@@ -350,9 +364,11 @@ pub fn HostSession.hydrate(
     let load_notice = ""
     for rec in saved_books {
         if rec.updated_at > session.last_ts { session.last_ts = rec.updated_at }
+        // A book on disk is not at hand yet. What depends on its text is checked when it is opened.
+        let sample = find_sample_book(rec.id)
         let history = match (try store.list_chat_messages(rec.id)) {
             .Ok(rows) => {
-                let ex = chat_records_to_exchanges(rows)
+                let ex = chat_records_to_exchanges(rows, sample)
                 session.persisted_chats.insert(rec.id.clone(), ex.len())
                 ex
             }
@@ -363,8 +379,6 @@ pub fn HostSession.hydrate(
             }
         }
 
-        // A book on disk is not at hand yet. Its bookmarks are checked when it is opened.
-        let sample = find_sample_book(rec.id)
         let bookmarks: Vec<app_ui.Bookmark> = []
         match session.load_bookmarks(mut store, rec.id, sample) {
             .Ok(loaded) => {
@@ -426,6 +440,7 @@ pub fn HostSession.hydrate(
             dirty_progress: false
             history
             bookmarks
+            bookmarks_quarantined: session.blocked_bookmark_books.contains(rec.id)
             last_opened: rec.updated_at
             loaded_book
         })
@@ -503,7 +518,7 @@ priv fn HostSession.restore_book_record(
         }
         let history = match (try store.list_chat_messages(sb.id)) {
             .Ok(rows) => {
-                let ex = chat_records_to_exchanges(rows)
+                let ex = chat_records_to_exchanges(rows, .Some(sb.clone()))
                 session.persisted_chats.insert(sb.id.clone(), ex.len())
                 ex
             }
@@ -615,7 +630,7 @@ priv fn HostSession.open_parsed_book(
     let history = match (try store.list_chat_messages(book_id)) {
         .Ok(rows) => {
             let _ = session.blocked_chat_books.remove(book_id)
-            let ex = chat_records_to_exchanges(rows)
+            let ex = chat_records_to_exchanges(rows, .Some(book.clone()))
             session.persisted_chats.insert(book_id.clone(), ex.len())
             ex
         }
@@ -641,6 +656,7 @@ priv fn HostSession.open_parsed_book(
         }
         .Err(msg) => bookmark_problem = msg
     }
+    state.set_bookmarks_quarantined(book_id, session.blocked_bookmark_books.contains(book_id))
     if !bookmark_problem.is_empty() { notice = if notice.is_empty() { bookmark_problem } else { "$notice $bookmark_problem" } }
     if !notice.is_empty() { state.set_notice(move notice) }
     session.last_saved_dirty_seq = state.dirty_seq
@@ -747,6 +763,31 @@ priv fn refused_bookmarks(state: app_ui.State, book_id: str) -> str {
     "Refused to change unreadable saved bookmarks for \"$title\"."
 }
 
+/// Drops changes to bookmarks that may not be changed. The app refuses them already. One that got
+/// through can never be saved, so keeping it would hold up everything saved or opened after it.
+/// Returns what to say about it, or `""` when nothing was dropped.
+priv fn HostSession.drop_refused_bookmarks(session: HostSession, mut state: app_ui.State) -> str {
+    let refused = ""
+    let allowed: Vec<app_ui.PendingBookmarkRemoval> = []
+    for rem in state.pending_remove_bookmarks {
+        if session.blocked_bookmark_books.contains(rem.book_id) {
+            if refused.is_empty() { refused = refused_bookmarks(state, rem.book_id) }
+        } else {
+            allowed.push(rem.clone())
+        }
+    }
+    state.pending_remove_bookmarks = allowed
+    for i in 0..state.library.len() {
+        let book_id = state.library[i].id.clone()
+        if !session.blocked_bookmark_books.contains(book_id) || !has_unsaved_bookmark(state.library[i].bookmarks) { continue }
+        if refused.is_empty() { refused = refused_bookmarks(state, book_id) }
+        let stored = state.library[i].bookmarks.clone()
+        stored.retain(|b: app_ui.Bookmark| -> bool { b.id != 0i64 })
+        state.set_bookmarks(book_id, move stored)
+    }
+    refused
+}
+
 /// Deletes removed bookmarks, then stores new ones and hands their row ids back.
 /// Work that failed is kept for the next flush. Returns the first problem met.
 priv fn HostSession.flush_bookmarks(
@@ -757,11 +798,6 @@ priv fn HostSession.flush_bookmarks(
     let first_err = ""
     let not_removed: Vec<app_ui.PendingBookmarkRemoval> = []
     for rem in state.pending_remove_bookmarks {
-        if session.blocked_bookmark_books.contains(rem.book_id) {
-            not_removed.push(rem.clone())
-            if first_err.is_empty() { first_err = refused_bookmarks(state, rem.book_id) }
-            continue
-        }
         if (try store.remove_bookmark(rem.id)) is .Err(e) {
             not_removed.push(rem.clone())
             if first_err.is_empty() { first_err = e.message() }
@@ -772,10 +808,6 @@ priv fn HostSession.flush_bookmarks(
     for i in 0..state.library.len() {
         if !has_unsaved_bookmark(state.library[i].bookmarks) { continue }
         let book_id = state.library[i].id.clone()
-        if session.blocked_bookmark_books.contains(book_id) {
-            if first_err.is_empty() { first_err = refused_bookmarks(state, book_id) }
-            continue
-        }
         // Without its book row a bookmark would not be found after a restart. An existing
         // row is left alone, so marking a page does not reorder the library.
         let book_ok = match (try store.get_book(book_id)) {
@@ -827,6 +859,7 @@ pub fn HostSession.flush_dirty(
 ) -> FlushOutcome needs { std.sys.Fs, std.sys.Clock } {
     if !has_pending_work(session, state) { return FlushOutcome {} }
     state.sync_active_to_library()
+    let refused = session.drop_refused_bookmarks(mut state)
 
     let save_err = ""
     let active_id = state.book.id.clone()
@@ -920,6 +953,7 @@ pub fn HostSession.flush_dirty(
                     question: ex.question.clone()
                     answer: ex.answer.clone()
                     created_at: now
+                    required_horizon: .Some(ex.required_horizon)
                 })
                 if append_res is .Ok(_) {
                     persisted = i + 1u64
@@ -940,7 +974,9 @@ pub fn HostSession.flush_dirty(
     }
     session.last_failed_dirty_seq = .None
     session.last_saved_dirty_seq = state.dirty_seq
-    FlushOutcome {}
+    if refused.is_empty() { return FlushOutcome {} }
+    state.set_notice(move refused)
+    FlushOutcome { notice_changed: true }
 }
 
 /// Deletes a book with everything stored about it, then takes it out of the app.

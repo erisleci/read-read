@@ -539,6 +539,73 @@ test "chat messages keep their order, book and exact text" {
     }
 }
 
+/// `message`, asked when reading was confirmed up to `horizon`.
+priv fn asked_at(question: str, horizon: Option<core.ReadingPos>) -> ChatMessageRecord {
+    ChatMessageRecord { required_horizon: horizon, ..message("novel", question) }
+}
+
+test "chat messages keep the horizon they were asked with" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "read-read-chat-horizon")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("library.db")?
+        let horizons: Vec<Option<core.ReadingPos>> = [
+            .Some(at(2u32, 5u32, 1234u64)), .Some(at(0u32, 0u32, 0u64)), .None,
+            .Some(at(std.u32.MAX, std.u32.MAX, std.i64.MAX.to_u64())),
+        ]
+        {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            for h in horizons { let _ = s.append_chat_message(asked_at("q", h))? }
+            // An offset SQLite cannot hold is refused, not wrapped into an earlier one.
+            match (try s.append_chat_message(asked_at("q", .Some(at(0u32, 0u32, std.u64.MAX))))) {
+                .Err(e) => assert e is .Db(_)
+                .Ok(_) => assert false
+            }
+        }
+        let again = Store.open(path)?
+        defer Store.close(move again)
+        let got = again.list_chat_messages("novel")?
+        assert got.len() == horizons.len()
+        for i in 0..got.len() { assert got[i].required_horizon == horizons[i] }
+    }
+}
+
+test "a chat horizon with a part missing or out of range is a corrupt row" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let _ = s.append_chat_message(asked_at("q", .Some(at(1u32, 2u32, 3u64))))?
+        let columns = ["horizon_chapter", "horizon_para", "horizon_offset"]
+        // Any one or two of the three may be missing.
+        for i in 0..3u64 {
+            for j in 0..3u64 {
+                raw(mut s, "UPDATE chat_messages SET horizon_chapter = 1, horizon_para = 2, horizon_offset = 3")?
+                assert s.list_chat_messages("novel")?[0].required_horizon == .Some(at(1u32, 2u32, 3u64))
+                raw(mut s, "UPDATE chat_messages SET ${columns[i]} = NULL, ${columns[j]} = NULL")?
+                match (try s.list_chat_messages("novel")) {
+                    .Err(e) => assert e is .CorruptRow(_) && e.message().contains("horizon")
+                    .Ok(_) => assert false
+                }
+            }
+        }
+        for column in columns {
+            for bad in ["-1", "'abc'", "1.5", "4294967296"] {
+                // An offset may be larger than a chapter or paragraph number.
+                if column == "horizon_offset" && bad == "4294967296" { continue }
+                raw(mut s, "UPDATE chat_messages SET horizon_chapter = 1, horizon_para = 2, horizon_offset = 3")?
+                raw(mut s, "UPDATE chat_messages SET $column = $bad")?
+                match (try s.list_chat_messages("novel")) {
+                    .Err(e) => assert e is .CorruptRow(_) && e.message().contains(column)
+                    .Ok(_) => assert false
+                }
+            }
+        }
+        raw(mut s, "UPDATE chat_messages SET horizon_chapter = NULL, horizon_para = NULL, horizon_offset = NULL")?
+        assert s.list_chat_messages("novel")?[0].required_horizon.is_none()
+    }
+}
+
 test "preferences are absent until saved, then saved and overwritten in one row" {
     provide { std.sys.Host } {
         let s = Store.open_memory()?
@@ -757,10 +824,24 @@ test "a bookmark row numbered zero is refused, not taken for an unsaved one" {
 }
 
 /// The library file exactly as Milestone 1 laid it out, with one row in each table.
+/// `chat_messages` as Milestone 1 created it.
+priv const MILESTONE_1_CHAT: str = """
+CREATE TABLE chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id TEXT NOT NULL,
+    chapter INTEGER NOT NULL,
+    para INTEGER NOT NULL,
+    selection TEXT NOT NULL,
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+)
+"""
+
 priv fn write_milestone_1(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     raw_file(path, CREATE_BOOKS)?
     raw_file(path, CREATE_PROGRESS)?
-    raw_file(path, CREATE_CHAT)?
+    raw_file(path, MILESTONE_1_CHAT)?
     raw_file(path, CREATE_CHAT_INDEX)?
     raw_file(path, "INSERT INTO books VALUES ('novel', 'Title of novel', 'Author', 'epub', '/books/novel.epub', 1, 1, 2)")?
     raw_file(path, "INSERT INTO reading_progress VALUES ('novel', 1, 0, 4, 0, 0, 0, '', 1, 500)")?
@@ -796,9 +877,32 @@ test "a Milestone 1 database gains the new tables and keeps its data" {
         assert progressed.updated_at == 500i64
         let messages = again.list_chat_messages("novel")?
         assert messages.len() == 1 && messages[0].question == "old question"
+        assert messages[0].required_horizon.is_none()
         let .Some(saved) = again.load_preferences()? else { assert false; return }
         assert saved == prefs()
         let marks = again.list_bookmarks("novel")?
         assert marks.len() == 1 && marks[0].id == id
+    }
+}
+
+test "an older chat table gains the horizon columns once and keeps its rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "read-read-chat-upgrade")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // None of the columns, then what an upgrade cut short after one or two leaves behind.
+        for done in 0..3u64 {
+            let path = tmp.join("library-$done.db")?
+            write_milestone_1(path)?
+            for i in 0..done { raw_file(path, "ALTER TABLE chat_messages ADD COLUMN ${CHAT_HORIZON[i]} INTEGER")? }
+            for opened in 0..3u64 {
+                let s = Store.open(path)?
+                defer Store.close(move s)
+                let got = s.list_chat_messages("novel")?
+                assert got.len() == 1u64 + opened && got[0].id == 1i64 && got[0].question == "old question"
+                assert got[0].chapter == 1u32 && got[0].para == 2u32 && got[0].required_horizon.is_none()
+                for k in 1..got.len() { assert got[k].required_horizon == .Some(at(1u32, 0u32, k)) }
+                assert s.append_chat_message(asked_at("new", .Some(at(1u32, 0u32, opened + 1u64))))? == opened.to_i64() + 2i64
+            }
+        }
     }
 }

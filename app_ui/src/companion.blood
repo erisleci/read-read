@@ -7,15 +7,36 @@ pub fn shield_label(s: State) -> str {
     "Spoiler horizon · $place"
 }
 
-/// The confirm action for the page on screen, or `.None` when it is already confirmed.
-priv fn mark_msg(s: State, turn: PageTurn) -> Option<Msg> {
+/// What confirming the page on screen would confirm, or `.None` when it already is.
+priv fn mark_target(s: State, turn: PageTurn) -> Option<PendingConfirmation> {
     if turn.count == 0u32 || !s.horizon.confirmed.is_before(turn.end) { return .None }
-    .Some(.MarkPage {
+    .Some(PendingConfirmation {
         book_id: s.book.id.clone()
         start: turn.start
         end: turn.end
         expected_horizon: s.horizon.confirmed
         layout_sig: turn.layout_sig
+    })
+}
+
+/// A button that confirms `page`. The pointer confirms what the button offered when it went
+/// down, because the page can change while it is held. The keyboard and assistive technology
+/// press it in one go.
+priv fn mark_button(mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f32, style: ui.StyleId, page: PendingConfirmation) {
+    v.button_box(key, label, fixed(w), fixed(h), style, .MarkPage {
+        book_id: page.book_id.clone()
+        start: page.start
+        end: page.end
+        expected_horizon: page.expected_horizon
+        layout_sig: page.layout_sig
+    })
+    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+        match ev.kind {
+            .Start => .Some(.ArmMark { page: page.clone() })
+            .Move => .None
+            .End => .Some(if ev.rect.contains(ev.x, ev.y) { .ConfirmArmedMark } else { .DisarmMark })
+            .Cancel => .Some(.DisarmMark)
+        }
     })
 }
 
@@ -77,8 +98,8 @@ priv fn horizon_card(s: State, mut v: ui.View<Msg>, turn: PageTurn, sheet: bool,
                     v.button_box("go", "Go to horizon", fixed(96.0), fixed(34.0), look.button, .GoToHorizon { close_sheet: sheet })
                 }
                 let long = mark_w >= 200.0
-                if mark_msg(s, turn) is .Some(msg) {
-                    v.button_box("mark", if long { "Mark read to end of this page" } else { "Mark page read" }, fixed(mark_w), fixed(34.0), look.confirm, msg.clone())
+                if mark_target(s, turn) is .Some(page) {
+                    mark_button(mut v, "mark", if long { "Mark read to end of this page" } else { "Mark page read" }, mark_w, 34.0, look.confirm, page)
                 } else {
                     off_button(mut v, "mark", if long { "✓ This page is confirmed" } else { "✓ Page read" }, mark_w, 34.0, look)
                 }
@@ -93,8 +114,8 @@ priv fn empty_chat(s: State, mut v: ui.View<Msg>, turn: PageTurn, inner: f32, um
         if has_horizon(s.horizon) {
             v.button_box("recap", "Recap recent pages", fixed(button_w(um, "Recap recent pages")), fixed(34.0), look.button, .Recap)
             v.button_box("ideas", "Key ideas so far", fixed(button_w(um, "Key ideas so far")), fixed(34.0), look.button, .KeyIdeas)
-        } else if mark_msg(s, turn) is .Some(msg) {
-            v.button_box("mark", "Mark this page read", fixed(button_w(um, "Mark this page read")), fixed(34.0), look.confirm, msg.clone())
+        } else if mark_target(s, turn) is .Some(page) {
+            mark_button(mut v, "mark", "Mark this page read", button_w(um, "Mark this page read"), 34.0, look.confirm, page)
         }
     }
 }

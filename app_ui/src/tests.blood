@@ -102,8 +102,8 @@ priv fn mark_shown(s: app_ui.State) -> app_ui.Msg {
 }
 
 /// A question about skipped text that ends at `end`, tied to no page that was drawn.
-priv fn asked_about(book_id: str, end: core.ReadingPos) -> app_ui.CatchUp {
-    app_ui.CatchUp { book_id: book_id.clone(), start: core.ReadingPos {}, end, expected_horizon: core.ReadingPos {}, layout_sig: 0u64 }
+priv fn asked_about(book_id: str, end: core.ReadingPos) -> app_ui.PendingConfirmation {
+    app_ui.PendingConfirmation { book_id: book_id.clone(), start: core.ReadingPos {}, end, expected_horizon: core.ReadingPos {}, layout_sig: 0u64 }
 }
 
 /// Everything one frame draws or names to a screen reader.
@@ -219,30 +219,44 @@ test "the layout fingerprint covers every advance" {
         seen.push(m.fingerprint())
         m.punct[i] -= 0.25
     }
-    let wide = m.wide
-    m.wide = wide + 0.25
-    seen.push(m.fingerprint())
-    m.wide = wide
-    m.other += 0.25
-    seen.push(m.fingerprint())
+    // Two faces may differ in just one of these, and by the same amount in either.
+    let (wide, emoji, narrow, other) = (m.wide, m.emoji, m.narrow, m.other)
+    for i in 0..4u64 {
+        m.wide = wide + (if i == 0u64 { 0.25 } else { 0.0 })
+        m.emoji = emoji + (if i == 1u64 { 0.25 } else { 0.0 })
+        m.narrow = narrow + (if i == 2u64 { 0.25 } else { 0.0 })
+        m.other = other + (if i == 3u64 { 0.25 } else { 0.0 })
+        seen.push(m.fingerprint())
+    }
     for i in 0..seen.len() { for j in 0..i { assert seen[i] != seen[j] } }
 }
 
 test "borrowed characters measure as wide as they are drawn" {
     let v = ui.View.new<app_ui.Msg>(64u64, 800.0, 600.0)
     let m = app_ui.Metrics.of(mut v, ui.Font.sized(20.0, ui.FACE_USER))
-    // Hangul, kana, ideographs, full-width forms and emoji.
-    for c in ["한", "ᄀ", "あ", "カ", "漢", "、", "Ａ", "￥", "𠀀", "🙂", "🚀"] { assert std.f32.abs(m.width(c) - 21.0) < 0.01 }
-    // Cyrillic, Greek, Arabic and Latin letters without a table entry.
-    for c in ["ж", "Ω", "ع", "ł"] { assert std.f32.abs(m.width(c) - 13.0) < 0.01 }
+    // Hangul, kana, ideographs and full-width forms.
+    for c in ["한", "ᄀ", "あ", "カ", "漢", "、", "Ａ", "￥", "𠀀"] { assert std.f32.abs(m.width(c) - 21.6) < 0.01 }
+    // Any letter of another script may be one of its widest, and so may a Latin ligature.
+    for c in ["Ш", "ш", "Ю", "ж", "Ω", "ع", "ł", "Œ", "Æ", "æ", "Þ", "©", "½"] { assert std.f32.abs(m.width(c) - 21.6) < 0.01 }
+    // Noto Color Emoji draws these 1.245 em wide. A keycap widens the digit it follows.
+    for c in ["🙂", "🚀", "❤", "⏰", "⭐", "1\u{fe0f}\u{20e3}"] { assert m.width(c) >= 24.9 }
+    for c in ["£", "«", "ß", "¿", "±"] { assert std.f32.abs(m.width(c) - 17.0) < 0.01 }
+    // The two-em and three-em dashes.
+    assert m.width("⸺") >= 40.0 && m.width("⸻") >= 60.0
     assert m.width("e\u{301}") == m.width("e") && m.width("a\u{200d}b\u{feff}") == m.width("ab") && m.width("❤\u{fe0f}") == m.width("❤")
-    assert m.width("“é—") == m.width("“e—")
+    assert m.width("“é—") == m.width("“e—") && m.width("ÀÑØÿ") == m.width("ANOy")
 }
 
 test "a face's box for a missing ideograph is not taken for its width" {
     // Measured by a face that has the glyph, then by one that shows a box, then not at all.
-    assert app_ui.wide_advance(20.0, 20.0) == 20.0 && app_ui.wide_advance(23.5, 20.0) == 23.5
-    for measured in [10.0f32, 0.0f32] { assert std.f32.abs(app_ui.wide_advance(measured, 20.0) - 21.0) < 0.01 }
+    assert app_ui.wide_advance(20.0, 20.0, 1.08) == 20.0 && app_ui.wide_advance(23.5, 20.0, 1.08) == 23.5
+    for measured in [10.0f32, 0.0f32] { assert std.f32.abs(app_ui.wide_advance(measured, 20.0, 1.08) - 21.6) < 0.01 }
+}
+
+test "letters of other scripts get the room of their widest letter" {
+    // Noto Serif Bold draws Ш 1.14 em wide, Liberation Serif 1.01 em, and a host may not measure.
+    assert app_ui.borrowed_advance(22.8, 20.0) == 22.8
+    for measured in [20.2f32, 12.0f32, 0.0f32] { assert std.f32.abs(app_ui.borrowed_advance(measured, 20.0) - 21.6) < 0.01 }
 }
 
 test "the Aa card changes type and theme at once and stops at its limits" {
@@ -397,6 +411,33 @@ test "lines of full-width text end inside the column" {
         assert text[0u64..page.page_end.byte_offset] == read
         let ctx = core.build_spoiler_safe_context(s.book, s.horizon, .None, 100000u64)
         assert ctx.allowed_excerpt.ends_with(read)
+    }
+}
+
+test "text in other scripts wraps before it runs off the page" {
+    // The widest advances the installed serif and emoji faces draw these with, in ems.
+    let drawn: [(str, f32); 6] = [("Ш", 1.08), ("Ю", 1.08), ("漢", 1.0), ("🙂", 1.245), ("и\u{306}Ш", 1.62), ("Æ", 1.0)]
+    for sample in drawn {
+        let (unit, em) = sample
+        let s = with_book(unbroken_book(unit, 28u64))
+        let w = open_scene(390.0, 760.0)
+        render(mut w, s)
+        let text = text_of(s, 0u64, 1u64)
+        // The column, and the slack its lines are drawn with.
+        let room = rect(w, line_id(0u64)).w
+        assert room < 390.0
+        let wrapped: u64 = 0u64
+        let end: u64 = 0u64
+        for line in pages_at(s, 390.0, 760.0)[0u64].lines {
+            if line.para == 0u32 { continue }
+            let units = (line.end_byte - line.start_byte) / unit.len()
+            assert units <= 18u64 && units.to_f32() * em * 19.0 <= room
+            wrapped += 1u64
+            end = line.end_byte
+        }
+        assert wrapped > 1u64 && end == text.len()
+        press(mut w, mut s, app_ui.footer_id("mark"))
+        assert s.horizon.confirmed == core.ReadingPos { para: 1u32, byte_offset: text.len() }
     }
 }
 
@@ -593,7 +634,7 @@ test "every screen passes the layout and contrast checks in every theme" {
     for t in app_ui.THEMES {
         for window in [(1280.0f32, 800.0f32), (420.0f32, 760.0f32), (900.0f32, 420.0f32)] {
             let (vw, vh) = window
-            for screen in 0u64..6u64 {
+            for screen in 0u64..7u64 {
                 let w = open_scene(vw, vh)
                 let s = app_ui.State.default()
                 s.theme = t
@@ -606,6 +647,12 @@ test "every screen passes the layout and contrast checks in every theme" {
                 if screen == 3u64 { s.settings_open = true }
                 if screen == 4u64 { s.screen = .Library }
                 if screen == 5u64 { s.catch_up = .Some(asked_about(s.book.id, core.ReadingPos { chapter: 1u32 })) }
+                if screen == 6u64 {
+                    s.nav_open = true
+                    s.nav_tab = .Marks
+                    s.bookmarks = [stored_mark(1i64, 0u32), stored_mark(2i64, 1u32)]
+                    s.bookmarks_quarantined = true
+                }
                 render(mut w, s)
                 let theme: ui.tokens.Theme = if t.is_light() { .Light } else { .Dark }
                 for f in ui.lint_layout(w, ui.LayoutLintConfig { theme }) {
@@ -835,6 +882,125 @@ test "changing the type voids a waiting confirmation" {
         send(mut w, mut s, .ConfirmSkipped)
         assert nothing_confirmed(s)
     }
+}
+
+priv const CONFIRM_AGAIN: str = "Page layout changed; please confirm again."
+priv const VIEW_FIRST: str = "Page layout changed; view the page before marking it read."
+
+priv fn center(r: ui.Rect) -> (f32, f32) { (r.x + r.w * 0.5, r.y + r.h * 0.5) }
+
+priv fn companion_mark(sheet: bool) -> ui.Id { app_ui.companion_id(sheet).child("horizon").child("card").child("actions").child("mark") }
+
+test "holding a confirm button through a resize confirms nothing" {
+    let w = open_scene(1100.0, 550.0)
+    let s = app_ui.State.default()
+    s.panel_open = true
+    render(mut w, s)
+    let seen = app_ui.drawn_page(s.layout_cache)
+    let (x, y) = center(rect(w, companion_mark(false)))
+    input(mut w, mut s, .Down { x, y })
+    assert s.armed_mark is .Some(armed) && armed.end == seen.page_end
+    input(mut w, mut s, .Resize { width: 1100.0, height: 910.0 })
+    let grown = app_ui.drawn_page(s.layout_cache)
+    // The button is still under the pointer, but it now offers text the press was not about.
+    assert seen.page_end.is_before(grown.page_end) && rect(w, companion_mark(false)).contains(x, y)
+    input(mut w, mut s, .Up { x, y })
+    assert nothing_confirmed(s) && s.undo.is_none() && s.catch_up.is_none() && s.armed_mark.is_none()
+    assert s.status_notice == CONFIRM_AGAIN
+    // Pressed again with the taller page in view, it confirms that page.
+    click(mut w, mut s, x, y)
+    assert s.horizon.confirmed == grown.page_end
+}
+
+test "a held confirm button still works when the page comes back" {
+    let w = open_scene(1100.0, 550.0)
+    let s = app_ui.State.default()
+    s.panel_open = true
+    render(mut w, s)
+    let seen = app_ui.drawn_page(s.layout_cache)
+    let (x, y) = center(rect(w, companion_mark(false)))
+    input(mut w, mut s, .Down { x, y })
+    input(mut w, mut s, .Resize { width: 1100.0, height: 910.0 })
+    input(mut w, mut s, .Resize { width: 1100.0, height: 550.0 })
+    input(mut w, mut s, .Up { x, y })
+    assert s.horizon.confirmed == seen.page_end && s.status_notice.is_empty()
+}
+
+test "every confirm button takes a click, a key and a change of mind" {
+    // The bottom bar, the companion's card, its empty chat and the selection pill.
+    let empty = app_ui.companion_id(false).child("sample-tidewright").child("chat_scroll").child("log").child("empty").child("mark")
+    for id in [app_ui.footer_id("mark"), companion_mark(false), empty, app_ui.pill_id("mark")] {
+        for way in 0..4u64 {
+            let w = open_scene(1280.0, 800.0)
+            let s = app_ui.State.default()
+            s.panel_open = true
+            select_range(mut w, mut s, 0u32, 0u32, 0u64, 3u64)
+            let page = app_ui.drawn_page(s.layout_cache)
+            let r = rect(w, id)
+            let (x, y) = center(r)
+            if way == 0u64 {
+                click(mut w, mut s, x, y)
+            } else if way < 3u64 {
+                input(mut w, mut s, .Focus { id })
+                key(mut w, mut s, if way == 1u64 { .Enter } else { .Space })
+            } else {
+                // Let go of beside the button, the press is taken back.
+                drag(mut w, mut s, x, y, x, r.y - 60.0)
+                assert nothing_confirmed(s) && s.armed_mark.is_none() && s.status_notice.is_empty()
+                continue
+            }
+            assert s.horizon.confirmed == page.page_end && s.armed_mark.is_none() && s.status_notice.is_empty()
+        }
+    }
+}
+
+test "a page that changed behind a sheet has to be seen before it is confirmed" {
+    let w = open_scene(390.0, 550.0)
+    let s = app_ui.State.default()
+    render(mut w, s)
+    let seen = app_ui.drawn_page(s.layout_cache)
+    press(mut w, mut s, app_ui.header_id("companion"))
+    input(mut w, mut s, .Resize { width: 390.0, height: 910.0 })
+    let hidden = app_ui.drawn_page(s.layout_cache)
+    assert seen.page_end.is_before(hidden.page_end) && app_ui.visible_page(s.layout_cache) == seen
+    let (x, y) = center(rect(w, companion_mark(true)))
+    click(mut w, mut s, x, y)
+    assert nothing_confirmed(s) && s.undo.is_none() && s.status_notice == VIEW_FIRST
+    // The keyboard gets no further.
+    s.status_notice = ""
+    input(mut w, mut s, .Focus { id: companion_mark(true) })
+    key(mut w, mut s, .Enter)
+    assert nothing_confirmed(s) && s.status_notice == VIEW_FIRST
+    // Once the sheet has been out of the way, its button may be used again.
+    send(mut w, mut s, .SetCompanion { open: false, solo: true })
+    assert app_ui.visible_page(s.layout_cache) == hidden
+    press(mut w, mut s, app_ui.header_id("companion"))
+    let (again_x, again_y) = center(rect(w, companion_mark(true)))
+    click(mut w, mut s, again_x, again_y)
+    assert s.horizon.confirmed == hidden.page_end
+}
+
+test "a page that was never in view cannot be confirmed" {
+    let s = app_ui.State.default()
+    let page = turn_at(s, 1280.0, 800.0)
+    let mark = app_ui.Msg.MarkPage { book_id: s.book.id.clone(), start: page.start, end: page.end, expected_horizon: core.ReadingPos {}, layout_sig: 0u64 }
+    // Nothing has been drawn at all.
+    app_ui.on(mut s, mark.clone(), mut ui.Cmds.new<app_ui.Msg>())
+    assert nothing_confirmed(s) && s.status_notice == VIEW_FIRST
+    // The app starts behind the companion's sheet, so the page was drawn but not seen.
+    let w = open_scene(390.0, 760.0)
+    s.status_notice = ""
+    s.panel_open = true
+    render(mut w, s)
+    assert app_ui.drawn_page(s.layout_cache).valid && !app_ui.visible_page(s.layout_cache).valid
+    press(mut w, mut s, companion_mark(true))
+    assert nothing_confirmed(s) && s.status_notice == VIEW_FIRST
+    // Without a cache there is no record of what was seen.
+    let bare = app_ui.State.default()
+    bare.drop_cache()
+    render(mut w, bare)
+    app_ui.on(mut bare, move mark, mut ui.Cmds.new<app_ui.Msg>())
+    assert nothing_confirmed(bare) && bare.status_notice == VIEW_FIRST
 }
 
 /// Whether confirming the page on screen asks about skipped text first.
@@ -1155,6 +1321,54 @@ test "the page asks for the keyboard once per opened book" {
     let hidden = app_ui.State.default()
     hidden.screen = .Library
     assert app_ui.take_focus_msg(mut hidden).is_none()
+}
+
+test "importing a book clears what lay over the page" {
+    let w = open_scene(390.0, 760.0)
+    let text = std.bytes.of_str("One line.\n\nAnother line.")
+    for open in 0..4u64 {
+        let s = app_ui.State.default()
+        render(mut w, s)
+        assert app_ui.take_focus_msg(mut s) == .Some(.FocusReader)
+        match open {
+            0 => send(mut w, mut s, .SetNav { open: true, solo: true })
+            1 => send(mut w, mut s, .SetCompanion { open: true, solo: true })
+            2 => send(mut w, mut s, .ToggleSettings)
+            _ => {
+                send(mut w, mut s, mark_shown(s))
+                send(mut w, mut s, .Jump { to: core.ReadingPos { chapter: 2u32 }, close_sheet: false })
+                send(mut w, mut s, mark_shown(s))
+                assert s.catch_up.is_some() && s.undo.is_some()
+            }
+        }
+        assert app_ui.import_file_bytes(mut s, std.bytes.of_str("new.txt").view_of(), text.view_of())
+        assert !s.nav_open && !s.panel_open && !s.settings_open && s.catch_up.is_none() && s.undo.is_none() && s.armed_mark.is_none()
+        assert app_ui.take_focus_msg(mut s) == .Some(.FocusReader)
+        render(mut w, s)
+        assert w.control(app_ui.edge_id("next")).is_none() && app_ui.visible_page(s.layout_cache).book_id == s.book.id
+    }
+}
+
+test "the page waits for the keyboard while something covers it" {
+    let s = app_ui.State.default()
+    s.panel_open = true
+    // Whether the panel is a sheet is only known once it has been drawn.
+    assert app_ui.take_focus_msg(mut s).is_none()
+    let w = open_scene(390.0, 760.0)
+    render(mut w, s)
+    assert app_ui.take_focus_msg(mut s).is_none()
+    s.settings_open = true
+    s.panel_open = false
+    render(mut w, s)
+    assert app_ui.take_focus_msg(mut s).is_none()
+    s.settings_open = false
+    assert app_ui.take_focus_msg(mut s) == .Some(.FocusReader)
+    // Beside a docked panel there is nothing to wait for.
+    let docked = app_ui.State.default()
+    docked.panel_open = true
+    let wide = open_scene(1280.0, 800.0)
+    render(mut wide, docked)
+    assert app_ui.take_focus_msg(mut docked) == .Some(.FocusReader)
 }
 
 test "the keyboard can select, act and let go" {
@@ -1520,6 +1734,42 @@ test "bookmarks at the same place are removed by row" {
     assert mark_ids(s) == "11" && queued(s) == "nested:8,nested:7,nested:9"
 }
 
+test "bookmarks the host could not verify are read-only" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    s.nav_open = true
+    s.nav_tab = .Marks
+    s.set_bookmarks("sample-tidewright", [stored_mark(7i64, 2u32)])
+    s.set_bookmarks_quarantined("sample-tidewright", true)
+    render(mut w, s)
+    let tab = app_ui.nav_id(false).child("marks")
+    let row = tab.child("sample-tidewright").child("marks_scroll").child("list").index(0u64)
+    assert all_text(s, 1280.0, 800.0).contains("Bookmarks are read-only")
+    // Both controls are there but cannot be used, and the mark can still be gone to.
+    assert w.rect_of(tab.child("tools").child("add")).is_some() && w.control(tab.child("tools").child("add")).is_none()
+    assert w.rect_of(row.child("line").child("remove")).is_some() && w.control(row.child("line").child("remove").child("hit")).is_none()
+    assert w.control(row.child("line").child("remove")).is_none() && w.control(row.child("go")).is_some()
+    // A message that gets here some other way changes nothing either.
+    let seq = s.dirty_seq
+    send(mut w, mut s, .AddBookmark { pos: core.ReadingPos {}, excerpt: "x" })
+    assert s.status_notice == app_ui.BOOKMARKS_READ_ONLY
+    s.status_notice = ""
+    send(mut w, mut s, .RemoveBookmark { pos: core.ReadingPos { para: 2u32 }, id: 7i64 })
+    assert s.status_notice == app_ui.BOOKMARKS_READ_ONLY && mark_ids(s) == "7" && queued(s).is_empty() && s.dirty_seq == seq
+    // It stays with its book, there and back.
+    send(mut w, mut s, .SelectBook { index: 1u64 })
+    assert !s.bookmarks_quarantined && s.library[0u64].bookmarks_quarantined
+    assert !all_text(s, 1280.0, 800.0).contains("Bookmarks are read-only")
+    send(mut w, mut s, .AddBookmark { pos: core.ReadingPos {}, excerpt: "x" })
+    assert s.bookmarks.len() == 1u64
+    send(mut w, mut s, .SelectBook { index: 0u64 })
+    assert s.bookmarks_quarantined && !s.library[1u64].bookmarks_quarantined
+    s.open_loaded_book(core.sample_book(), "sample", "", core.ReadingPos {}, core.ReadingHorizon {}, [])
+    assert s.bookmarks_quarantined && mark_ids(s) == "7"
+    s.set_bookmarks_quarantined("sample-tidewright", false)
+    assert !s.bookmarks_quarantined && !s.library[0u64].bookmarks_quarantined
+}
+
 test "scrubbing previews without saving and commits once" {
     let w = open_scene(1280.0, 800.0)
     let s = app_ui.State.default()
@@ -1592,6 +1842,56 @@ test "arrow keys on the rail always reach another page" {
         guard += 1u64
     }
     assert s.current_pos == core.ReadingPos {} && nothing_confirmed(s) && s.back.len() == 1u64
+}
+
+test "arrow keys on the rail step through a book of one short page" {
+    let run = ""
+    for _i in 0..15u64 { run.push("漢") }
+    let book = core.Book { id: "short", title: "Short", author: "", chapters: [core.Chapter { title: "One", paragraphs: [run] }] }
+    let w = open_scene(1280.0, 800.0)
+    let s = with_book(move book)
+    render(mut w, s)
+    assert turn_at(s, 1280.0, 800.0).count == 1u32
+    input(mut w, mut s, .Focus { id: app_ui.scrubber_id() })
+    // A hundredth of the book is a third of a character, which must not round down to nothing.
+    for i in 1..16u64 {
+        key(mut w, mut s, .Right)
+        assert s.current_pos == core.ReadingPos { byte_offset: i * 3u64 }
+    }
+    assert s.book.percent_of(s.current_pos) == 100u32
+    // The end stays put, and stepping leaves one way back.
+    key(mut w, mut s, .Right)
+    assert s.current_pos == (core.ReadingPos { byte_offset: 45u64 }) && s.back.len() == 1u64
+    for i in 1..16u64 {
+        key(mut w, mut s, .Left)
+        assert s.current_pos == core.ReadingPos { byte_offset: 45u64 - i * 3u64 }
+    }
+    key(mut w, mut s, .Left)
+    assert s.current_pos == core.ReadingPos {} && nothing_confirmed(s)
+}
+
+test "arrow keys on the rail cross paragraphs and chapters of short text" {
+    let book = core.Book {
+        id: "shorts"
+        title: "Shorts"
+        author: ""
+        chapters: [core.Chapter { title: "One", paragraphs: ["漢", "", "é🙂"] }, core.Chapter { title: "Two", paragraphs: [] }, core.Chapter { title: "Three", paragraphs: ["ß"] }]
+    }
+    let w = open_scene(1280.0, 800.0)
+    let s = with_book(move book)
+    render(mut w, s)
+    input(mut w, mut s, .Focus { id: app_ui.scrubber_id() })
+    for dir in [ui.KeyIn.Right, ui.KeyIn.Left] {
+        let limit = if dir is .Right { s.book.byte_len() } else { 0u64 }
+        let steps: u64 = 0u64
+        while s.book.offset_of(s.current_pos) != limit && steps < 40u64 {
+            let before = s.current_pos
+            key(mut w, mut s, dir)
+            assert if dir is .Right { before.is_before(s.current_pos) } else { s.current_pos.is_before(before) }
+            steps += 1u64
+        }
+        assert steps > 2u64 && steps < 40u64
+    }
 }
 
 // ---- Library and books ----------------------------------------------------------------------------

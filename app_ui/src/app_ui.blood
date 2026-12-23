@@ -3,6 +3,9 @@ namespace app_ui
 /// Most bytes of read text handed to the assistant for one question.
 pub const CONTEXT_BYTES: u64 = 6000u64
 
+/// Why a quarantined book's bookmarks cannot be changed.
+pub const BOOKMARKS_READ_ONLY: str = "Bookmarks are read-only for this book because a stored bookmark could not be verified."
+
 @derive(Copy, Eq)
 pub enum Screen {
     Library
@@ -93,6 +96,12 @@ pub enum Msg {
     /// Confirms the page from `start` to `end` as it was drawn: in that book, with that
     /// horizon and from the layout `layout_sig` names. `0` is a page that was never drawn.
     MarkPage { book_id: str, start: core.ReadingPos, end: core.ReadingPos, expected_horizon: core.ReadingPos, layout_sig: u64 }
+    /// The pointer went down on a confirm control while it offered `page`.
+    ArmMark { page: PendingConfirmation }
+    /// The pointer came up on that control. Confirms the page it was pressed for.
+    ConfirmArmedMark
+    /// The pointer came up elsewhere, or the press was called off.
+    DisarmMark
     ConfirmSkipped
     CancelCatchUp
     CatchUpGoToHorizon
@@ -182,14 +191,17 @@ pub struct LibraryEntry {
     dirty_progress: bool = false
     history: Vec<Exchange> = []
     bookmarks: Vec<Bookmark> = []
+    /// The host could not verify every stored bookmark, so none of them may be changed.
+    bookmarks_quarantined: bool = false
     /// Orders "Recent": the entry opened last has the highest value.
     last_opened: i64 = 0i64
     loaded_book: Option<core.Book> = Option.None
 }
 
-/// A page to confirm, exactly as `Msg.MarkPage` names it. It waits here while the reader is
-/// asked about the text before it that was jumped over.
-pub struct CatchUp {
+/// A page to confirm, exactly as `Msg.MarkPage` names it. It is kept while a confirm control is
+/// held down, and while the reader is asked about the text before it that was jumped over.
+@derive(Eq)
+pub struct PendingConfirmation {
     book_id: str
     start: core.ReadingPos
     end: core.ReadingPos
@@ -240,7 +252,10 @@ pub struct State {
     nudging: bool = false
     horizon: core.ReadingHorizon = core.ReadingHorizon {}
     undo: Option<UndoConfirm> = Option.None
-    catch_up: Option<CatchUp> = Option.None
+    /// The page the reader is being asked about, because text before it was jumped over.
+    catch_up: Option<PendingConfirmation> = Option.None
+    /// The page the pointer went down to confirm, until it comes up again.
+    armed_mark: Option<PendingConfirmation> = Option.None
 
     selection: Option<core.TextSelection> = Option.None
     /// The word a selection started on, so extending it either way keeps that word.
@@ -270,6 +285,8 @@ pub struct State {
     go_to: str = ""
     go_to_failed: bool = false
     bookmarks: Vec<Bookmark> = []
+    /// `LibraryEntry.bookmarks_quarantined` of the open book.
+    bookmarks_quarantined: bool = false
     /// Stored bookmarks the host still has to delete.
     pending_remove_bookmarks: Vec<PendingBookmarkRemoval> = []
 
@@ -394,6 +411,7 @@ pub fn State.sync_active_to_library(mut s: State) {
             s.library[i].dirty_progress = s.library[i].dirty_progress || s.active_progress_dirty
             s.library[i].history = s.history.clone()
             s.library[i].bookmarks = s.bookmarks.clone()
+            s.library[i].bookmarks_quarantined = s.bookmarks_quarantined
             if s.library[i].loaded_book.is_none() { s.library[i].loaded_book = .Some(s.book.clone()) }
             return
         }
@@ -434,7 +452,8 @@ pub fn State.reset_view(mut s: State) {
     s.catch_up = .None
 }
 
-/// Puts `book` in the reader. Its progress, chat and marks belong to that book alone.
+/// Puts `book` in the reader. Its progress, chat and marks belong to that book alone, and
+/// nothing that was open over the book before it stays open.
 priv fn State.activate(
     mut s: State,
     move book: core.Book,
@@ -451,9 +470,15 @@ priv fn State.activate(
     s.horizon = horizon
     s.history = history
     s.bookmarks = bookmarks
+    s.bookmarks_quarantined = false
+    for entry in s.library {
+        if entry.id == s.book.id { s.bookmarks_quarantined = entry.bookmarks_quarantined }
+    }
     s.persisted_history_count = s.history.len()
     s.back = []
     s.undo = .None
+    s.armed_mark = .None
+    s.settings_open = false
     s.toc_folds = Map.new()
     s.toc_filter = ""
     s.go_to = ""
@@ -479,11 +504,13 @@ priv fn activate_book_inner(
     let valid_horizon = validate_horizon(book, horizon)
     let preserve_dirty = false
     let bookmarks: Vec<Bookmark> = []
+    let bookmarks_quarantined = false
     let last_opened: i64 = 0i64
     for entry in s.library {
         if entry.id == book.id {
             preserve_dirty = entry.dirty_progress
             bookmarks = entry.bookmarks.clone()
+            bookmarks_quarantined = entry.bookmarks_quarantined
             last_opened = entry.last_opened
             break
         }
@@ -502,6 +529,7 @@ priv fn activate_book_inner(
         dirty_progress: preserve_dirty
         history: history.clone()
         bookmarks: bookmarks.clone()
+        bookmarks_quarantined
         last_opened
         loaded_book: .Some(book.clone())
     }
@@ -545,6 +573,14 @@ pub fn State.set_bookmarks(mut s: State, book_id: str, move bookmarks: Vec<Bookm
         if s.library[i].id == book_id { s.library[i].bookmarks = bookmarks.clone() }
     }
     if s.book.id == book_id { s.bookmarks = bookmarks }
+}
+
+/// Says whether the bookmarks of one book, on screen or not, are read-only.
+pub fn State.set_bookmarks_quarantined(mut s: State, book_id: str, quarantined: bool) {
+    for i in 0..s.library.len() {
+        if s.library[i].id == book_id { s.library[i].bookmarks_quarantined = quarantined }
+    }
+    if s.book.id == book_id { s.bookmarks_quarantined = quarantined }
 }
 
 /// Takes a book and everything known about it out of the app. If it was open, the most recent
@@ -618,6 +654,7 @@ pub fn import_file_bytes(mut s: State, name: [u8], data: [u8]) -> bool {
         }
     }
     s.open_loaded_book(move book, fmt.as_str(), "", pos, move horizon, move history)
+    close_sheets(mut s)
     s.focus_pending = true
     true
 }
@@ -629,10 +666,18 @@ pub fn take_file_picker_request(mut s: State) -> bool {
     true
 }
 
+/// Whether something lies over the page that has the keyboard to itself.
+priv fn page_obstructed(s: State) -> bool {
+    if s.screen != Screen.Reader || s.settings_open || s.catch_up.is_some() { return true }
+    // Only a drawn frame tells whether an open panel covers the page or stands beside it.
+    (s.nav_open || s.panel_open) && page_covered(s.layout_cache)
+}
+
 /// The message that gives the page the keyboard, once after the app starts or a file is
-/// imported. A host that opened the book itself has no message of its own to do it with.
+/// imported. A host that opened the book itself has no message of its own to do it with. The
+/// request waits for as long as something covers the page.
 pub fn take_focus_msg(mut s: State) -> Option<Msg> {
-    if !s.focus_pending || s.screen != Screen.Reader { return .None }
+    if !s.focus_pending || page_obstructed(s) { return .None }
     s.focus_pending = false
     .Some(.FocusReader)
 }

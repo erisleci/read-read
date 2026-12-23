@@ -52,13 +52,17 @@ priv fn commit_horizon(mut s: State, end: core.ReadingPos, mut cmds: ui.Cmds<Msg
     cmds.after(std.time.seconds(UNDO_SECONDS), .DismissToast { token })
 }
 
-/// Whether `c` still is what the reader is looking at: this book, this horizon and the page
-/// last drawn. A window can be resized between seeing a page and confirming it, and the old
-/// page may end further on than the new one shows.
-priv fn still_shown(mut s: State, c: CatchUp) -> bool {
+/// Whether `c` still is what the reader is looking at: this book, this horizon, the page last
+/// drawn, and drawn where it could be seen. A window can be resized between seeing a page and
+/// confirming it, even behind a sheet, and the new page may end further on than the old one.
+priv fn still_shown(mut s: State, c: PendingConfirmation) -> bool {
     if c.book_id != s.book.id || c.expected_horizon != s.horizon.confirmed { return false }
     let page = drawn_page(s.layout_cache)
-    if !page.valid { return true }
+    if !page.valid || page != visible_page(s.layout_cache) {
+        s.catch_up = .None
+        s.set_notice("Page layout changed; view the page before marking it read.")
+        return false
+    }
     if page.book_id == c.book_id && page.layout_sig == c.layout_sig && page.page_start == c.start && page.page_end == c.end { return true }
     s.catch_up = .None
     s.set_notice("Page layout changed; please confirm again.")
@@ -67,7 +71,7 @@ priv fn still_shown(mut s: State, c: CatchUp) -> bool {
 
 /// Confirms the page `c` names, asking first if that would also confirm text that was
 /// jumped over.
-priv fn mark_page(mut s: State, move c: CatchUp, mut cmds: ui.Cmds<Msg>) {
+priv fn mark_page(mut s: State, move c: PendingConfirmation, mut cmds: ui.Cmds<Msg>) {
     if !still_shown(mut s, c) { return }
     if clamp_pos(s.book, c.end) != c.end || !s.horizon.confirmed.is_before(c.end) { return }
     if skipped_before(s, c.start) {
@@ -79,6 +83,15 @@ priv fn mark_page(mut s: State, move c: CatchUp, mut cmds: ui.Cmds<Msg>) {
     commit_horizon(mut s, c.end, mut cmds)
     // The control that was pressed is gone now, so the page takes the keyboard back.
     cmds.focus(page_id())
+}
+
+/// Confirms the page the pointer went down on, now that it has come up on the same control. The
+/// control may offer another page by now, which the reader has not agreed to.
+priv fn confirm_armed(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(armed) = s.armed_mark else { return }
+    let c = armed.clone()
+    s.armed_mark = .None
+    mark_page(mut s, move c, mut cmds)
 }
 
 /// Confirms the page the reader was asked about, if it is still the page on screen.
@@ -327,6 +340,12 @@ priv fn dismiss_top(mut s: State, sheet: bool, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
+/// Refuses a change to bookmarks that are read-only, and says why.
+priv fn bookmarks_locked(mut s: State) -> bool {
+    if s.bookmarks_quarantined { s.set_notice(BOOKMARKS_READ_ONLY.clone()) }
+    s.bookmarks_quarantined
+}
+
 priv fn add_bookmark(mut s: State, pos: core.ReadingPos, move excerpt: str) {
     let at = clamp_pos(s.book, pos)
     let insert = s.bookmarks.len()
@@ -537,8 +556,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .GoToFailed => s.go_to_failed = true
 
         .MarkPage { book_id, start, end, expected_horizon, layout_sig } => {
-            mark_page(mut s, CatchUp { book_id, start, end, expected_horizon, layout_sig }, mut cmds)
+            mark_page(mut s, PendingConfirmation { book_id, start, end, expected_horizon, layout_sig }, mut cmds)
         }
+        .ArmMark { page } => s.armed_mark = .Some(page)
+        .ConfirmArmedMark => confirm_armed(mut s, mut cmds)
+        .DisarmMark => s.armed_mark = .None
         .ConfirmSkipped => confirm_skipped(mut s, mut cmds)
         .CancelCatchUp => {
             s.catch_up = .None
@@ -566,8 +588,8 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .DismissTop { sheet } => dismiss_top(mut s, sheet, mut cmds)
 
-        .AddBookmark { pos, excerpt } => add_bookmark(mut s, pos, move excerpt)
-        .RemoveBookmark { pos, id } => remove_bookmark(mut s, pos, id)
+        .AddBookmark { pos, excerpt } => if !bookmarks_locked(mut s) { add_bookmark(mut s, pos, move excerpt) }
+        .RemoveBookmark { pos, id } => if !bookmarks_locked(mut s) { remove_bookmark(mut s, pos, id) }
 
         .AskSelection { composer } => {
             s.undo = .None

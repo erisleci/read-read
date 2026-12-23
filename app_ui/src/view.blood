@@ -411,16 +411,35 @@ priv fn rail_mark(mut v: ui.View<Msg>, key: str, x: f32, top: f32, body: |mut ui
     }
 }
 
+/// One character on from `pos`, over the end of a paragraph or chapter if need be. The end of
+/// the book stays where it is.
+priv fn next_char_pos(book: core.Book, pos: core.ReadingPos) -> core.ReadingPos {
+    let at = clamp_pos(book, pos)
+    if at.chapter.to_u64() >= book.chapters.len() { return at }
+    let paragraphs: view Vec<str> = book.chapters[at.chapter.to_u64()].paragraphs
+    let para = at.para.to_u64()
+    if para < paragraphs.len() && at.byte_offset < paragraphs[para].len() {
+        return core.ReadingPos { byte_offset: core.next_boundary(paragraphs[para], at.byte_offset), ..at }
+    }
+    if para + 1u64 < paragraphs.len() { return core.ReadingPos { chapter: at.chapter, para: at.para + 1u32 } }
+    if at.chapter.to_u64() + 1u64 < book.chapters.len() { return core.ReadingPos { chapter: at.chapter + 1u32 } }
+    at
+}
+
 /// Where one key press moves along the rail: a hundredth of the book, and at least to another
-/// page. In a short chapter or a long book that step can end on the page it started from.
+/// page. In a short chapter or a long book that step can end on the page it started from. The
+/// last page has no other to go to, so there it is at least one character. In a short book a
+/// hundredth is less than one, and would round down to where it started.
 pub fn rail_step(s: State, turn: PageTurn, forward: bool) -> core.ReadingPos {
     let total = s.book.byte_len()
     let step = std.num.max(total / 100u64, 1u64)
     let at = s.book.offset_of(s.current_pos)
     if forward {
         let to = s.book.locate(std.num.min(at + step, total))
-        return if turn.next is .Some(next) && to.is_before(next) { next } else { to }
+        if turn.next is .Some(next) && to.is_before(next) { return next }
+        return if s.current_pos.is_before(to) { to } else { next_char_pos(s.book, s.current_pos) }
     }
+    // Rounding down always lands on an earlier character.
     let to = s.book.locate(if at > step { at - step } else { 0u64 })
     if turn.prev is .Some(prev) && !to.is_before(turn.start) { prev } else { to }
 }
@@ -516,8 +535,8 @@ priv fn footer(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, s
             v.text_box("place", place_line(s, turn), .Fill, fixed(18.0), look.meta)
             if shown {
                 let w: f32 = 104.0
-                if mark_msg(s, turn) is .Some(msg) {
-                    v.button_box("mark", "✓ Mark read", fixed(w), fixed(if l.compact { 40.0 } else { 32.0 }), look.confirm, msg.clone())
+                if mark_target(s, turn) is .Some(page) {
+                    mark_button(mut v, "mark", "✓ Mark read", w, if l.compact { 40.0 } else { 32.0 }, look.confirm, page)
                 } else {
                     off_button(mut v, "read", "✓ Read", w, if l.compact { 40.0 } else { 32.0 }, look)
                 }
@@ -554,7 +573,7 @@ priv fn reader(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: PageHit, tit
 priv fn selection_pill(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: PageHit, um: UiMetrics, look: Look) {
     let .Some(sel) = s.selection else { return }
     let read = selection_is_read(s)
-    let mark = mark_msg(s, hit.turn)
+    let mark = mark_target(s, hit.turn)
     let jumped = skipped_before(s, hit.turn.start)
     let mark_label = if jumped { "Catch up…" } else { "Mark page read" }
     let withheld = "◆ Past horizon (withheld)"
@@ -592,9 +611,7 @@ priv fn selection_pill(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: Page
                 } else {
                     v.spacer("lead", fixed(2.0), fixed(1.0))
                     v.text_box("withheld", if narrow { "◆ Withheld" } else { withheld }, fixed(text_w), fixed(18.0), look.copper)
-                    if mark is .Some(msg) {
-                        v.button_box("mark", mark_label, fixed(118.0), fixed(36.0), look.confirm, msg.clone())
-                    }
+                    if mark is .Some(page) { mark_button(mut v, "mark", mark_label, 118.0, 36.0, look.confirm, page) }
                 }
                 icon_button(mut v, "clear", "Clear selection", "×", 36.0, 36.0, look.glyph_quiet, look, .ClearSelection)
             }
@@ -810,11 +827,11 @@ priv fn reader_screen(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
         cache.fill(s.book.id, core.Chapter { title: "", paragraphs: [] }, 0u32, l.size, m)
     }
     let turn = page_turn(s.book, cache.pages.view_of(), pos)
-    turn.layout_sig = cache.note_page(turn.index.to_u64())
+    let sheet = l.nav is .Sheet || l.companion is .Sheet
+    turn.layout_sig = cache.note_page(turn.index.to_u64(), sheet)
     let page = cache.pages[turn.index.to_u64()]
     let hit = PageHit { page: page.clone(), tops: line_tops(page, l.size), turn }
 
-    let sheet = l.nav is .Sheet || l.companion is .Sheet
     let dismissible = sheet || s.selection.is_some() || s.settings_open || !s.status_notice.is_empty()
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: look.paper }) { mut v =>
         if dismissible { v.key(.Escape, ui.Mods {}, .DismissTop { sheet }) }

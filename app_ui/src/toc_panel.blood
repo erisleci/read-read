@@ -404,10 +404,12 @@ priv fn marks_tab(s: State, mut v: ui.View<Msg>, b: NavBody, page: PageSlice, um
     let saved = false
     for mark in s.bookmarks { if mark.pos == page.first_pos { saved = true } }
     v.col("marks", ui.Box { w: .Fill, h: if b.short { .Hug } else { .Fill } }) { mut v =>
-        v.col("tools", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+        v.col("tools", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+            // A little narrower than the buttons, because its lines are drawn wider than they wrap.
+            if s.bookmarks_quarantined { text_lines(mut v, "read_only", BOOKMARKS_READ_ONLY, inner * 0.94, 18.0, um.label, look.label) }
             if saved {
                 off_button(mut v, "add", "✓ This page is marked", inner, 36.0, look)
-            } else if page.lines.is_empty() {
+            } else if page.lines.is_empty() || s.bookmarks_quarantined {
                 off_button(mut v, "add", "Add bookmark here", inner, 36.0, look)
             } else {
                 v.button_box("add", "Add bookmark here", fixed(inner), fixed(36.0), look.button, .AddBookmark { pos: page.first_pos, excerpt: page_excerpt(s.book, page) })
@@ -440,7 +442,11 @@ priv fn marks_list(s: State, mut v: ui.View<Msg>, b: NavBody, um: UiMetrics, loo
                             v.stack_ix(k, ui.Box { w: .Fill, h: fixed(17.0) }) { mut v => v.text_box("t", lines[k], fixed(inner - 36.0), fixed(17.0), look.label) }
                         }
                     }
-                    icon_button(mut v, "remove", "Remove bookmark at $place", "×", 32.0, 36.0, look.glyph_quiet, look, .RemoveBookmark { pos: mark.pos, id: mark.id })
+                    if s.bookmarks_quarantined {
+                        off_button(mut v, "remove", "×", 32.0, 36.0, look)
+                    } else {
+                        icon_button(mut v, "remove", "Remove bookmark at $place", "×", 32.0, 36.0, look.glyph_quiet, look, .RemoveBookmark { pos: mark.pos, id: mark.id })
+                    }
                 }
             }
         }

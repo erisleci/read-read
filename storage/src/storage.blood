@@ -50,6 +50,9 @@ pub struct ChatMessageRecord {
     question: str
     answer: str
     created_at: i64
+    /// How far reading was confirmed when this was asked. `.None` for a message saved before
+    /// that was recorded, which says nothing about what the message may give away.
+    required_horizon: Option<core.ReadingPos> = Option.None
 }
 
 /// Reader appearance and layout, kept as one local row.
@@ -148,9 +151,15 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     selection TEXT NOT NULL,
     question TEXT NOT NULL,
     answer TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    horizon_chapter INTEGER,
+    horizon_para INTEGER,
+    horizon_offset INTEGER
 )
 """
+
+/// The columns `chat_messages` gained after Milestone 1. All three are NULL in older rows.
+priv const CHAT_HORIZON: [str; 3] = ["horizon_chapter", "horizon_para", "horizon_offset"]
 
 priv const CREATE_CHAT_INDEX: str = "CREATE INDEX IF NOT EXISTS idx_chat_messages_book_id ON chat_messages (book_id, id)"
 
@@ -220,9 +229,39 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Store
     execute(mut db, CREATE_PROGRESS, [])?
     execute(mut db, CREATE_CHAT, [])?
     execute(mut db, CREATE_CHAT_INDEX, [])?
+    upgrade_chat(mut db)?
     execute(mut db, CREATE_PREFERENCES, [])?
     execute(mut db, CREATE_BOOKMARKS, [])?
     execute(mut db, CREATE_BOOKMARKS_INDEX, [])?
+}
+
+/// Gives an older `chat_messages` table the columns it lacks. Safe to run on every open, and
+/// again after an upgrade that was cut short.
+priv fn upgrade_chat(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        if missing_chat_columns(mut db)?.is_empty() { return }
+        db.transaction_immediate(|mut tx: bsqlite.Database| {
+            // Looked up again under the write lock, in case another process was faster.
+            for column in missing_chat_columns(mut tx)? {
+                let _ = tx.exec_params("ALTER TABLE chat_messages ADD COLUMN $column INTEGER", [])?
+            }
+        })?
+    } catch {
+        e => fail db_error("upgrade chat history", e)
+    }
+}
+
+priv fn missing_chat_columns(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    // The result names every column the table has. `PRAGMA table_info` would too, but bsqlite
+    // only prints what a PRAGMA answers.
+    let have = db.query_params("SELECT * FROM chat_messages LIMIT 0", [])?.columns
+    let missing: Vec<str> = []
+    for column in CHAT_HORIZON {
+        let found = false
+        for c in have { if c.name == column { found = true } }
+        if !found { missing.push(column.clone()) }
+    }
+    missing
 }
 
 /// Insert a book, or refresh an existing one while keeping its `added_at`.
@@ -366,9 +405,15 @@ pub fn Store.load_validated_progress(mut s: Store, book: core.Book) -> Option<Lo
 
 /// Append to a book's chat history and return the new message id.
 pub fn Store.append_chat_message(mut s: Store, msg: ChatMessageRecord) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let horizon: (bsqlite.OwnedVal, bsqlite.OwnedVal, bsqlite.OwnedVal) = if msg.required_horizon is .Some(at) {
+        (int_u32(at.chapter), int_u32(at.para), int_u64(at.byte_offset)?)
+    } else {
+        (.Null, .Null, .Null)
+    }
+    let (horizon_chapter, horizon_para, horizon_offset) = move horizon
     execute(mut s.db, """
-INSERT INTO chat_messages (book_id, chapter, para, selection, question, answer, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO chat_messages (book_id, chapter, para, selection, question, answer, created_at, horizon_chapter, horizon_para, horizon_offset)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """, [
         text(msg.book_id),
         int_u32(msg.chapter),
@@ -377,6 +422,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
         text(msg.question),
         text(msg.answer),
         .Int(msg.created_at),
+        horizon_chapter,
+        horizon_para,
+        horizon_offset,
     ])?
     s.db.last_insert_rowid()
 }
@@ -384,7 +432,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
 /// A book's chat history, oldest first.
 pub fn Store.list_chat_messages(mut s: Store, book_id: str) -> Vec<ChatMessageRecord> needs { std.sys.Fs } fails { StoreError } {
     let rows = select(mut s.db, """
-SELECT id, book_id, chapter, para, selection, question, answer, created_at
+SELECT id, book_id, chapter, para, selection, question, answer, created_at, horizon_chapter, horizon_para, horizon_offset
 FROM chat_messages WHERE book_id = ? ORDER BY id ASC
 """, [text(book_id)])?
     let messages = Vec.new<ChatMessageRecord>()
@@ -399,9 +447,24 @@ FROM chat_messages WHERE book_id = ? ORDER BY id ASC
             question: col_text(row, 5, "question")?
             answer: col_text(row, 6, "answer")?
             created_at: col_i64(row, 7, "created_at")?
+            required_horizon: col_chat_horizon(row, 8)?
         })
     }
     messages
+}
+
+/// The three horizon columns from `i` on. Only an old row has none of them, and a row with some
+/// of them was not written by this app.
+priv fn col_chat_horizon(row: [bsqlite.OwnedVal], i: u64) -> Option<core.ReadingPos> fails { StoreError } {
+    let absent: u64 = 0u64
+    for k in i..i + 3u64 { if row[k].is_null() { absent += 1u64 } }
+    if absent == 3u64 { return .None }
+    if absent > 0u64 { fail corrupt("horizon", "is only partly there") }
+    .Some(core.ReadingPos {
+        chapter: col_u32(row, i, "horizon_chapter")?
+        para: col_u32(row, i + 1u64, "horizon_para")?
+        byte_offset: col_u64(row, i + 2u64, "horizon_offset")?
+    })
 }
 
 /// The saved preferences, or `.None` before the first save.

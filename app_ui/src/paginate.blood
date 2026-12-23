@@ -46,7 +46,8 @@ pub struct PageBox {
     opener_h: f32
 }
 
-/// The page last drawn. A confirmation is only taken for exactly this page.
+/// One drawn page. A confirmation is only taken for exactly the page on screen.
+@derive(Eq)
 pub struct PageSnapshot {
     book_id: str = ""
     chapter: u32 = 0u32
@@ -62,7 +63,13 @@ pub struct PageSnapshot {
 pub struct LayoutCache {
     key: Option<LayoutKey> = Option.None
     pages: Vec<PageSlice> = []
+    /// The page last drawn, even if it was behind a sheet.
     snapshot: PageSnapshot = PageSnapshot {}
+    /// The page last drawn where the reader could see it. A sheet over the whole window leaves
+    /// this alone, so it falls behind `snapshot` when the page changes under the sheet.
+    visible: PageSnapshot = PageSnapshot {}
+    /// The last frame of the reader was behind a sheet.
+    covered: bool = false
     /// How many times pages were laid out through this cache.
     builds: u64 = 0u64
 }
@@ -178,7 +185,9 @@ pub fn LayoutCache.fill(mut cache: LayoutCache, book_id: str, ch: core.Chapter, 
 }
 
 /// Records the page about to be drawn from this layout and gives the layout's signature.
-pub fn LayoutCache.note_page(mut cache: LayoutCache, page: u64) -> u64 {
+/// `covered` says that a sheet hides it.
+pub fn LayoutCache.note_page(mut cache: LayoutCache, page: u64, covered: bool) -> u64 {
+    cache.covered = covered
     let .Some(key) = cache.key else { return 0u64 }
     let layout_sig = key.signature()
     cache.snapshot = PageSnapshot {
@@ -189,6 +198,7 @@ pub fn LayoutCache.note_page(mut cache: LayoutCache, page: u64) -> u64 {
         page_end: cache.pages[page].last_end_pos
         valid: true
     }
+    if !covered { cache.visible = cache.snapshot.clone() }
     layout_sig
 }
 
@@ -217,4 +227,21 @@ pub fn drawn_page(handle: u64) -> PageSnapshot {
     let page = cache.snapshot.clone()
     put_layout_cache(handle, move cache)
     page
+}
+
+/// The page the reader last saw, not `valid` when there is none. It differs from `drawn_page`
+/// when the page changed behind a sheet.
+pub fn visible_page(handle: u64) -> PageSnapshot {
+    let .Some(cache) = std.hot.try_box_take<LayoutCache>(handle) else { return PageSnapshot {} }
+    let page = cache.visible.clone()
+    put_layout_cache(handle, move cache)
+    page
+}
+
+/// Whether the reader was behind a sheet in the last frame, or has not been drawn yet.
+priv fn page_covered(handle: u64) -> bool {
+    let .Some(cache) = std.hot.try_box_take<LayoutCache>(handle) else { return false }
+    let covered = cache.covered || !cache.snapshot.valid
+    put_layout_cache(handle, move cache)
+    covered
 }

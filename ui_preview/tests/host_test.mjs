@@ -397,7 +397,55 @@ if (dir) {
     assert.notEqual(f.focus, 0n, 'expected a focused control after an import')
     f = win.step(80, EV.key, 0, HOST_KEY.ArrowRight)
     assert.ok(/· 2 \/ /.test(visible(f)), `expected Right to turn the page after an import, got: ${visible(f)}`)
+
+    // On a narrow window each of these lies over the page and holds the keyboard. A file dropped
+    // on it opens a book, which has to be left with a clear page and the keyboard on it.
+    for (const overlay of ['Contents and marks', 'Reading settings', 'Companion']) {
+      const narrow = await openWindow(bytes, 390, 760, true)
+      let g = narrow.step(1)
+      const page = control(g, 'Page').id
+      assert.equal(g.focus, page)
+      g = press(narrow, 20, g, overlay)
+      assert.notEqual(g.focus, page, `expected ${overlay} to take the keyboard`)
+      assert.equal(narrow.importFile('long.txt', new TextEncoder().encode(`# A Long Book\n\n${long}`)), true)
+      g = narrow.step(40)
+      assert.ok(/· 1 \/ /.test(visible(g)), `expected page 1 of the import over ${overlay}, got: ${visible(g)}`)
+      for (const gone of ['Close contents', 'Close settings', 'Close companion']) {
+        assert.ok(!g.controls.some(c => c.name === gone), `expected ${overlay} to be closed by the import`)
+      }
+      assert.notEqual(g.focus, 0n, `expected a focused control after an import over ${overlay}`)
+      assert.equal(g.focus, page)
+      g = narrow.step(60, EV.key, 0, HOST_KEY.ArrowRight)
+      assert.ok(/· 2 \/ /.test(visible(g)), `expected Right to turn the page after an import over ${overlay}, got: ${visible(g)}`)
+      narrow.close()
+    }
     console.log('ok wasm keyboard focus without a click')
+
+    // A page confirmed with the pointer is the one that was there when it went down, also when
+    // the window grew before it came up. Points travel in sixteenths.
+    const held = await openWindow(bytes, 1100, 550, true)
+    let h = press(held, 20, held.step(1), 'Companion')
+    const [x, y, w, hgt] = control(h, 'Mark read to end of this page').rect
+    const at = [Math.round((x + w / 2) * 16), Math.round((y + hgt / 2) * 16)]
+    held.step(40, EV.down, 0, ...at)
+    held.step(60, EV.resize, 0, 1100 * 16, 910 * 16)
+    h = held.step(80, EV.up, 0, ...at)
+    assert.ok(visible(h).includes('Nothing confirmed yet'), `expected the resized page to stay unconfirmed, got: ${visible(h)}`)
+    assert.ok(visible(h).includes('Page layout changed'), `expected a notice, got: ${visible(h)}`)
+    held.step(100, EV.down, 0, ...at)
+    h = held.step(120, EV.up, 0, ...at)
+    assert.ok(visible(h).includes('Marked read to'), `expected a second press to confirm, got: ${visible(h)}`)
+    held.close()
+
+    // Wide letters of another script end inside the page. A browser cuts off a run that does not
+    // fit, and what it cuts off would still be confirmed.
+    const wide = await openWindow(bytes, 390, 760, true)
+    assert.equal(wide.importFile('wide.txt', new TextEncoder().encode('Ш'.repeat(28))), true)
+    const rows = wide.step(20).runs.filter(r => r.text.includes('Ш') && r.size === 19).map(r => r.text.length)
+    assert.equal(rows.reduce((sum, n) => sum + n, 0), 28)
+    assert.ok(rows.length > 1 && rows.every(n => n <= 18), `expected short lines, got: ${rows}`)
+    wide.close()
+    console.log('ok wasm confirms only what was seen')
 
     // The Enter the host forwards from a text field submits what was typed there.
     f = press(win, 100, f, 'Companion')
