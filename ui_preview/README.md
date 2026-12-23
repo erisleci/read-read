@@ -34,6 +34,21 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
 
 These are the functions `ui.app.run` takes, so a desktop app needs no changes once its UI has its own package. An `on` that takes `move cmds` and returns it also works.
 
+The app can also have any of these. The CLI finds them by name and connects them:
+
+```blood
+// Gives the message that focuses the first control, or `.None`. Asked before every frame.
+pub fn take_focus_msg(mut s: State) -> Option<Msg>
+// Releases what `State.default()` reserved and no destructor frees, when the preview closes.
+pub fn drop_state(mut s: State)
+// Opens a file picked or dropped in the browser. `false` when it can't be read.
+pub fn import_file_bytes(mut s: State, name: [u8], data: [u8]) -> bool
+// Whether the app has asked for the browser's file picker since the last call.
+pub fn take_file_picker_request(mut s: State) -> bool
+```
+
+Without `take_focus_msg`, no control has the keyboard until the first click or Tab.
+
 If your names differ, pass them in full:
 
 ```sh
@@ -89,4 +104,4 @@ node ui_preview/tests/host_test.mjs /tmp/preview
 Two of them are changed. Carry these over when you copy newer files:
 
 - `render.js`: `paintRun` draws the lines `text.js` lays out. The original squeezed long text to fit and put wrapped paragraphs on one line. `readRuns` also reads the `RUN_TRIM_CAP` flag.
-- `host.js`: `start` takes `wasmUrl`, `data-autostart="false"` stops it from starting by itself, and the stats line counts what isn't drawn.
+- `host.js`: `start` takes `wasmUrl`, `data-autostart="false"` stops it from starting by itself, and the stats line counts what isn't drawn. Arrow, Page, Home, End and Space keys reach the app as real keys. The original pressed a control named exactly `Next` or `Prev` instead; `legacyPageButtons: true` or `data-legacy-page-buttons="true"` on the surface brings that back. Enter in a text field reaches the app too, except with a modifier or while an input method is composing.

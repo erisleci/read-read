@@ -90,7 +90,9 @@ pub enum Msg {
     GoToFailed
 
     // Confirming.
-    MarkPage { start: core.ReadingPos, end: core.ReadingPos }
+    /// Confirms the page from `start` to `end` as it was drawn: in that book, with that
+    /// horizon and from the layout `layout_sig` names. `0` is a page that was never drawn.
+    MarkPage { book_id: str, start: core.ReadingPos, end: core.ReadingPos, expected_horizon: core.ReadingPos, layout_sig: u64 }
     ConfirmSkipped
     CancelCatchUp
     CatchUpGoToHorizon
@@ -117,7 +119,8 @@ pub enum Msg {
 
     // Bookmarks.
     AddBookmark { pos: core.ReadingPos, excerpt: str }
-    RemoveBookmark { pos: core.ReadingPos }
+    /// Removes the bookmark stored as `id`, or every bookmark at `pos` when `id` is `0`.
+    RemoveBookmark { pos: core.ReadingPos, id: i64 = 0i64 }
 
     // The companion.
     AskSelection { composer: ui.Id }
@@ -147,6 +150,9 @@ pub struct Exchange {
     chapter: u32 = 0u32
     para: u32 = 0u32
     selection: str = ""
+    /// How far reading was confirmed when this was asked. Both sides of the exchange may
+    /// draw on anything up to here, so it only shows while the horizon reaches this far.
+    required_horizon: core.ReadingPos = core.ReadingPos {}
 }
 
 /// A saved place. `id` is the host's row id, or `0` until the host has stored it.
@@ -154,6 +160,13 @@ pub struct Bookmark {
     id: i64 = 0i64
     pos: core.ReadingPos
     excerpt: str
+}
+
+/// A stored bookmark the host still has to delete, and the book it belongs to.
+@derive(Eq)
+pub struct PendingBookmarkRemoval {
+    book_id: str
+    id: i64
 }
 
 pub struct LibraryEntry {
@@ -174,17 +187,19 @@ pub struct LibraryEntry {
     loaded_book: Option<core.Book> = Option.None
 }
 
-/// A page whose confirmation waits because text before it was jumped over.
+/// A page to confirm, exactly as `Msg.MarkPage` names it. It waits here while the reader is
+/// asked about the text before it that was jumped over.
 pub struct CatchUp {
     book_id: str
-    from: core.ReadingPos
+    start: core.ReadingPos
     end: core.ReadingPos
+    expected_horizon: core.ReadingPos
+    layout_sig: u64
 }
 
-/// The state a confirmation replaced, kept while its toast offers Undo.
+/// The horizon a confirmation replaced, kept while its toast offers Undo.
 pub struct UndoConfirm {
     horizon: core.ReadingHorizon
-    farthest: core.ReadingPos
     /// The toast this belongs to, so an older timer cannot take a newer one down.
     token: u64
 }
@@ -213,7 +228,8 @@ pub struct State {
     current_pos: core.ReadingPos = core.ReadingPos {}
     /// Keeps a selected passage in view while text reflows, without saving a new position.
     display_anchor: Option<core.ReadingPos> = Option.None
-    /// The end of what was reached by turning pages from the horizon or the opening position.
+    /// The end of what was reached by turning pages on from the horizon. Opening a book puts it
+    /// back at the horizon: the place a book opens at may itself have been jumped to.
     farthest_sequential_pos: core.ReadingPos = core.ReadingPos {}
     /// Positions left by jumping, most recent last.
     back: Vec<core.ReadingPos> = []
@@ -255,7 +271,7 @@ pub struct State {
     go_to_failed: bool = false
     bookmarks: Vec<Bookmark> = []
     /// Stored bookmarks the host still has to delete.
-    pending_remove_bookmark_ids: Vec<i64> = []
+    pending_remove_bookmarks: Vec<PendingBookmarkRemoval> = []
 
     input: str = ""
     history: Vec<Exchange> = []
@@ -270,6 +286,8 @@ pub struct State {
     desktop_mode: bool = false
     pending_open_picker: bool = false
     pending_load_book_id: Option<str> = Option.None
+    /// A book has just opened and nothing has given its page the keyboard yet.
+    focus_pending: bool = true
     dirty_seq: u64 = 0u64
     active_progress_dirty: bool = false
     persisted_history_count: u64 = 0u64
@@ -340,6 +358,16 @@ pub fn State.for_desktop() -> State {
     s.desktop_mode = true
     s
 }
+
+/// Frees the page layout cache, which nothing else owns. The app still works afterwards, but
+/// lays its pages out again on every frame.
+pub fn State.drop_cache(mut s: State) {
+    if s.layout_cache != 0u64 { let _freed = std.hot.try_box_drop<LayoutCache>(s.layout_cache) }
+    s.layout_cache = 0u64
+}
+
+/// Releases what `State.default` reserved, for a host that is done with the app.
+pub fn drop_state(mut s: State) { s.drop_cache() }
 
 /// Records that something the host persists has changed.
 pub fn State.touch(mut s: State) { s.dirty_seq = s.dirty_seq + 1u64 }
@@ -417,7 +445,7 @@ priv fn State.activate(
 ) {
     let clamped = clamp_pos(book, pos)
     s.reset_view()
-    s.farthest_sequential_pos = later(horizon.confirmed, clamped)
+    s.farthest_sequential_pos = horizon.confirmed
     s.book = book
     s.current_pos = clamped
     s.horizon = horizon
@@ -590,6 +618,7 @@ pub fn import_file_bytes(mut s: State, name: [u8], data: [u8]) -> bool {
         }
     }
     s.open_loaded_book(move book, fmt.as_str(), "", pos, move horizon, move history)
+    s.focus_pending = true
     true
 }
 
@@ -598,6 +627,14 @@ pub fn take_file_picker_request(mut s: State) -> bool {
     if !s.pending_open_picker { return false }
     s.pending_open_picker = false
     true
+}
+
+/// The message that gives the page the keyboard, once after the app starts or a file is
+/// imported. A host that opened the book itself has no message of its own to do it with.
+pub fn take_focus_msg(mut s: State) -> Option<Msg> {
+    if !s.focus_pending || s.screen != Screen.Reader { return .None }
+    s.focus_pending = false
+    .Some(.FocusReader)
 }
 
 /// "Ch. 2, ¶3" for a position, counting from one.

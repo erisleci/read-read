@@ -71,6 +71,13 @@ pub fn close<S: std.Storable, Msg: std.Storable>(handle: u64) -> bool {
     std.hot.try_box_drop<PreviewRuntime<S, Msg>>(handle)
 }
 
+/// `close` for an app whose state holds something no destructor frees. `drop_state` releases it.
+pub fn close_with<S: std.Storable, Msg: std.Storable>(handle: u64, drop_state: |mut S| -> () from { drop_state }) -> bool {
+    let .Some(r) = std.hot.try_box_into_inner<PreviewRuntime<S, Msg>>(handle) else { return false }
+    drop_state(mut r.state)
+    true
+}
+
 /// Steps one frame and writes its 32-word header. Returns `1` on success.
 pub fn step<S: std.Storable, Msg: std.Clone + std.Storable>(
     handle: u64,
@@ -85,6 +92,29 @@ pub fn step<S: std.Storable, Msg: std.Clone + std.Storable>(
 ) -> u32 {
     let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
     defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let h = r.step(now_ns, kind, mods, a, b, draw, on)
+    ui.web.write_header(h, mut header)
+}
+
+/// `step` for an app that has a control to start the keyboard on. `take_focus` gives the message
+/// that focuses it and is asked before every frame, so an app answers once per screen it opens.
+/// Without this nothing owns the keys until the first click or Tab.
+pub fn step_focused<S: std.Storable, Msg: std.Clone + std.Storable>(
+    handle: u64,
+    now_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    mut header: [u32],
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { on },
+    take_focus: |mut S| -> Option<Msg> from { take_focus },
+) -> u32 {
+    let .Some(r) = std.hot.try_box_take<PreviewRuntime<S, Msg>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<PreviewRuntime<S, Msg>>(handle, move r) }
+    let wanted = take_focus(mut r.state)
+    if move wanted is .Some(msg) { ui.dispatch_with(mut r.surface.win, mut r.state, move msg, draw, on) }
     let h = r.step(now_ns, kind, mods, a, b, draw, on)
     ui.web.write_header(h, mut header)
 }

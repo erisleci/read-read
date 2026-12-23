@@ -40,11 +40,34 @@ priv const SEMIBOLD_EM: f32 = 1.10
 /// Every advance of a monospaced face, as a fraction of its size.
 priv const MONO_EM: f32 = 0.60
 
+/// A full-width character without host metrics. The em is what these scripts are drawn to,
+/// plus slack because the face standing in for them is not ours to choose.
+priv const WIDE_EM: f32 = 1.05
+
+/// Any other character a face has to borrow, such as Cyrillic or Greek. It runs wide, so that
+/// a line of them ends inside the column rather than past it.
+priv const OTHER_EM: f32 = 0.65
+
+/// Characters drawn over the one before them, or not drawn at all.
+priv const ZERO_WIDTH: [(u32, u32); 10] = [
+    (0x0300u32, 0x036fu32), (0x1ab0u32, 0x1affu32), (0x1dc0u32, 0x1dffu32), (0x200bu32, 0x200fu32), (0x202au32, 0x202eu32),
+    (0x2060u32, 0x206fu32), (0x20d0u32, 0x20ffu32), (0xfe00u32, 0xfe0fu32), (0xfe20u32, 0xfe2fu32), (0xfeffu32, 0xfeffu32)
+]
+
+/// Hangul, kana, ideographs, full-width forms and emoji, which fill a whole em.
+priv const FULL_WIDTH: [(u32, u32); 12] = [
+    (0x1100u32, 0x115fu32), (0x2329u32, 0x232au32), (0x2e80u32, 0x303eu32), (0x3040u32, 0xa4cfu32), (0xac00u32, 0xd7a3u32), (0xf900u32, 0xfaffu32),
+    (0xfe10u32, 0xfe19u32), (0xfe30u32, 0xfe6fu32), (0xff00u32, 0xff60u32), (0xffe0u32, 0xffe6u32), (0x1f000u32, 0x1faffu32), (0x20000u32, 0x3fffdu32)
+]
+
 /// Glyph advances for one font. Summing them keeps the host's measure cache
 /// small and lets wrapping, highlights and hit testing share one pure measurer.
 pub struct Metrics {
     ascii: Vec<f32>
     punct: Vec<f32>
+    /// One ideograph, kana, hangul syllable or emoji.
+    wide: f32
+    /// Any character without an advance of its own.
     other: f32
 }
 
@@ -87,7 +110,24 @@ pub fn Metrics.of(mut v: ui.View<Msg>, font: ui.Font) -> Metrics {
         }
         punct.push(if w > 0.0 { w } else { em * table })
     }
-    Metrics { ascii, punct, other: size * MONO_EM }
+    let ideograph: f32 = if uniform { 0.0 } else { v.measure_text("漢", font) }
+    let borrowed: f32 = if uniform { 0.0 } else { v.measure_text("ж", font) }
+    Metrics { ascii, punct, wide: wide_advance(ideograph, size), other: std.num.max(borrowed, size * OTHER_EM) }
+}
+
+/// The advance of one ideograph, from what the host measured (0 when it does not measure).
+/// Anything much narrower than an em is the box a face shows for a glyph it lacks, and not the
+/// glyph another face will draw there.
+pub fn wide_advance(measured: f32, size: f32) -> f32 {
+    if measured >= size * 0.9 { measured } else { size * WIDE_EM }
+}
+
+priv fn in_ranges(c: u32, ranges: [(u32, u32)]) -> bool {
+    for r in ranges {
+        let (first, last) = r
+        if c >= first && c <= last { return true }
+    }
+    false
 }
 
 /// The unaccented letter a Latin-1 letter is drawn on, or `c` itself.
@@ -125,6 +165,8 @@ pub fn Metrics.char_width(m: Metrics, c: u32) -> f32 {
     for i in 0..PUNCT_CODES.len() {
         if PUNCT_CODES[i] == b { return m.punct[i] }
     }
+    if in_ranges(b, ZERO_WIDTH) { return 0.0 }
+    if in_ranges(b, FULL_WIDTH) { return m.wide }
     m.other
 }
 
@@ -135,14 +177,17 @@ pub fn Metrics.width(m: Metrics, text: str) -> f32 {
 }
 
 /// Tells one font's metrics from another's, so cached line breaks are only
-/// reused while the glyph widths they were made with still hold.
+/// reused while the glyph widths they were made with still hold. Every advance
+/// counts: two faces can agree on a handful of letters and break lines elsewhere.
 pub fn Metrics.fingerprint(m: Metrics) -> u64 {
-    let hash: u64 = 14695981039346656037u64
-    for w in [m.char_width(32u32), m.char_width(105u32), m.char_width(110u32), m.char_width(87u32), m.char_width(8212u32), m.other] {
-        hash = mix(hash, std.f32.to_bits(w).to_u64())
-    }
-    hash
+    let hash = FNV_START
+    for w in m.ascii { hash = mix(hash, std.f32.to_bits(w).to_u64()) }
+    for w in m.punct { hash = mix(hash, std.f32.to_bits(w).to_u64()) }
+    hash = mix(hash, std.f32.to_bits(m.wide).to_u64())
+    mix(hash, std.f32.to_bits(m.other).to_u64())
 }
+
+priv const FNV_START: u64 = 14695981039346656037u64
 
 /// One FNV-1a round over a whole word.
 priv fn mix(hash: u64, word: u64) -> u64 { (hash ^ word).wrapping_mul(1099511628211u64) }

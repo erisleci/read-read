@@ -204,6 +204,10 @@ const clampI32 = v => v > 0x7fffffff ? 0x7fffffff : v < -0x80000000 ? -0x8000000
 const isInputElement = node => !!node && (typeof HTMLInputElement !== 'undefined' ? node instanceof HTMLInputElement : node.tagName === 'INPUT')
 const isEditableTarget = node => isInputElement(node) || (!!node && (node.tagName === 'TEXTAREA' || !!node.isContentEditable))
 const isTextTarget = node => isEditableTarget(node) || (!!node && node.tagName === 'SELECT')
+// Enter that submits a text field, not one that ends an IME composition. Safari reports the
+// latter with `isComposing` already false, but still with the IME's key code.
+const isSubmitKey = e => e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey
+  && !e.isComposing && e.keyCode !== 229 && !e.target?.isComposing?.()
 const INTERACTIVE_SELECTOR = 'a,button,summary,details,input,textarea,select,[contenteditable]:not([contenteditable="false"]),[tabindex]:not([tabindex="-1"])'
 const INTERACTIVE_TAGS = new Set(['A', 'BUTTON', 'SUMMARY', 'DETAILS', 'INPUT', 'TEXTAREA', 'SELECT'])
 const isInteractiveOutside = node => {
@@ -340,7 +344,7 @@ export const keyCode = key => {
 }
 
 // Keys consumed directly by the `#access`/`#access-overlay` container before bubbling to `window`.
-// Arrow/Page/Home/End bubble to `window` so legacy `Next`/`Prev` fallback and `dispatchScroll`
+// Arrow/Page/Home/End bubble to `window` so `legacyPageButtons` and `dispatchScroll`
 // run first, and unconsumed navigation keys still forward via `ev.key`.
 const accessKeyCode = key => key === 'Enter' ? HOST_KEY.Enter
   : key === 'Escape' ? HOST_KEY.Escape
@@ -358,11 +362,15 @@ function hasFocusedTextField(frame) {
   return false
 }
 
+// `legacyPageButtons` presses an enabled control named exactly `Next` or `Prev` for a paging key.
+// It is off by default: any control, such as a chapter called "Next", can carry such a name, and
+// an app that handles the keys itself would never see them.
 export function createWindowKeyHandler({
   surface,
   access,
   accessOverlay,
   captureScroll = false,
+  legacyPageButtons = false,
   isAlive = () => true,
   getLastInputWasPointer = () => false,
   setLastInputWasPointer = () => {},
@@ -405,6 +413,11 @@ export function createWindowKeyHandler({
       }
     }
     if (e.defaultPrevented || !noMod || e.isComposing) return
+    if (isSubmitKey(e) && isEditableTarget(e.target) && inAccess(e.target)) {
+      e.preventDefault()
+      if (!e.repeat) send(ev.key, 0, HOST_KEY.Enter)
+      return
+    }
     if (textActive) { syncKeyMode(); return }
     const lastFrame = getLastFrame()
     if (hasFocusedTextField(lastFrame) && e.key !== 'Escape') { syncKeyMode(); return }
@@ -420,9 +433,9 @@ export function createWindowKeyHandler({
       && (targetIn || !isInteractiveOutside(e.target))
       && (!active || activeIn || !isInteractiveOutside(active))
 
-    const isPageKey = e.key === 'ArrowRight' || e.key === 'ArrowLeft'
+    const isPageKey = legacyPageButtons && (e.key === 'ArrowRight' || e.key === 'ArrowLeft'
       || e.key === 'PageDown' || e.key === 'PageUp'
-      || (e.key === ' ' && !isInteractiveOutside(e.target) && !inAccess(e.target))
+      || (e.key === ' ' && !isInteractiveOutside(e.target) && !inAccess(e.target)))
     if (isPageKey && lastFrame?.controls && (!e.shiftKey || e.key === ' ')) {
       const forward = e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)
       const wantName = forward ? 'Next' : 'Prev'
@@ -707,6 +720,13 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         setClass('pointer-focus', false)
         if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, 27)
         else if (wasPointer) send(ev.key, 0, 0)
+        return
+      }
+      // A single-line field leaves Enter to the app. Every other key stays with the browser.
+      if (isSubmitKey(e) && isEditableTarget(e.target) && inAccess(e.target)) {
+        e.preventDefault()
+        setClass('pointer-focus', false)
+        if (!e.repeat) send(ev.key, 0, HOST_KEY.Enter)
         return
       }
       if (e.key === 'Tab') {
@@ -1003,6 +1023,8 @@ export async function start(opts = {}) {
   }
   const captureScroll = opts?.captureScroll !== undefined
     ? !!opts.captureScroll : surface.dataset.captureScroll === 'true'
+  const legacyPageButtons = opts?.legacyPageButtons !== undefined
+    ? !!opts.legacyPageButtons : surface.dataset.legacyPageButtons === 'true'
   const onFilePickerRequest = typeof opts?.onFilePickerRequest === 'function'
     ? opts.onFilePickerRequest : null
   const fixedHeight = surface.dataset.height && surface.dataset.height !== 'auto'
@@ -1361,6 +1383,7 @@ export async function start(opts = {}) {
       access,
       accessOverlay,
       captureScroll,
+      legacyPageButtons,
       isAlive: () => !tornDown && !ui.dead,
       getLastInputWasPointer: () => lastInputWasPointer,
       setLastInputWasPointer: v => { lastInputWasPointer = v },
@@ -1398,6 +1421,10 @@ export async function start(opts = {}) {
     teardown.importFile = (name, bytes) => {
       if (tornDown || ui.dead || !ui.hasFileImport) return false
       const ok = ui.importFile(name, bytes)
+      // The file was picked with a control outside the surface, which would keep the keys.
+      if (ok && !access.contains(document.activeElement) && !accessOverlay.contains(document.activeElement)) {
+        surface.focus?.({ preventScroll: true })
+      }
       send(0)
       return ok
     }

@@ -147,6 +147,81 @@ test "views past the initial reservation grow, and full planes copy" {
     assert ui_preview.close<Counter, Msg>(h)
 }
 
+/// Like `Counter`, but it knows where the keyboard starts and owns something to give back.
+@derive(Copy)
+struct Focused { count: u64 = 0u64, wants_focus: bool = true, open: bool = true, owned: u64 = 0u64 }
+
+@derive(Copy, Eq)
+enum FocusMsg { Focus, Press }
+
+priv fn focused_draw(s: Focused, mut v: ui.View<FocusMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.label("count ${s.count}")
+        if s.open {
+            v.button("first", "First", FocusMsg.Focus)
+            v.button("page", "Page", FocusMsg.Focus)
+            v.on_key(.Right, ui.Mods {}, FocusMsg.Press)
+        }
+    }
+}
+
+priv fn focused_on(mut s: Focused, move msg: FocusMsg, move cmds: ui.Cmds<FocusMsg>) -> ui.Cmds<FocusMsg> {
+    match msg {
+        FocusMsg.Focus => cmds.focus(ui.key("root").child("page"))
+        FocusMsg.Press => s.count += 1u64
+    }
+    cmds
+}
+
+priv fn focused_poll(mut s: Focused) -> Option<FocusMsg> {
+    if !s.wants_focus { return .None }
+    s.wants_focus = false
+    .Some(.Focus)
+}
+
+priv fn focused_step(h: u64, now: u64, kind: u32, a: i32, mut words: [u32]) -> u32 {
+    ui_preview.step_focused<Focused, FocusMsg>(h, now, kind, 0u32, a, 0, mut words, focused_draw, focused_on, focused_poll)
+}
+
+priv fn focused_text(h: u64, words: [u32]) -> str fails { std.Malformed } {
+    let buf: Vec<u8> = Vec.filled(words[10u64].to_u64(), 0u8)
+    assert ui_preview.read_text<Focused, FocusMsg>(h, mut buf) == words[10u64]
+    std.text.from_utf8_slice(buf)?
+}
+
+test "an app that names its first control owns the keyboard from the first frame" {
+    let h = ui_preview.open<Focused, FocusMsg>(Focused {}, 320.0, 240.0, true)
+    let words: [u32; 32] = [0u32; 32]
+    assert focused_step(h, 1000u64, 0u32, 0, mut words) == 1u32
+    let focus = ui.key("root").child("page").bits
+    let r = std.hot.try_box_take<ui_preview.PreviewRuntime<Focused, FocusMsg>>(h)
+    let .Some(runtime) = move r else {
+        assert false
+        return
+    }
+    assert runtime.surface.win.focused().bits == focus && !runtime.state.wants_focus
+    std.hot.box_put<ui_preview.PreviewRuntime<Focused, FocusMsg>>(h, move runtime)
+    assert focused_step(h, 2000u64, ui.engine.EV_KEY, ui.engine.HOST_KEY_RIGHT, mut words) == 1u32
+    assert focused_text(h, words)?.contains("count 1")
+    assert ui_preview.step_focused<Focused, FocusMsg>(0u64, 1u64, 0u32, 0u32, 0, 0, mut words, focused_draw, focused_on, focused_poll) == 0u32
+    assert ui_preview.close<Focused, FocusMsg>(h)
+}
+
+priv fn focused_drop(mut s: Focused) {
+    assert std.hot.try_box_drop<Counter>(s.owned)
+    s.owned = 0u64
+}
+
+test "close_with releases what the state owns, once" {
+    let owned = std.hot.box_new<Counter>(Counter { count: 3u64 })
+    let h = ui_preview.open<Focused, FocusMsg>(Focused { owned }, 320.0, 240.0, true)
+    assert ui_preview.close_with<Focused, FocusMsg>(h, focused_drop)
+    assert std.hot.try_box_take<Counter>(owned).is_none()
+    // The handle is gone, so nothing is released twice.
+    assert !ui_preview.close_with<Focused, FocusMsg>(h, focused_drop)
+    assert !ui_preview.close<Focused, FocusMsg>(h) && !ui_preview.close_with<Focused, FocusMsg>(0u64, focused_drop)
+}
+
 test "null handles, short headers and unknown fields are refused" {
     let words: [u32; 32] = [0u32; 32]
     let bytes: [u8; 4] = [0u8; 4]

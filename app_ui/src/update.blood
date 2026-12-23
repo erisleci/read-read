@@ -44,7 +44,7 @@ pub fn skipped_before(s: State, start: core.ReadingPos) -> bool {
 priv fn commit_horizon(mut s: State, end: core.ReadingPos, mut cmds: ui.Cmds<Msg>) {
     let token = next_token(mut s)
     let before = s.horizon.clone()
-    s.undo = .Some(UndoConfirm { horizon: move before, farthest: s.farthest_sequential_pos, token })
+    s.undo = .Some(UndoConfirm { horizon: move before, token })
     s.horizon = core.ReadingHorizon.at(s.book, end)
     s.farthest_sequential_pos = later(s.farthest_sequential_pos, s.horizon.confirmed)
     s.catch_up = .None
@@ -52,18 +52,55 @@ priv fn commit_horizon(mut s: State, end: core.ReadingPos, mut cmds: ui.Cmds<Msg
     cmds.after(std.time.seconds(UNDO_SECONDS), .DismissToast { token })
 }
 
-/// Confirms the page from `start` to `end`, asking first if that would also confirm text
-/// that was jumped over.
-priv fn mark_page(mut s: State, start: core.ReadingPos, end: core.ReadingPos, mut cmds: ui.Cmds<Msg>) {
-    if clamp_pos(s.book, end) != end || !s.horizon.confirmed.is_before(end) { return }
-    if skipped_before(s, start) {
+/// Whether `c` still is what the reader is looking at: this book, this horizon and the page
+/// last drawn. A window can be resized between seeing a page and confirming it, and the old
+/// page may end further on than the new one shows.
+priv fn still_shown(mut s: State, c: CatchUp) -> bool {
+    if c.book_id != s.book.id || c.expected_horizon != s.horizon.confirmed { return false }
+    let page = drawn_page(s.layout_cache)
+    if !page.valid { return true }
+    if page.book_id == c.book_id && page.layout_sig == c.layout_sig && page.page_start == c.start && page.page_end == c.end { return true }
+    s.catch_up = .None
+    s.set_notice("Page layout changed; please confirm again.")
+    false
+}
+
+/// Confirms the page `c` names, asking first if that would also confirm text that was
+/// jumped over.
+priv fn mark_page(mut s: State, move c: CatchUp, mut cmds: ui.Cmds<Msg>) {
+    if !still_shown(mut s, c) { return }
+    if clamp_pos(s.book, c.end) != c.end || !s.horizon.confirmed.is_before(c.end) { return }
+    if skipped_before(s, c.start) {
         s.settings_open = false
-        s.catch_up = .Some(CatchUp { book_id: s.book.id.clone(), from: s.horizon.confirmed, end })
+        s.catch_up = .Some(c)
         cmds.focus(catch_up_id("mark_all"))
         return
     }
-    commit_horizon(mut s, end, mut cmds)
+    commit_horizon(mut s, c.end, mut cmds)
     // The control that was pressed is gone now, so the page takes the keyboard back.
+    cmds.focus(page_id())
+}
+
+/// Confirms the page the reader was asked about, if it is still the page on screen.
+priv fn confirm_skipped(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(pending) = s.catch_up else { return }
+    let c = pending.clone()
+    s.catch_up = .None
+    cmds.focus(page_id())
+    if still_shown(mut s, c) && s.horizon.confirmed.is_before(c.end) { commit_horizon(mut s, c.end, mut cmds) }
+}
+
+/// Takes the last confirmation back, along with everything that was reached because of it.
+priv fn undo_confirm(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(u) = s.undo else { return }
+    let horizon = u.horizon.clone()
+    s.undo = .None
+    if horizon.book_id == s.book.id {
+        s.catch_up = .None
+        s.farthest_sequential_pos = horizon.confirmed
+        s.horizon = horizon
+        s.touch_progress()
+    }
     cmds.focus(page_id())
 }
 
@@ -76,10 +113,15 @@ priv fn word_at(s: State, para: u32, at: u64) -> Option<core.TextSelection> {
     .Some(core.TextSelection { chapter, para, start, end })
 }
 
+/// Selects `sel` and keeps it in view. A word can begin on the page before this one, and then
+/// this page stays: selecting something never turns the page.
 priv fn select(mut s: State, sel: core.TextSelection) {
     if sel.end <= sel.start { return }
     s.selection = .Some(sel)
-    s.display_anchor = .Some(core.ReadingPos { chapter: sel.chapter, para: sel.para, byte_offset: sel.start })
+    let page = drawn_page(s.layout_cache)
+    let start = core.ReadingPos { chapter: sel.chapter, para: sel.para, byte_offset: sel.start }
+    let top = if page.valid && page.book_id == s.book.id && page.chapter == sel.chapter { page.page_start } else { shown_pos(s) }
+    s.display_anchor = .Some(if top.chapter == sel.chapter { later(top, start) } else { start })
 }
 
 /// Drops the selection but leaves the page where the reader is looking.
@@ -109,40 +151,52 @@ priv fn start_selection(mut s: State, word: core.TextSelection) {
 priv fn adjust_selection(mut s: State, forward: bool, from: core.ReadingPos) {
     let .Some(sel) = s.selection else {
         let .Some(text) = paragraph_text(s.book, from.chapter, from.para) else { return }
-        let at = from.byte_offset
-        while at < text.len() {
-            if word_at(s, from.para, at) is .Some(w) {
-                if w.end > w.start {
-                    start_selection(mut s, w)
-                    return
-                }
-            }
-            at = core.next_boundary(text, at)
+        if next_word(text, from.byte_offset) is .Some(word) {
+            let (start, end) = word
+            start_selection(mut s, core.TextSelection { chapter: from.chapter, para: from.para, start, end })
         }
         return
     }
     let .Some(text) = paragraph_text(s.book, sel.chapter, sel.para) else { return }
     if forward {
-        let at = sel.end
-        while at < text.len() {
-            at = core.next_boundary(text, at)
-            let (start, end) = core.word_bounds_at(text, at)
-            if start >= sel.end && end > start {
-                select(mut s, core.TextSelection { end, ..sel })
-                return
-            }
-        }
-        return
+        let .Some(word) = next_word(text, sel.end) else { return }
+        let (_, end) = word
+        select(mut s, core.TextSelection { end, ..sel })
+    } else if end_without_last_word(text, sel.start, sel.end) is .Some(end) {
+        select(mut s, core.TextSelection { end, ..sel })
     }
-    let at = sel.end
-    while at > sel.start {
-        at = text.floor_char_boundary(at - 1u64)
-        let (start, end) = core.word_bounds_at(text, at)
-        if end < sel.end && end > start && start >= sel.start {
-            select(mut s, core.TextSelection { end, ..sel })
-            return
-        }
+}
+
+/// Whether `core.word_bounds_at` counts `c` as part of a word wherever it stands.
+priv fn is_word_char(c: u32) -> bool {
+    if c < 128u32 { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+    // Latin-1 punctuation and the general punctuation block are not letters.
+    c >= 192u32 && !(c >= 8192u32 && c <= 8303u32)
+}
+
+/// The bounds of the word at `from`, or of the first one after it. Text without spaces is one
+/// word however long it runs, so its bounds are looked up once and not for every character.
+priv fn next_word(text: str, from: u64) -> Option<(u64, u64)> {
+    let at = text.floor_char_boundary(std.num.min(from, text.len()))
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        if is_word_char(d.c) { return .Some(core.word_bounds_at(text, at)) }
+        at += d.len
     }
+    .None
+}
+
+/// Where `text[start..end]` ends once its last word is dropped, or `.None` if that leaves
+/// nothing.
+priv fn end_without_last_word(text: str, start: u64, end: u64) -> Option<u64> {
+    if end <= start { return .None }
+    let (at, _) = core.word_bounds_at(text, text.floor_char_boundary(end - 1u64))
+    while at > start {
+        let before = text.floor_char_boundary(at - 1u64)
+        if is_word_char(std.text.decode_char(text, before).c) { return .Some(at) }
+        at = before
+    }
+    .None
 }
 
 priv fn paragraph_text(book: core.Book, chapter: u32, para: u32) -> Option<str> {
@@ -225,13 +279,15 @@ priv fn mock_reply(s: State) -> str {
 }
 
 /// Sends `question` with only confirmed text behind it. The place kept with the exchange is
-/// never past the horizon either.
+/// never past the horizon either. What was confirmed has now been used, so it can no longer
+/// be taken back.
 priv fn ask(mut s: State, move question: str) {
+    s.undo = .None
     let answer = mock_reply(s)
     let at = s.horizon.confirmed
     if safe_selection(s) is .Some(sel) { at = core.ReadingPos { chapter: sel.chapter, para: sel.para } }
     let selection = safe_selection_label(s)
-    s.history.push(Exchange { question, answer, chapter: at.chapter, para: at.para, selection })
+    s.history.push(Exchange { question, answer, chapter: at.chapter, para: at.para, selection, required_horizon: s.horizon.confirmed })
     open_companion(mut s)
     s.touch()
 }
@@ -291,14 +347,19 @@ priv fn add_bookmark(mut s: State, pos: core.ReadingPos, move excerpt: str) {
     s.touch()
 }
 
-priv fn remove_bookmark(mut s: State, pos: core.ReadingPos) {
+/// Removes the bookmark stored as `id`, or every one at `pos` when `id` is `0`. Each stored row
+/// that goes is queued for the host, because two rows can hold the same place.
+priv fn remove_bookmark(mut s: State, pos: core.ReadingPos, id: i64) {
+    let kept: Vec<Bookmark> = []
     for b in s.bookmarks {
-        if b.pos == pos && b.id != 0i64 {
-            s.pending_remove_bookmark_ids.push(b.id)
-            break
+        if b.pos != pos || (id > 0i64 && b.id != id) {
+            kept.push(b.clone())
+        } else if b.id > 0i64 {
+            s.pending_remove_bookmarks.push(PendingBookmarkRemoval { book_id: s.book.id.clone(), id: b.id })
         }
     }
-    s.bookmarks.retain(|b: Bookmark| -> bool { b.pos != pos })
+    if kept.len() == s.bookmarks.len() { return }
+    s.bookmarks = kept
     s.touch()
 }
 
@@ -414,6 +475,8 @@ priv fn on_page(mut s: State, event: PageEvent, mut cmds: ui.Cmds<Msg>) {
 }
 
 priv fn apply_setting(mut s: State, setting: Setting) {
+    // Anything but the colors cuts the pages anew, so a page waiting for an answer is gone.
+    if !(setting is .Theme { .. }) { s.catch_up = .None }
     match setting {
         .Theme { theme } => s.theme = theme
         .Family { family } => s.font_family = family
@@ -473,14 +536,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .GoToFailed => s.go_to_failed = true
 
-        .MarkPage { start, end } => mark_page(mut s, start, end, mut cmds)
-        .ConfirmSkipped => if s.catch_up is .Some(c) {
-            let end = c.end
-            let same_book = c.book_id == s.book.id
-            s.catch_up = .None
-            if same_book && s.horizon.confirmed.is_before(end) { commit_horizon(mut s, end, mut cmds) }
-            cmds.focus(page_id())
+        .MarkPage { book_id, start, end, expected_horizon, layout_sig } => {
+            mark_page(mut s, CatchUp { book_id, start, end, expected_horizon, layout_sig }, mut cmds)
         }
+        .ConfirmSkipped => confirm_skipped(mut s, mut cmds)
         .CancelCatchUp => {
             s.catch_up = .None
             cmds.focus(page_id())
@@ -495,17 +554,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if close_sheet { close_sheets(mut s) }
             cmds.focus(page_id())
         }
-        .UndoConfirm => if s.undo is .Some(u) {
-            let horizon = u.horizon.clone()
-            let farthest = u.farthest
-            s.undo = .None
-            if horizon.book_id == s.book.id {
-                s.horizon = horizon
-                s.farthest_sequential_pos = farthest
-                s.touch_progress()
-            }
-            cmds.focus(page_id())
-        }
+        .UndoConfirm => undo_confirm(mut s, mut cmds)
         .DismissToast { token } => if s.undo is .Some(u) {
             if u.token == token { s.undo = .None }
         }
@@ -518,9 +567,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .DismissTop { sheet } => dismiss_top(mut s, sheet, mut cmds)
 
         .AddBookmark { pos, excerpt } => add_bookmark(mut s, pos, move excerpt)
-        .RemoveBookmark { pos } => remove_bookmark(mut s, pos)
+        .RemoveBookmark { pos, id } => remove_bookmark(mut s, pos, id)
 
         .AskSelection { composer } => {
+            s.undo = .None
             open_companion(mut s)
             cmds.focus(composer)
         }

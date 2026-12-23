@@ -488,8 +488,11 @@ FROM bookmarks WHERE book_id = ? ORDER BY chapter ASC, para ASC, byte_offset ASC
     let bookmarks = Vec.new<BookmarkRecord>()
     for r in rows.rows {
         let row = r.vals.view_of()
+        let id = col_i64(row, 0, "id")?
+        // SQLite numbers rows from one. A caller takes `0` for a bookmark that has no row yet.
+        if id <= 0i64 { fail corrupt("id", "is not positive") }
         bookmarks.push(BookmarkRecord {
-            id: col_i64(row, 0, "id")?
+            id
             book_id: col_text(row, 1, "book_id")?
             chapter: col_u32(row, 2, "chapter")?
             para: col_u32(row, 3, "para")?

@@ -3,6 +3,13 @@ namespace app_ui
 /// Most entries listed for one filter.
 pub const TOC_MATCHES_MAX: u64 = 200u64
 
+/// Most lines of the contents tree drawn at once. A book can bring tens of thousands.
+pub const MAX_VISIBLE_TOC_ROWS: u64 = 250u64
+
+/// Below this window height the sheet scrolls as a whole under its top bar. Its tools alone
+/// would leave the list no room.
+priv const SHORT_NAV_H: f32 = 460.0
+
 @derive(Copy, Eq)
 pub enum TocStatus {
     /// Everything in the entry is confirmed.
@@ -28,10 +35,18 @@ pub struct TocRow {
 }
 
 pub struct TocRows {
+    /// At most `MAX_VISIBLE_TOC_ROWS` lines, around the entry on screen.
     rows: Vec<TocRow>
+    /// How many lines the tree has before that limit, and how many of them come before `rows`.
+    total: u64
+    skipped: u64
     /// The filter matched more entries than are listed.
     truncated: bool
 }
+
+/// A line of the tree before anything about it is looked up.
+@derive(Copy)
+priv struct TocLine { entry: u32, has_children: bool, open: bool }
 
 priv fn entry_start(e: core.TocEntry) -> core.ReadingPos { core.ReadingPos { chapter: e.chapter, para: e.para } }
 
@@ -58,12 +73,10 @@ priv fn toc_status(book: core.Book, horizon: core.ReadingHorizon, e: core.TocEnt
     if core.unread_between(book, at, entry_end(e)) { .Horizon } else { .Read }
 }
 
-/// The lines of the contents tree for the current filter, folds and position. `page_end` is
-/// the end of the page on screen: nothing up to there counts as ahead of the reader.
-pub fn toc_rows(s: State, toc: [core.TocEntry], page_end: core.ReadingPos) -> TocRows {
-    let out = TocRows { rows: [], truncated: false }
+/// The lines of the contents tree for the current filter, folds and position.
+pub fn toc_rows(s: State, toc: [core.TocEntry]) -> TocRows {
+    let truncated = false
     let active = active_entry(toc, shown_pos(s))
-    let reached = later(s.horizon.confirmed, page_end)
     let needle = fold_case(s.toc_filter.trim())
 
     // With a filter, keep the matches and everything above them.
@@ -72,9 +85,9 @@ pub fn toc_rows(s: State, toc: [core.TocEntry], page_end: core.ReadingPos) -> To
     if !needle.is_empty() {
         let count: u64 = 0u64
         for i in 0..toc.len() {
-            let hit = !is_masked(s, toc[i], reached) && matches_folded(toc[i].title, needle)
+            let hit = !is_masked(toc[i], s) && matches_folded(toc[i].title, needle)
             if hit && count >= TOC_MATCHES_MAX {
-                out.truncated = true
+                truncated = true
                 hit = false
             }
             if hit { count += 1u64 }
@@ -89,6 +102,9 @@ pub fn toc_rows(s: State, toc: [core.TocEntry], page_end: core.ReadingPos) -> To
         }
     }
 
+    let lines: Vec<TocLine> = []
+    // The line of the entry on screen, or of the closed one it is folded into.
+    let focus: u64 = 0u64
     let i: u64 = 0u64
     while i < toc.len() {
         let e = toc[i]
@@ -101,28 +117,40 @@ pub fn toc_rows(s: State, toc: [core.TocEntry], page_end: core.ReadingPos) -> To
         }
         if !needle.is_empty() { open = has_children }
         if needle.is_empty() || kept[i] {
-            out.rows.push(TocRow {
-                entry: i.to_u32()
-                has_children
-                open
-                context_only: !needle.is_empty() && !matched[i]
-                masked: is_masked(s, e, reached)
-                active: active == .Some(i.to_u32())
-                status: toc_status(s.book, s.horizon, e)
-            })
+            if active is .Some(a) && i <= a.to_u64() { focus = lines.len() }
+            lines.push(TocLine { entry: i.to_u32(), has_children, open })
         }
         i = if has_children && !open { e.subtree_end.to_u64() } else { i + 1u64 }
     }
-    out
+
+    // Matches are read from the top, but the whole tree opens around the reader.
+    let total = lines.len()
+    let shown = std.num.min(total, MAX_VISIBLE_TOC_ROWS)
+    let half = MAX_VISIBLE_TOC_ROWS / 2u64
+    let skipped: u64 = if needle.is_empty() && focus > half { std.num.min(focus - half, total - shown) } else { 0u64 }
+    let rows = Vec.with_capacity<TocRow>(shown)
+    for line in lines[skipped..skipped + shown] {
+        let at = line.entry.to_u64()
+        rows.push(TocRow {
+            entry: line.entry
+            has_children: line.has_children
+            open: line.open
+            context_only: !needle.is_empty() && !matched[at]
+            masked: is_masked(toc[at], s)
+            active: active == .Some(line.entry)
+            status: toc_status(s.book, s.horizon, toc[at])
+        })
+    }
+    TocRows { rows, total, skipped, truncated }
 }
 
-/// Whether "Hide titles ahead" withholds this entry's title. Part titles always show.
-priv fn is_masked(s: State, e: core.TocEntry, reached: core.ReadingPos) -> bool {
-    s.toc_mask_ahead && !(e.kind is .Part) && reached.is_before(entry_start(e))
-}
+/// Whether "Hide titles ahead" withholds this entry's title, wherever it would be named. Only
+/// confirmed reading counts: a page that is merely open may have been jumped to.
+pub fn is_masked(e: core.TocEntry, s: State) -> bool { s.toc_mask_ahead && s.horizon.confirmed.is_before(entry_start(e)) }
 
+/// The title to show, say and match for an entry.
 priv fn row_title(e: core.TocEntry, masked: bool) -> str {
-    if masked { return "Section (not reached)" }
+    if masked { return if e.kind is .Part { "Part (not reached)" } else { "Section (not reached)" } }
     if e.title.trim().is_empty() {
         let n = e.chapter.to_u64() + 1u64
         return "Chapter $n"
@@ -130,13 +158,13 @@ priv fn row_title(e: core.TocEntry, masked: bool) -> str {
     e.title.clone()
 }
 
-/// "Part I › Ch. 3 › Section" for the entry on screen.
-pub fn breadcrumb(toc: [core.TocEntry], active: Option<u32>) -> str {
+/// "Part I › Ch. 3 › Section" for the entry on screen, naming only what its row would.
+pub fn breadcrumb(s: State, toc: [core.TocEntry], active: Option<u32>) -> str {
     let .Some(leaf) = active else { return "" }
     let names: Vec<str> = []
     let i = leaf.to_u64()
     while i < toc.len() {
-        names.push(row_title(toc[i], false))
+        names.push(row_title(toc[i], is_masked(toc[i], s)))
         i = toc[i].parent.to_u64()
     }
     names.reverse()
@@ -200,9 +228,9 @@ priv fn page_excerpt(book: core.Book, page: PageSlice) -> str {
 
 pub fn nav_panel(s: State, mut v: ui.View<Msg>, l: ReaderLayout, pages: [PageSlice], index: u32, width: f32, um: UiMetrics, look: Look) {
     let sheet = l.nav is .Sheet
-    let inner = width - 24.0
+    let short = l.vh < SHORT_NAV_H
     v.col("nav", ui.Box { w: fixed(width), h: .Fill, style: look.panel }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, h: fixed(HEADER_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: fixed(if short { 44.0 } else { HEADER_H }), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
             v.stack("library", ui.Box { w: fixed(96.0), h: fixed(36.0) }) { mut v =>
                 v.button_box("hit", "Library", .Fill, .Fill, look.hit, .OpenLibrary { close_sheet: sheet })
                 v.text_box("label", "← Library", fixed(96.0), fixed(36.0), look.glyph_quiet)
@@ -211,27 +239,51 @@ pub fn nav_panel(s: State, mut v: ui.View<Msg>, l: ReaderLayout, pages: [PageSli
             v.spacer("gap", .Fill, fixed(1.0))
             icon_button(mut v, "close", "Close contents", "×", 36.0, 36.0, look.glyph, look, .SetNav { open: false, solo: l.solo })
         }
-        v.row("book", ui.Box { w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
-            cover(mut v, CoverFace { book_id: s.book.id.clone() }, 34.0, 48.0, look)
-            v.col("names", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                one_line(mut v, "title", s.book.title, inner - 46.0, 18.0, um.strong, look.label_strong)
-                one_line(mut v, "author", if s.book.author.is_empty() { "Unknown author" } else { s.book.author }, inner - 46.0, 16.0, um.meta, look.meta)
+        let body = NavBody { inner: width - 24.0, sheet, compact: l.compact, short }
+        if short {
+            v.scroll("nav_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("all", ui.Box { w: .Fill }) { mut v => nav_body(s, mut v, body, pages, index, um, look) }
             }
-        }
-        v.row("tabs", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
-            let tab_w = (inner - 6.0) * 0.5
-            tab_button(mut v, "contents", "Contents", tab_w, s.nav_tab is .Contents, look, .ChooseTab { tab: .Contents })
-            tab_button(mut v, "marks", "Marks", tab_w, s.nav_tab is .Marks, look, .ChooseTab { tab: .Marks })
-        }
-        rule(mut v, "rule", look)
-        if s.nav_tab is .Marks {
-            marks_tab(s, mut v, pages[index.to_u64()], sheet, inner, um, look)
-        } else if s.book.toc.is_empty() {
-            let flat = core.chapter_toc(s.book)
-            contents_tab(s, mut v, flat, pages, index, l, inner, um, look)
         } else {
-            contents_tab(s, mut v, s.book.toc, pages, index, l, inner, um, look)
+            nav_body(s, mut v, body, pages, index, um, look)
         }
+    }
+}
+
+/// How the panel below its top bar is laid out.
+@derive(Copy)
+priv struct NavBody {
+    /// The width between the side margins.
+    inner: f32
+    sheet: bool
+    /// Rows are tall enough for touch.
+    compact: bool
+    /// Everything scrolls together, so the lists have no scroll of their own.
+    short: bool
+}
+
+priv fn nav_body(s: State, mut v: ui.View<Msg>, b: NavBody, pages: [PageSlice], index: u32, um: UiMetrics, look: Look) {
+    let inner = b.inner
+    v.row("book", ui.Box { w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
+        cover(mut v, CoverFace { book_id: s.book.id.clone() }, 34.0, 48.0, look)
+        v.col("names", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            one_line(mut v, "title", s.book.title, inner - 46.0, 18.0, um.strong, look.label_strong)
+            one_line(mut v, "author", if s.book.author.is_empty() { "Unknown author" } else { s.book.author }, inner - 46.0, 16.0, um.meta, look.meta)
+        }
+    }
+    v.row("tabs", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+        let tab_w = (inner - 6.0) * 0.5
+        tab_button(mut v, "contents", "Contents", tab_w, s.nav_tab is .Contents, look, .ChooseTab { tab: .Contents })
+        tab_button(mut v, "marks", "Marks", tab_w, s.nav_tab is .Marks, look, .ChooseTab { tab: .Marks })
+    }
+    rule(mut v, "rule", look)
+    if s.nav_tab is .Marks {
+        marks_tab(s, mut v, b, pages[index.to_u64()], um, look)
+    } else if s.book.toc.is_empty() {
+        let flat = core.chapter_toc(s.book)
+        contents_tab(s, mut v, b, flat, pages, um, look)
+    } else {
+        contents_tab(s, mut v, b, s.book.toc, pages, um, look)
     }
 }
 
@@ -240,22 +292,11 @@ priv fn tab_button(mut v: ui.View<Msg>, key: str, label: str, w: f32, on: bool, 
     if on { v.describe(ui.SELECTED, "") }
 }
 
-priv fn contents_tab(
-    s: State,
-    mut v: ui.View<Msg>,
-    toc: Vec<core.TocEntry>,
-    pages: [PageSlice],
-    index: u32,
-    l: ReaderLayout,
-    inner: f32,
-    um: UiMetrics,
-    look: Look,
-) {
-    let sheet = l.nav is .Sheet
-    let page_end = pages[index.to_u64()].last_end_pos
-    let found = toc_rows(s, toc.view_of(), page_end)
+priv fn contents_tab(s: State, mut v: ui.View<Msg>, b: NavBody, toc: Vec<core.TocEntry>, pages: [PageSlice], um: UiMetrics, look: Look) {
+    let inner = b.inner
+    let found = toc_rows(s, toc.view_of())
     let active = active_entry(toc.view_of(), shown_pos(s))
-    v.col("contents", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    v.col("contents", ui.Box { w: .Fill, h: if b.short { .Hug } else { .Fill } }) { mut v =>
         v.col("tools", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
             v.stack("find", ui.Box { w: .Fill, h: fixed(36.0) }) { mut v =>
                 v.field("filter", "Filter contents", s.toc_filter, ui.FieldSpec { h: fixed(36.0), style: look.field }, |move value: str| -> Msg { .FilterChanged { value } })
@@ -263,7 +304,7 @@ priv fn contents_tab(
             }
             let target = parse_go_to(s, pages, s.go_to)
             v.row("go", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                let go: Msg = if target is .Some(to) { .Jump { to, close_sheet: sheet } } else { .GoToFailed }
+                let go: Msg = if target is .Some(to) { .Jump { to, close_sheet: b.sheet } } else { .GoToFailed }
                 v.stack("place", ui.Box { w: .Fill, h: fixed(36.0) }) { mut v =>
                     v.field("to", "Go to 4, 37% or ch 2", s.go_to, ui.FieldSpec { h: fixed(36.0), style: look.field }, |move value: str| -> Msg { .GoToChanged { value } })
                     v.on_key(.Enter, ui.Mods {}, go.clone())
@@ -282,32 +323,45 @@ priv fn contents_tab(
             }
             v.button_box("mask", if s.toc_mask_ahead { "✓ Hide titles ahead" } else { "Hide titles ahead" }, fixed(150.0), fixed(28.0), if s.toc_mask_ahead { look.button_on } else { look.button }, .ToggleMaskAhead)
             v.describe_switch(s.toc_mask_ahead)
-            let trail = breadcrumb(toc.view_of(), active)
+            let trail = breadcrumb(s, toc.view_of(), active)
             if !trail.is_empty() { one_line(mut v, "trail", trail, inner, 18.0, um.strong, look.accent) }
         }
         rule(mut v, "rule", look)
+        // A panel that scrolls as a whole leaves its list no scroll of its own.
+        if b.short {
+            v.col(s.book.id, ui.Box { w: .Fill }) { mut v => contents_list(s, mut v, b, toc, found, um, look) }
+            return
+        }
         v.col(s.book.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.scroll("contents_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                v.col("list", ui.Box { w: .Fill, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
-                    for row in found.rows { toc_row(s, mut v, toc[row.entry.to_u64()], row, l, inner + 8.0, um, look) }
-                }
-                if found.rows.is_empty() {
-                    v.col("none", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
-                        text_lines(mut v, "text", if s.toc_filter.trim().is_empty() { "This book has no chapters." } else { "No title matches." }, inner, 18.0, um.label, look.label)
-                    }
-                }
-                if found.truncated {
-                    v.col("more", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
-                        text_lines(mut v, "text", "Only the first $TOC_MATCHES_MAX matches are listed.", inner, 16.0, um.meta, look.meta)
-                    }
-                }
-            }
+            v.scroll("contents_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v => contents_list(s, mut v, b, toc, found, um, look) }
         }
     }
 }
 
-priv fn toc_row(s: State, mut v: ui.View<Msg>, e: core.TocEntry, row: TocRow, l: ReaderLayout, width: f32, um: UiMetrics, look: Look) {
-    let height: f32 = if l.compact { 44.0 } else { 34.0 }
+priv fn contents_list(s: State, mut v: ui.View<Msg>, b: NavBody, toc: Vec<core.TocEntry>, found: TocRows, um: UiMetrics, look: Look) {
+    let inner = b.inner
+    if found.skipped > 0u64 { list_note(mut v, "before", "${found.skipped} entries before these are not shown.", inner, um, look) }
+    v.col("list", ui.Box { w: .Fill, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+        for row in found.rows { toc_row(s, mut v, b, toc[row.entry.to_u64()], row, um, look) }
+    }
+    if found.rows.is_empty() {
+        v.col("none", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
+            text_lines(mut v, "text", if s.toc_filter.trim().is_empty() { "This book has no chapters." } else { "No title matches." }, inner, 18.0, um.label, look.label)
+        }
+    }
+    if found.truncated { list_note(mut v, "more", "Only the first $TOC_MATCHES_MAX matches are listed.", inner, um, look) }
+    let shown = found.rows.len()
+    if shown < found.total { list_note(mut v, "capped", "Showing $shown of ${found.total} entries — use filter to narrow", inner, um, look) }
+}
+
+/// A line above or below a list about what it leaves out.
+priv fn list_note(mut v: ui.View<Msg>, key: str, text: str, inner: f32, um: UiMetrics, look: Look) {
+    v.col(key, ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 4.0) }) { mut v => text_lines(mut v, "text", text, inner, 16.0, um.meta, look.meta) }
+}
+
+priv fn toc_row(s: State, mut v: ui.View<Msg>, b: NavBody, e: core.TocEntry, row: TocRow, um: UiMetrics, look: Look) {
+    let height: f32 = if b.compact { 44.0 } else { 34.0 }
+    let width = b.inner + 8.0
     let indent = std.num.min(e.depth, 4u8).to_f32() * 14.0
     let title = row_title(e, row.masked)
     let status_name = match row.status {
@@ -317,7 +371,7 @@ priv fn toc_row(s: State, mut v: ui.View<Msg>, e: core.TocEntry, row: TocRow, l:
     }
     let place = if row.active { ", current" } else { "" }
     v.stack_ix(row.entry.to_u64(), ui.Box { w: .Fill, h: fixed(height), style: if row.active { look.selected_row } else { ui.StyleId.none() } }) { mut v =>
-        v.button_box("go", "$title$status_name$place", .Fill, .Fill, look.hit, .Jump { to: entry_start(e), close_sheet: l.nav is .Sheet })
+        v.button_box("go", "$title$status_name$place", .Fill, .Fill, look.hit, .Jump { to: entry_start(e), close_sheet: b.sheet })
         if row.active { v.describe(ui.SELECTED, "") }
         v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             v.spacer("indent", fixed(indent), fixed(1.0))
@@ -345,10 +399,11 @@ priv fn toc_row(s: State, mut v: ui.View<Msg>, e: core.TocEntry, row: TocRow, l:
     }
 }
 
-priv fn marks_tab(s: State, mut v: ui.View<Msg>, page: PageSlice, sheet: bool, inner: f32, um: UiMetrics, look: Look) {
+priv fn marks_tab(s: State, mut v: ui.View<Msg>, b: NavBody, page: PageSlice, um: UiMetrics, look: Look) {
+    let inner = b.inner
     let saved = false
-    for b in s.bookmarks { if b.pos == page.first_pos { saved = true } }
-    v.col("marks", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    for mark in s.bookmarks { if mark.pos == page.first_pos { saved = true } }
+    v.col("marks", ui.Box { w: .Fill, h: if b.short { .Hug } else { .Fill } }) { mut v =>
         v.col("tools", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
             if saved {
                 off_button(mut v, "add", "✓ This page is marked", inner, 36.0, look)
@@ -358,33 +413,41 @@ priv fn marks_tab(s: State, mut v: ui.View<Msg>, page: PageSlice, sheet: bool, i
                 v.button_box("add", "Add bookmark here", fixed(inner), fixed(36.0), look.button, .AddBookmark { pos: page.first_pos, excerpt: page_excerpt(s.book, page) })
             }
         }
+        // A panel that scrolls as a whole leaves its list no scroll of its own.
+        if b.short {
+            v.col(s.book.id, ui.Box { w: .Fill }) { mut v => marks_list(s, mut v, b, um, look) }
+            return
+        }
         v.col(s.book.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.scroll("marks_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                v.col("list", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
-                    for i in 0..s.bookmarks.len() {
-                        let b = s.bookmarks[i]
-                        let place = place_label(b.pos)
-                        v.stack_ix(i, ui.Box { w: .Fill, h: fixed(62.0) }) { mut v =>
-                            v.button_box("go", "$place, ${b.excerpt}", .Fill, .Fill, look.hit, .Jump { to: b.pos, close_sheet: sheet })
-                            v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-                                v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                                    v.text_box("place", place, .Fill, fixed(16.0), look.meta)
-                                    let lines = wrap_capped(um.label, b.excerpt, inner - 48.0, 2u64)
-                                    for k in 0..lines.len() {
-                                        v.stack_ix(k, ui.Box { w: .Fill, h: fixed(17.0) }) { mut v => v.text_box("t", lines[k], fixed(inner - 36.0), fixed(17.0), look.label) }
-                                    }
-                                }
-                                icon_button(mut v, "remove", "Remove bookmark at $place", "×", 32.0, 36.0, look.glyph_quiet, look, .RemoveBookmark { pos: b.pos })
-                            }
+            v.scroll("marks_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v => marks_list(s, mut v, b, um, look) }
+        }
+    }
+}
+
+priv fn marks_list(s: State, mut v: ui.View<Msg>, b: NavBody, um: UiMetrics, look: Look) {
+    let inner = b.inner
+    v.col("list", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+        for i in 0..s.bookmarks.len() {
+            let mark = s.bookmarks[i]
+            let place = place_label(mark.pos)
+            v.stack_ix(i, ui.Box { w: .Fill, h: fixed(62.0) }) { mut v =>
+                v.button_box("go", "$place, ${mark.excerpt}", .Fill, .Fill, look.hit, .Jump { to: mark.pos, close_sheet: b.sheet })
+                v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text_box("place", place, .Fill, fixed(16.0), look.meta)
+                        let lines = wrap_capped(um.label, mark.excerpt, inner - 48.0, 2u64)
+                        for k in 0..lines.len() {
+                            v.stack_ix(k, ui.Box { w: .Fill, h: fixed(17.0) }) { mut v => v.text_box("t", lines[k], fixed(inner - 36.0), fixed(17.0), look.label) }
                         }
                     }
-                }
-                if s.bookmarks.is_empty() {
-                    v.col("none", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
-                        text_lines(mut v, "text", "No bookmarks yet. Marking a place does not confirm it as read.", inner, 18.0, um.label, look.meta)
-                    }
+                    icon_button(mut v, "remove", "Remove bookmark at $place", "×", 32.0, 36.0, look.glyph_quiet, look, .RemoveBookmark { pos: mark.pos, id: mark.id })
                 }
             }
+        }
+    }
+    if s.bookmarks.is_empty() {
+        v.col("none", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
+            text_lines(mut v, "text", "No bookmarks yet. Marking a place does not confirm it as read.", inner, 18.0, um.label, look.meta)
         }
     }
 }

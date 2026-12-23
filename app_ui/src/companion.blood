@@ -10,7 +10,26 @@ pub fn shield_label(s: State) -> str {
 /// The confirm action for the page on screen, or `.None` when it is already confirmed.
 priv fn mark_msg(s: State, turn: PageTurn) -> Option<Msg> {
     if turn.count == 0u32 || !s.horizon.confirmed.is_before(turn.end) { return .None }
-    .Some(.MarkPage { start: turn.start, end: turn.end })
+    .Some(.MarkPage {
+        book_id: s.book.id.clone()
+        start: turn.start
+        end: turn.end
+        expected_horizon: s.horizon.confirmed
+        layout_sig: turn.layout_sig
+    })
+}
+
+/// Whether an exchange may hold text the horizon no longer covers. That happens when saved
+/// progress turns out to be unusable, and the chat outlives the horizon it was made with.
+pub fn exchange_hidden(s: State, x: Exchange) -> bool { s.horizon.confirmed.is_before(x.required_horizon) }
+
+/// "2 earlier exchanges hidden beyond your current horizon.", or `""` when all of them show.
+pub fn hidden_note(s: State) -> str {
+    let n: u64 = 0u64
+    for x in s.history { if exchange_hidden(s, x) { n += 1u64 } }
+    if n == 0u64 { return "" }
+    let noun = if n == 1u64 { "exchange" } else { "exchanges" }
+    "$n earlier $noun hidden beyond your current horizon."
 }
 
 /// Whether the horizon is on some other page than the one on screen.
@@ -28,15 +47,17 @@ pub fn companion_panel(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: Pag
         v.col(s.book.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.scroll("chat_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.col("log", ui.Box { w: .Fill, gap: 18.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
-                    if s.history.is_empty() {
-                        empty_chat(s, mut v, turn, inner, um, look)
-                    }
+                    let shown: u64 = 0u64
+                    for x in s.history { if !exchange_hidden(s, x) { shown += 1u64 } }
+                    if shown == 0u64 { empty_chat(s, mut v, turn, inner, um, look) }
                     // Newest first, so a reply is visible without scrolling.
                     let i = s.history.len()
                     while i > 0u64 {
                         i -= 1u64
-                        exchange(mut v, i, s.history[i], inner, um, look)
+                        if !exchange_hidden(s, s.history[i]) { exchange(mut v, i, s.history[i], inner, um, look) }
                     }
+                    let hidden = hidden_note(s)
+                    if !hidden.is_empty() { text_lines(mut v, "hidden", hidden, inner, 16.0, um.meta, look.meta) }
                 }
             }
         }

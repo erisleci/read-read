@@ -46,10 +46,23 @@ pub struct PageBox {
     opener_h: f32
 }
 
+/// The page last drawn. A confirmation is only taken for exactly this page.
+pub struct PageSnapshot {
+    book_id: str = ""
+    chapter: u32 = 0u32
+    /// `LayoutKey.signature` of the layout the page was cut from.
+    layout_sig: u64 = 0u64
+    page_start: core.ReadingPos = core.ReadingPos {}
+    page_end: core.ReadingPos = core.ReadingPos {}
+    /// False until a page has been drawn.
+    valid: bool = false
+}
+
 /// The most recent layout, kept behind a `std.hot` handle in `State.layout_cache`.
 pub struct LayoutCache {
     key: Option<LayoutKey> = Option.None
     pages: Vec<PageSlice> = []
+    snapshot: PageSnapshot = PageSnapshot {}
     /// How many times pages were laid out through this cache.
     builds: u64 = 0u64
 }
@@ -138,6 +151,17 @@ priv fn layout_key(book_id: str, ch: core.Chapter, chapter: u32, size: PageBox, 
     }
 }
 
+/// One number for the whole key, small enough to travel with a message.
+pub fn LayoutKey.signature(k: LayoutKey) -> u64 {
+    let hash = FNV_START
+    let id = std.bytes.of_str(k.book_id)
+    for i in 0..id.len() { hash = mix(hash, id[i].to_u64()) }
+    for word in [k.chapter.to_u64(), k.chapter_bytes, k.wrap_width.to_u64(), k.page_h.to_u64(), k.line_h.to_u64(), k.opener_h.to_u64(), k.metrics] {
+        hash = mix(hash, word)
+    }
+    hash
+}
+
 priv fn same_layout(a: LayoutKey, b: LayoutKey) -> bool {
     a.chapter == b.chapter && a.chapter_bytes == b.chapter_bytes && a.wrap_width == b.wrap_width && a.page_h == b.page_h && a.line_h == b.line_h && a.opener_h == b.opener_h && a.metrics == b.metrics && a.book_id == b.book_id
 }
@@ -151,6 +175,21 @@ pub fn LayoutCache.fill(mut cache: LayoutCache, book_id: str, ch: core.Chapter, 
     cache.pages = paginate_chapter(ch, chapter, size, m)
     cache.key = .Some(key)
     cache.builds += 1u64
+}
+
+/// Records the page about to be drawn from this layout and gives the layout's signature.
+pub fn LayoutCache.note_page(mut cache: LayoutCache, page: u64) -> u64 {
+    let .Some(key) = cache.key else { return 0u64 }
+    let layout_sig = key.signature()
+    cache.snapshot = PageSnapshot {
+        book_id: key.book_id.clone()
+        chapter: key.chapter
+        layout_sig
+        page_start: cache.pages[page].first_pos
+        page_end: cache.pages[page].last_end_pos
+        valid: true
+    }
+    layout_sig
 }
 
 /// Reserves a cache and gives its handle, or `0` when none is available. `0` only means
@@ -170,4 +209,12 @@ priv fn take_layout_cache(handle: u64) -> LayoutCache {
 /// Puts the cache back. One that has no handle to return to is dropped.
 priv fn put_layout_cache(handle: u64, move cache: LayoutCache) {
     let _orphan = std.hot.try_box_put<LayoutCache>(handle, move cache)
+}
+
+/// The page last drawn from the cache behind `handle`, not `valid` when there is none.
+pub fn drawn_page(handle: u64) -> PageSnapshot {
+    let .Some(cache) = std.hot.try_box_take<LayoutCache>(handle) else { return PageSnapshot {} }
+    let page = cache.snapshot.clone()
+    put_layout_cache(handle, move cache)
+    page
 }

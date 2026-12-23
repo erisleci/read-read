@@ -59,9 +59,11 @@ priv fn para_end(state: app_ui.State, chapter: u32, para: u32) -> core.ReadingPo
 }
 
 /// Confirms the first chapter from its start through `para`, as `Mark read` does for a page.
+/// Nothing is drawn here, so there is no layout to name.
 priv fn mark_read_through(mut state: app_ui.State, para: u32) {
     let end = para_end(state, 0u32, para)
-    send(mut state, .MarkPage { start: core.ReadingPos {}, end })
+    let at = state.horizon.confirmed
+    send(mut state, .MarkPage { book_id: state.book.id.clone(), start: core.ReadingPos {}, end, expected_horizon: at, layout_sig: 0u64 })
 }
 
 priv fn library_index(state: app_ui.State, book_id: str) -> Option<u64> {
@@ -671,9 +673,9 @@ test "desktop stores, restores and removes bookmarks" {
             if (try store.get_book(marked_id)) is .Ok(.Some(rec)) { assert rec.updated_at == recency }
 
             send(mut state, .RemoveBookmark { pos: later })
-            assert state.pending_remove_bookmark_ids.len() == 1u64
+            assert state.pending_remove_bookmarks.len() == 1u64
             settle(mut session, mut store, mut state)
-            assert state.pending_remove_bookmark_ids.is_empty()
+            assert state.pending_remove_bookmarks.is_empty()
         }
 
         {
@@ -747,6 +749,210 @@ test "desktop leaves bookmarks it could not read alone" {
         } else {
             assert false
         }
+    }
+}
+
+/// The ids of a book's stored bookmarks, or "?" when they cannot be read.
+priv fn stored_ids(mut store: storage.Store, book_id: str) -> str needs { std.sys.Fs } {
+    let .Ok(rows) = (try store.list_bookmarks(book_id)) else { return "?" }
+    let ids: Vec<str> = []
+    for r in rows { ids.push("${r.id}") }
+    std.text.join(ids, ",")
+}
+
+priv fn stored_bookmark(book_id: str, chapter: u32, para: u32, byte_offset: u64, excerpt: str) -> storage.BookmarkRecord {
+    storage.BookmarkRecord { book_id: book_id.clone(), chapter, para, byte_offset, excerpt: excerpt.clone(), created_at: 1i64 }
+}
+
+test "desktop deletes every stored bookmark at a place that is cleared" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("duplicate_bookmarks")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+        let id = "sample-tidewright"
+        let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        {
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            send(mut state, .AddBookmark { pos: core.ReadingPos { para: 1u32 }, excerpt: "Once" })
+            settle(mut session, mut store, mut state)
+        }
+        // Nothing in the table keeps the same place from being stored more than once.
+        for n in 0..3u64 {
+            let rec = stored_bookmark(id, 0u32, 1u32, 0u64, "Again $n")
+            assert (try store.add_bookmark(rec)).is_ok()
+        }
+        assert stored_ids(mut store, id) == "1,2,3,4"
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+        assert state.bookmarks.len() == 4u64
+        // One row's own button takes that row alone.
+        send(mut state, .RemoveBookmark { pos: core.ReadingPos { para: 1u32 }, id: 3i64 })
+        settle(mut session, mut store, mut state)
+        assert stored_ids(mut store, id) == "1,2,4" && state.bookmarks.len() == 3u64
+        send(mut state, .RemoveBookmark { pos: core.ReadingPos { para: 1u32 } })
+        settle(mut session, mut store, mut state)
+        assert stored_ids(mut store, id).is_empty() && state.pending_remove_bookmarks.is_empty() && state.bookmarks.is_empty()
+    }
+}
+
+test "desktop does not remove bookmarks of a book it may not change" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("blocked_removal")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let txt_path = "$dir/blocked.txt"
+        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("# Blocked\n\nOne.\n\nTwo."))
+        let store = try { storage.Store.open("$dir/library.db")? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+        let sample = state.book.id.clone()
+        send(mut state, .AddBookmark { pos: core.ReadingPos {}, excerpt: "In the sample" })
+        assert session.import_file(mut store, mut state, txt_path).is_ok()
+        let blocked = state.book.id.clone()
+        send(mut state, .AddBookmark { pos: core.ReadingPos { para: 1u32 }, excerpt: "Two" })
+        settle(mut session, mut store, mut state)
+        assert stored_ids(mut store, sample) == "1" && stored_ids(mut store, blocked) == "2"
+
+        let _ = session.blocked_bookmark_books.insert(blocked.clone())
+        send(mut state, .RemoveBookmark { pos: core.ReadingPos { para: 1u32 }, id: 2i64 })
+        // The other book's removal is in the same batch and goes through.
+        state.pending_remove_bookmarks.push(app_ui.PendingBookmarkRemoval { book_id: sample.clone(), id: 1i64 })
+        let outcome = session.flush_dirty(mut store, mut state)
+        assert outcome.had_error && state.status_notice.contains("Refused to change unreadable saved bookmarks for \"Blocked\"")
+        assert stored_ids(mut store, sample).is_empty() && stored_ids(mut store, blocked) == "2"
+        assert state.pending_remove_bookmarks == [app_ui.PendingBookmarkRemoval { book_id: blocked.clone(), id: 2i64 }]
+
+        // Removing the whole book is still possible, and takes the refused removal with it.
+        send(mut state, .RemoveBook { id: blocked.clone() })
+        settle(mut session, mut store, mut state)
+        assert state.pending_remove_bookmarks.is_empty() && nothing_stored(mut store, blocked)
+        assert !session.flush_dirty(mut store, mut state).had_error
+    }
+}
+
+test "desktop sets bookmarks aside that point outside their book" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("misplaced_bookmarks")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+        let txt_path = "$dir/placed.txt"
+        // The é is two bytes long, so byte 5 is inside it.
+        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("# Placed\n\nCafé one.\n\nTwo."))
+        let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let file_id = ""
+        {
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [txt_path.clone()])
+            file_id = state.book.id.clone()
+            assert state.book.chapters.len() == 1u64 && state.book.chapters[0].paragraphs[0] == "Café one."
+            send(mut state, .AddBookmark { pos: core.ReadingPos { byte_offset: 10u64 }, excerpt: "At the very end" })
+            settle(mut session, mut store, mut state)
+            assert state.status_notice.is_empty() && stored_ids(mut store, file_id) == "1"
+        }
+        let misplaced = [(1u32, 0u32, 0u64), (0u32, 2u32, 0u64), (0u32, 0u32, 11u64), (0u32, 0u32, 4u64)]
+        for (chapter, para, at) in misplaced {
+            let added = try store.add_bookmark(stored_bookmark(file_id, chapter, para, at, "Misplaced"))
+            assert added.is_ok()
+            let bad = added.unwrap_or(0i64)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.book.id == file_id && state.bookmarks.len() == 1u64 && state.bookmarks[0].excerpt == "At the very end"
+            let .Some(ix) = library_index(state, file_id) else { assert false; return }
+            assert state.library[ix].bookmarks.len() == 1u64
+            assert session.blocked_bookmark_books.contains(file_id)
+            assert state.status_notice.contains("1 saved bookmark for \"Placed\" could not be placed in the book")
+
+            // Nothing about them changes until that is sorted out.
+            send(mut state, .RemoveBookmark { pos: state.bookmarks[0].pos, id: state.bookmarks[0].id })
+            assert session.flush_dirty(mut store, mut state).had_error
+            assert stored_ids(mut store, file_id).contains("1") && stored_ids(mut store, file_id).contains("$bad")
+            assert (try store.remove_bookmark(bad)).is_ok()
+        }
+
+        // The samples are checked too, open or not.
+        let observatory = stored_bookmark("sample-observatory", 77u32, 0u32, 0u64, "Nowhere")
+        {
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.status_notice.is_empty() && !session.blocked_bookmark_books.contains(file_id)
+            let .Some(ix) = library_index(state, "sample-observatory") else { assert false; return }
+            send(mut state, .SelectBook { index: ix })
+            send(mut state, .AddBookmark { pos: core.ReadingPos {}, excerpt: "Fits" })
+            settle(mut session, mut store, mut state)
+        }
+        assert (try store.add_bookmark(observatory)).is_ok() && (try store.add_bookmark(observatory)).is_ok()
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+        let .Some(ix) = library_index(state, "sample-observatory") else { assert false; return }
+        assert state.library[ix].bookmarks.len() == 1u64 && session.blocked_bookmark_books.contains("sample-observatory")
+        assert state.status_notice.contains("2 saved bookmarks for")
+    }
+}
+
+test "desktop hides chat that the restored horizon does not reach" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("hidden_chat")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            mark_read_through(mut state, 1u32)
+            state.selection = .Some(core.TextSelection { chapter: 0u32, para: 0u32, start: 0u64, end: 8u64 })
+            send(mut state, .Define)
+            send(mut state, .ClearSelection)
+            send(mut state, .Recap)
+            settle(mut session, mut store, mut state)
+            assert state.history.len() == 2u64 && app_ui.hidden_note(state).is_empty()
+        }
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.history.len() == 2u64 && app_ui.hidden_note(state).is_empty()
+            assert (state.history[0].required_horizon == core.ReadingPos { byte_offset: 1u64 })
+            assert (state.history[1].required_horizon == core.ReadingPos { para: 1u32 })
+        }
+        // A horizon that no longer matches its text is dropped, and what was said up to it hidden.
+        assert raw_sql(db_path, "UPDATE reading_progress SET horizon_anchor = 'edited'")
+        let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+        assert state.horizon.confirmed == core.ReadingPos {} && state.history.len() == 2u64
+        assert app_ui.exchange_hidden(state, state.history[0]) && app_ui.exchange_hidden(state, state.history[1])
+        assert app_ui.hidden_note(state) == "2 earlier exchanges hidden beyond your current horizon."
+        // The rows are only out of sight. They are neither deleted nor stored twice.
+        settle(mut session, mut store, mut state)
+        if (try store.list_chat_messages(state.book.id)) is .Ok(rows) { assert rows.len() == 2u64 } else { assert false }
+    }
+}
+
+test "desktop asks about skipped pages again after a restart" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("restart_catch_up")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let store = try { storage.Store.open("$dir/library.db")? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let there = core.ReadingPos { chapter: 2u32 }
+        {
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            send(mut state, .Jump { to: there, close_sheet: false })
+            settle(mut session, mut store, mut state)
+        }
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+        assert (state.current_pos == there && state.farthest_sequential_pos == core.ReadingPos {})
+        let end = para_end(state, 2u32, 0u32)
+        send(mut state, .MarkPage { book_id: state.book.id.clone(), start: there, end, expected_horizon: core.ReadingPos {}, layout_sig: 0u64 })
+        assert state.catch_up.is_some() && state.horizon.confirmed == core.ReadingPos {}
     }
 }
 

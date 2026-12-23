@@ -3,10 +3,10 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { EV, A11Y_ACT, A11Y_FLAG, FACE, ROLE, RUN, STRIDE } from '../host/abi.js'
+import { EV, A11Y_ACT, A11Y_FLAG, EDIT_OP, FACE, ROLE, RUN, STRIDE } from '../host/abi.js'
 import { layoutRun, wrapText, truncateText } from '../host/text.js'
 import { labels, fontForFace, readRuns } from '../host/render.js'
-import { HOST_KEY, keyCode, navKeyCode, createWindowKeyHandler } from '../host/host.js'
+import { HOST_KEY, keyCode, navKeyCode, createWindowKeyHandler, semantics } from '../host/host.js'
 import { openWindow } from '../host/window.js'
 
 const mono = adv => s => Array.from(s).length * adv
@@ -121,7 +121,7 @@ assert.equal(navKeyCode('Tab'), 0)
 assert.equal(navKeyCode('ArrowLeft'), 63234)
 assert.equal(navKeyCode(' '), 32)
 
-// Window key routing: real key forwarding, legacy Next/Prev fallback, scroll consumption, and text guards.
+// Window key routing: real key forwarding, opt-in Next/Prev buttons, scroll consumption, and text guards.
 {
   const makeNode = (tagName, parent = null) => {
     const node = {
@@ -129,6 +129,7 @@ assert.equal(navKeyCode(' '), 32)
       parentNode: parent,
       children: [],
       classList: { remove() {}, add() {}, toggle() {} },
+      addEventListener() {},
       contains(target) {
         for (let cur = target; cur; cur = cur.parentNode) if (cur === node) return true
         return false
@@ -152,7 +153,8 @@ assert.equal(navKeyCode(' '), 32)
   let scrollRequireChanges = []
   const sent = []
 
-  const handler = createWindowKeyHandler({
+  const makeHandler = (opts = {}) => createWindowKeyHandler({
+    ...opts,
     surface,
     access,
     accessOverlay,
@@ -168,8 +170,11 @@ assert.equal(navKeyCode(' '), 32)
       return scrollConsumes
     },
   })
+  const handler = makeHandler()
+  const legacyHandler = makeHandler({ legacyPageButtons: true })
 
-  const fire = (key, opts = {}) => {
+  // `listeners` get the event in the order it would bubble through them.
+  const fire = (key, opts = {}, listeners = [handler]) => {
     const e = {
       key,
       target: opts.target ?? active,
@@ -177,12 +182,13 @@ assert.equal(navKeyCode(' '), 32)
       ctrlKey: !!opts.ctrlKey,
       metaKey: !!opts.metaKey,
       altKey: !!opts.altKey,
+      keyCode: opts.keyCode ?? 0,
       isComposing: !!opts.isComposing,
       repeat: !!opts.repeat,
       defaultPrevented: !!opts.defaultPrevented,
       preventDefault() { this.defaultPrevented = true },
     }
-    handler(e)
+    for (const listener of listeners) listener(e)
     return e
   }
 
@@ -228,7 +234,8 @@ assert.equal(navKeyCode(' '), 32)
   assert.deepEqual(sent, [])
   scrollConsumes = false
 
-  // 4. Legacy Next/Prev button fallback works when present & enabled, with zero double-firing.
+  // 4. A control that happens to be called "Next" or "Prev", such as a chapter in the contents, is
+  // not pressed by a paging key. The app gets the key itself.
   lastFrame = {
     focus: 0n,
     focusValue: null,
@@ -237,12 +244,21 @@ assert.equal(navKeyCode(' '), 32)
       { id: 102n, name: 'Next', role: ROLE.button, flags: 0 },
     ],
   }
+  for (const [key, code, shiftKey = false] of [
+    ['ArrowRight', 63235], ['ArrowLeft', 63234], ['PageDown', 63277], ['PageUp', 63276], [' ', 32], [' ', 32, true],
+  ]) {
+    sent.length = 0
+    assert.equal(fire(key, { shiftKey }).defaultPrevented, true)
+    assert.deepEqual(sent, [[EV.key, shiftKey ? 2 : 0, code]], `expected a real key for ${key}`)
+  }
+
+  // With `legacyPageButtons` the enabled button is pressed instead, with zero double-firing.
   sent.length = 0
-  evRes = fire('ArrowRight')
+  evRes = fire('ArrowRight', {}, [legacyHandler])
   assert.equal(evRes.defaultPrevented, true)
   assert.deepEqual(sent, [[EV.a11yAction, A11Y_ACT.press, 102, 0]])
   sent.length = 0
-  evRes = fire(' ', { shiftKey: true })
+  evRes = fire(' ', { shiftKey: true }, [legacyHandler])
   assert.equal(evRes.defaultPrevented, true)
   assert.deepEqual(sent, [[EV.a11yAction, A11Y_ACT.press, 101, 0]])
 
@@ -253,7 +269,7 @@ assert.equal(navKeyCode(' '), 32)
     controls: [{ id: 102n, name: 'Next', role: ROLE.button, flags: A11Y_FLAG.disabled }],
   }
   sent.length = 0
-  evRes = fire('ArrowRight')
+  evRes = fire('ArrowRight', {}, [legacyHandler])
   assert.equal(evRes.defaultPrevented, true)
   assert.deepEqual(sent, [[EV.key, 0, 63235]])
 
@@ -291,8 +307,48 @@ assert.equal(navKeyCode(' '), 32)
   assert.equal(fire('ArrowRight', { target: outsideBtn }).defaultPrevented, false)
   assert.equal(fire(' ', { target: outsideBtn }).defaultPrevented, false)
   assert.deepEqual(sent, [])
+
+  // 6. Enter in a field Blood owns goes to the app, once, however many listeners see the event.
+  const accessKeys = []
+  semantics(access, accessOverlay, (...args) => accessKeys.push(args), () => null)
+  const overlayInput = makeNode('INPUT', accessOverlay)
+  const outsideInput = makeNode('INPUT', doc.body)
+  const bubble = [e => access.onkeydown(e), handler]
+  const windowOnly = [handler]
+  const taken = () => { const all = [...accessKeys, ...sent]; accessKeys.length = 0; sent.length = 0; return all }
+  for (const [name, listeners] of [['bubbling', bubble], ['window only', windowOnly]]) {
+    for (const input of [textInput, overlayInput]) {
+      active = input
+      lastFrame = { controls: [{ id: 55n, name: 'Ask', role: ROLE.textField, flags: 0 }], focus: 55n, focusValue: 'why?' }
+      const at = `${name}, ${input === textInput ? 'base' : 'overlay'}`
+      evRes = fire('Enter', {}, listeners)
+      assert.equal(evRes.defaultPrevented, true, at)
+      assert.deepEqual(taken(), [[EV.key, 0, 13]], at)
+      // Holding the key down does not submit again and again.
+      assert.equal(fire('Enter', { repeat: true }, listeners).defaultPrevented, true, at)
+      assert.deepEqual(taken(), [], at)
+      // Everything else is the browser's: line breaks, IME, caret movement and typing.
+      for (const [key, opts] of [
+        ['Enter', { shiftKey: true }], ['Enter', { ctrlKey: true }], ['Enter', { metaKey: true }], ['Enter', { altKey: true }],
+        ['Enter', { isComposing: true }], ['Enter', { keyCode: 229 }],
+        ['ArrowLeft', {}], ['ArrowRight', {}], ['ArrowRight', { shiftKey: true }], ['Home', {}], ['End', {}], [' ', {}], ['a', {}],
+      ]) {
+        evRes = fire(key, opts, listeners)
+        assert.equal(evRes.defaultPrevented, false, `${at}: must leave ${key} ${JSON.stringify(opts)} to the field`)
+        assert.deepEqual(taken(), [], `${at}: ${key}`)
+      }
+    }
+  }
+  // An IME that the editor knows about, but the event does not.
+  textInput.isComposing = () => true
+  assert.equal(fire('Enter', { target: textInput }, bubble).defaultPrevented, false)
+  textInput.isComposing = () => false
+  // A field of the page around the preview keeps its Enter.
+  active = outsideInput
+  assert.equal(fire('Enter', { target: outsideInput }, windowOnly).defaultPrevented, false)
+  assert.deepEqual(taken(), [])
 }
-console.log('ok navigation key forwarding')
+console.log('ok navigation and submit key forwarding')
 
 const dir = process.argv[2]
 if (dir) {
@@ -304,6 +360,60 @@ if (dir) {
     ...['quads', 'tris', 'icons', 'runs', 'glyphs', 'strokes', 'images', 'clips', 'text', 'controls', 'names', 'surfaces'].map(p => `read_surface_${p}`)]) {
     assert.ok(names.includes(need), `missing export ${need}`)
   }
+  const visible = f => f.runs.map(r => r.text).join(' ')
+  const control = (f, name) => {
+    const c = f.controls.find(c => c.name === name)
+    assert.ok(c, `expected a control named ${name}, got: ${f.controls.map(c => c.name).join(', ')}`)
+    return c
+  }
+  const act = (win, t, f, name, action) => {
+    const { id } = control(f, name)
+    return win.step(t, EV.a11yAction, action, Number(id & 0xffffffffn), Number(id >> 32n))
+  }
+  const press = (win, t, f, name) => act(win, t, f, name, A11Y_ACT.press)
+
+  // The reader has the keyboard from the first frame, before any click.
+  if (names.includes('import_file')) {
+    for (const [name, code] of [['Right', HOST_KEY.ArrowRight], ['PageDown', HOST_KEY.PageDown], ['Space', HOST_KEY[' ']]]) {
+      const fresh = await openWindow(bytes, 1100, 760, true)
+      const first = fresh.step(1)
+      assert.notEqual(first.focus, 0n, 'expected a focused control on the first frame')
+      assert.ok(/· 1 \/ /.test(visible(first)), `expected page 1, got: ${visible(first)}`)
+      const second = fresh.step(20, EV.key, 0, code)
+      assert.ok(/· 2 \/ /.test(visible(second)), `expected ${name} to turn the page without a click, got: ${visible(second)}`)
+      assert.equal(second.focus, first.focus)
+      fresh.close()
+    }
+
+    // The same goes for a book imported from the library, where the page has only just come back.
+    const win = await openWindow(bytes, 1100, 760, true)
+    let f = press(win, 20, win.step(1), 'Contents and marks')
+    f = press(win, 40, f, 'Library')
+    assert.ok(!f.controls.some(c => c.name === 'Next page'), 'expected the library')
+    const long = Array.from({ length: 60 }, (_, i) => `Paragraph ${i} of a book that is much longer than one page.`).join('\n\n')
+    assert.equal(win.importFile('long.txt', new TextEncoder().encode(`# A Long Book\n\n${long}`)), true)
+    f = win.step(60)
+    assert.ok(visible(f).includes('A Long Book') && /· 1 \/ /.test(visible(f)), `expected page 1 of the import, got: ${visible(f)}`)
+    assert.notEqual(f.focus, 0n, 'expected a focused control after an import')
+    f = win.step(80, EV.key, 0, HOST_KEY.ArrowRight)
+    assert.ok(/· 2 \/ /.test(visible(f)), `expected Right to turn the page after an import, got: ${visible(f)}`)
+    console.log('ok wasm keyboard focus without a click')
+
+    // The Enter the host forwards from a text field submits what was typed there.
+    f = press(win, 100, f, 'Companion')
+    f = act(win, 120, f, 'Ask about the book', A11Y_ACT.focus)
+    const field = control(f, 'Ask about the book')
+    assert.equal(f.focus, field.id)
+    assert.equal(win.edit(130, field.id, EDIT_OP.type, 0, 0, 'Who is there?'), true)
+    f = win.step(140)
+    assert.equal(control(f, 'Ask about the book').value, 'Who is there?')
+    f = win.step(160, EV.key, 0, HOST_KEY.Enter)
+    assert.ok(f.runs.some(r => r.text === 'Who is there?'), `expected the question in the chat, got: ${visible(f)}`)
+    assert.equal(control(f, 'Ask about the book').value, '')
+    win.close()
+    console.log('ok wasm text field submit')
+  }
+
   const ui = await openWindow(bytes, 1100, 760, true)
   let frame = ui.step(1)
   assert.equal(frame.quit, false)

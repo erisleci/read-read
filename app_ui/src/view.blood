@@ -61,6 +61,8 @@ pub struct PageTurn {
     end: core.ReadingPos
     prev: Option<core.ReadingPos>
     next: Option<core.ReadingPos>
+    /// The layout this page was drawn from, or `0` before it is drawn.
+    layout_sig: u64 = 0u64
 }
 
 pub fn page_turn(book: core.Book, pages: [PageSlice], pos: core.ReadingPos) -> PageTurn {
@@ -409,6 +411,20 @@ priv fn rail_mark(mut v: ui.View<Msg>, key: str, x: f32, top: f32, body: |mut ui
     }
 }
 
+/// Where one key press moves along the rail: a hundredth of the book, and at least to another
+/// page. In a short chapter or a long book that step can end on the page it started from.
+pub fn rail_step(s: State, turn: PageTurn, forward: bool) -> core.ReadingPos {
+    let total = s.book.byte_len()
+    let step = std.num.max(total / 100u64, 1u64)
+    let at = s.book.offset_of(s.current_pos)
+    if forward {
+        let to = s.book.locate(std.num.min(at + step, total))
+        return if turn.next is .Some(next) && to.is_before(next) { next } else { to }
+    }
+    let to = s.book.locate(if at > step { at - step } else { 0u64 })
+    if turn.prev is .Some(prev) && !to.is_before(turn.start) { prev } else { to }
+}
+
 /// The whole-book rail: a circle for the place on screen or under the drag, and a copper
 /// diamond for the horizon, which only confirming moves.
 priv fn scrubber(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, shown: bool, look: Look) {
@@ -420,7 +436,7 @@ priv fn scrubber(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn,
                 v.describe(ui.DISABLED, "")
                 return
             }
-            let here = s.scrub_preview ?? turn.start
+            let here = s.scrub_preview ?? s.current_pos
             let percent = s.book.percent_of(here)
             v.button_box("hit", "Position in book", .Fill, .Fill, look.page_hit, .CancelScrub)
             v.describe(0u8, "$percent%")
@@ -433,10 +449,8 @@ priv fn scrubber(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn,
                     .Cancel => .Some(.CancelScrub)
                 }
             })
-            let step = std.num.max(total / 100u64, 1u64)
-            let at = s.book.offset_of(turn.start)
-            v.on_key(.Right, ui.Mods {}, .Nudge { to: s.book.locate(std.num.min(at + step, total)) })
-            v.on_key(.Left, ui.Mods {}, .Nudge { to: s.book.locate(if at > step { at - step } else { 0u64 }) })
+            v.on_key(.Right, ui.Mods {}, .Nudge { to: rail_step(s, turn, true) })
+            v.on_key(.Left, ui.Mods {}, .Nudge { to: rail_step(s, turn, false) })
             v.on_key(.Home, ui.Mods {}, .Nudge { to: core.ReadingPos {} })
             v.on_key(.End, ui.Mods {}, .Nudge { to: s.book.locate(total) })
             v.on_key(.Escape, ui.Mods {}, if s.scrub_preview.is_some() { .CancelScrub } else { .DismissTop { sheet: false } })
@@ -486,7 +500,7 @@ pub fn place_line(s: State, turn: PageTurn) -> str {
     }
     let chapter_no = turn.start.chapter.to_u64() + 1u64
     let page_no = turn.index.to_u64() + 1u64
-    let percent = s.book.percent_of(turn.start)
+    let percent = s.book.percent_of(s.current_pos)
     "Ch. $chapter_no · $page_no / ${turn.count} · $percent%"
 }
 
@@ -632,7 +646,7 @@ priv fn catch_up_dialog(s: State, mut v: ui.View<Msg>, l: ReaderLayout, um: UiMe
     let .Some(c) = s.catch_up else { return }
     let w = std.num.min(l.vw - 32.0, 460.0)
     let inner = w - 40.0
-    let from = place_label(c.from)
+    let from = place_label(c.expected_horizon)
     let to = place_label(c.end)
     v.stack("catch_up", ui.Box { w: .Fill, h: .Fill, style: look.scrim }) { mut v =>
         v.key(.Escape, ui.Mods {}, .CancelCatchUp)
@@ -796,6 +810,7 @@ priv fn reader_screen(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
         cache.fill(s.book.id, core.Chapter { title: "", paragraphs: [] }, 0u32, l.size, m)
     }
     let turn = page_turn(s.book, cache.pages.view_of(), pos)
+    turn.layout_sig = cache.note_page(turn.index.to_u64())
     let page = cache.pages[turn.index.to_u64()]
     let hit = PageHit { page: page.clone(), tops: line_tops(page, l.size), turn }
 

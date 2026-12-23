@@ -161,21 +161,21 @@ priv fn chat_records_to_exchanges(records: Vec<storage.ChatMessageRecord>) -> Ve
             chapter: r.chapter
             para: r.para
             selection: r.selection.clone()
+            // The row does not say how far reading was confirmed, only where the exchange was
+            // about. A quoted passage lies past the start of its paragraph.
+            required_horizon: core.ReadingPos { chapter: r.chapter, para: r.para, byte_offset: if r.selection.is_empty() { 0u64 } else { 1u64 } }
         })
     }
     out
 }
 
-priv fn bookmark_records_to_marks(records: Vec<storage.BookmarkRecord>) -> Vec<app_ui.Bookmark> {
-    let out = Vec.with_capacity<app_ui.Bookmark>(records.len())
-    for r in records {
-        out.push(app_ui.Bookmark {
-            id: r.id
-            pos: core.ReadingPos { chapter: r.chapter, para: r.para, byte_offset: r.byte_offset }
-            excerpt: r.excerpt.clone()
-        })
-    }
-    out
+/// Whether a stored bookmark names a place that exists in `book`.
+priv fn bookmark_fits(book: core.Book, r: storage.BookmarkRecord) -> bool {
+    if r.id <= 0i64 || r.chapter.to_u64() >= book.chapters.len() { return false }
+    let paragraphs = book.chapters[r.chapter.to_u64()].paragraphs.view_of()
+    if r.para.to_u64() >= paragraphs.len() { return false }
+    let text = paragraphs[r.para.to_u64()]
+    r.byte_offset <= text.len() && text.is_char_boundary(r.byte_offset)
 }
 
 /// The row that keeps a library entry's book listed after a restart.
@@ -256,7 +256,8 @@ pub struct HostSession {
     persisted_chats: Map<str, u64> = Map.new()
     blocked_progress_books: Set<str> = Set.new()
     blocked_chat_books: Set<str> = Set.new()
-    /// Books whose stored bookmarks could not be read, so none are written either.
+    /// Books with stored bookmarks that could not be read or do not fit the book, so none are
+    /// written or removed either.
     blocked_bookmark_books: Set<str> = Set.new()
     /// The stored preferences could not be read, so they are left as they are.
     blocked_preferences: bool = false
@@ -273,22 +274,48 @@ priv fn HostSession.next_timestamp(mut session: HostSession) -> i64 needs { std.
     next
 }
 
-/// A book's stored bookmarks. When they cannot be read, writing them is blocked as well.
+/// The usable part of a book's stored bookmarks, and what to say about the rest.
+priv struct LoadedBookmarks {
+    marks: Vec<app_ui.Bookmark>
+    problem: str = ""
+}
+
+/// A book's stored bookmarks, checked against its text when `book` is at hand. When they cannot
+/// be read, or any of them points at a place the book does not have, changing them is blocked,
+/// so that whatever is wrong with them can still be looked at and repaired.
 priv fn HostSession.load_bookmarks(
     mut session: HostSession,
     mut store: storage.Store,
     book_id: str,
-) -> Result<Vec<app_ui.Bookmark>, str> needs { std.sys.Fs } {
-    match (try store.list_bookmarks(book_id)) {
-        .Ok(rows) => {
-            let _ = session.blocked_bookmark_books.remove(book_id)
-            .Ok(bookmark_records_to_marks(rows))
-        }
+    book: Option<core.Book>,
+) -> Result<LoadedBookmarks, str> needs { std.sys.Fs } {
+    let rows = match (try store.list_bookmarks(book_id)) {
+        .Ok(found) => found
         .Err(e) => {
             let _ = session.blocked_bookmark_books.insert(book_id.clone())
-            .Err(e.message())
+            return .Err(e.message())
         }
     }
+    let marks = Vec.with_capacity<app_ui.Bookmark>(rows.len())
+    for r in rows {
+        if book is .Some(b) {
+            if !bookmark_fits(b, r) { continue }
+        }
+        marks.push(app_ui.Bookmark {
+            id: r.id
+            pos: core.ReadingPos { chapter: r.chapter, para: r.para, byte_offset: r.byte_offset }
+            excerpt: r.excerpt.clone()
+        })
+    }
+    let bad = rows.len() - marks.len()
+    if bad == 0u64 {
+        let _ = session.blocked_bookmark_books.remove(book_id)
+        return .Ok(LoadedBookmarks { marks })
+    }
+    let _ = session.blocked_bookmark_books.insert(book_id.clone())
+    let title = if book is .Some(b) { b.title.clone() } else { "" }
+    let what = if bad == 1u64 { "1 saved bookmark" } else { "$bad saved bookmarks" }
+    .Ok(LoadedBookmarks { marks, problem: "$what for \"$title\" could not be placed in the book, so its bookmarks will not be changed." })
 }
 
 /// Loads saved preferences and library entries, restores the last opened book (or imports CLI
@@ -336,12 +363,15 @@ pub fn HostSession.hydrate(
             }
         }
 
-        let bookmarks = match session.load_bookmarks(mut store, rec.id) {
-            .Ok(marks) => marks
-            .Err(msg) => {
-                if load_notice.is_empty() { load_notice = msg }
-                Vec.new<app_ui.Bookmark>()
+        // A book on disk is not at hand yet. Its bookmarks are checked when it is opened.
+        let sample = find_sample_book(rec.id)
+        let bookmarks: Vec<app_ui.Bookmark> = []
+        match session.load_bookmarks(mut store, rec.id, sample) {
+            .Ok(loaded) => {
+                bookmarks = loaded.marks.clone()
+                if load_notice.is_empty() { load_notice = loaded.problem.clone() }
             }
+            .Err(msg) => if load_notice.is_empty() { load_notice = msg }
         }
 
         let current_pos = core.ReadingPos {}
@@ -350,7 +380,7 @@ pub fn HostSession.hydrate(
         let chapter_count: u32 = 0u32
         let loaded_book: Option<core.Book> = .None
 
-        if find_sample_book(rec.id) is .Some(sb) {
+        if move sample is .Some(sb) {
             chapter_count = sb.chapters.len().to_u32()
             horizon_validated = true
             match (try store.load_validated_progress(sb)) {
@@ -596,17 +626,22 @@ priv fn HostSession.open_parsed_book(
         }
     }
 
-    let bookmarks = session.load_bookmarks(mut store, book_id)
+    let bookmarks = session.load_bookmarks(mut store, book_id, .Some(book.clone()))
 
     if hydrating {
         state.activate_hydrated_book(move book, fmt_str, abs_path, current_pos, move horizon, move history)
     } else {
         state.open_loaded_book(move book, fmt_str, abs_path, current_pos, move horizon, move history)
     }
+    let bookmark_problem = ""
     match move bookmarks {
-        .Ok(marks) => state.set_bookmarks(book_id, move marks)
-        .Err(msg) => if notice.is_empty() { notice = msg }
+        .Ok(loaded) => {
+            state.set_bookmarks(book_id, loaded.marks.clone())
+            bookmark_problem = loaded.problem.clone()
+        }
+        .Err(msg) => bookmark_problem = msg
     }
+    if !bookmark_problem.is_empty() { notice = if notice.is_empty() { bookmark_problem } else { "$notice $bookmark_problem" } }
     if !notice.is_empty() { state.set_notice(move notice) }
     session.last_saved_dirty_seq = state.dirty_seq
     .Ok(())
@@ -681,7 +716,7 @@ priv fn has_pending_work(session: HostSession, state: app_ui.State) -> bool {
         if entry.history.len() > already || has_unsaved_bookmark(entry.bookmarks) { return true }
     }
     if state.prefs_dirty && !session.blocked_preferences { return true }
-    if !state.pending_remove_bookmark_ids.is_empty() { return true }
+    if !state.pending_remove_bookmarks.is_empty() { return true }
     has_unsaved_bookmark(state.bookmarks)
 }
 
@@ -706,6 +741,12 @@ priv fn HostSession.flush_preferences(
     .Ok(())
 }
 
+priv fn refused_bookmarks(state: app_ui.State, book_id: str) -> str {
+    let title = book_id.clone()
+    for entry in state.library { if entry.id == book_id { title = entry.title.clone() } }
+    "Refused to change unreadable saved bookmarks for \"$title\"."
+}
+
 /// Deletes removed bookmarks, then stores new ones and hands their row ids back.
 /// Work that failed is kept for the next flush. Returns the first problem met.
 priv fn HostSession.flush_bookmarks(
@@ -714,21 +755,25 @@ priv fn HostSession.flush_bookmarks(
     mut state: app_ui.State,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
     let first_err = ""
-    let not_removed: Vec<i64> = []
-    for id in state.pending_remove_bookmark_ids {
-        if (try store.remove_bookmark(id)) is .Err(e) {
-            not_removed.push(id)
+    let not_removed: Vec<app_ui.PendingBookmarkRemoval> = []
+    for rem in state.pending_remove_bookmarks {
+        if session.blocked_bookmark_books.contains(rem.book_id) {
+            not_removed.push(rem.clone())
+            if first_err.is_empty() { first_err = refused_bookmarks(state, rem.book_id) }
+            continue
+        }
+        if (try store.remove_bookmark(rem.id)) is .Err(e) {
+            not_removed.push(rem.clone())
             if first_err.is_empty() { first_err = e.message() }
         }
     }
-    state.pending_remove_bookmark_ids = not_removed
+    state.pending_remove_bookmarks = not_removed
 
     for i in 0..state.library.len() {
         if !has_unsaved_bookmark(state.library[i].bookmarks) { continue }
         let book_id = state.library[i].id.clone()
         if session.blocked_bookmark_books.contains(book_id) {
-            let title = state.library[i].title.clone()
-            if first_err.is_empty() { first_err = "Refused to change unreadable saved bookmarks for \"$title\"." }
+            if first_err.is_empty() { first_err = refused_bookmarks(state, book_id) }
             continue
         }
         // Without its book row a bookmark would not be found after a restart. An existing
@@ -916,6 +961,8 @@ priv fn HostSession.remove_book(
     let _ = session.blocked_progress_books.remove(book_id)
     let _ = session.blocked_chat_books.remove(book_id)
     let _ = session.blocked_bookmark_books.remove(book_id)
+    // Its bookmarks went with it.
+    state.pending_remove_bookmarks.retain(|rem: app_ui.PendingBookmarkRemoval| -> bool { rem.book_id != book_id })
     if state.pending_load_book_id == .Some(book_id.clone()) { state.pending_load_book_id = .None }
     state.forget_book(book_id)
     // The book may have been what kept earlier changes from being saved, so try those again.
@@ -1081,6 +1128,7 @@ pub fn main() -> u8 {
 
         let session = HostSession.new()
         let state = session.hydrate(mut store, cli.open_paths.view_of())
+        defer state.drop_cache()
 
         let r = ui.app.Runner.open<u8, app_ui.Msg>()
         defer r.close()

@@ -716,6 +716,8 @@ test "corrupt bookmark columns are corrupt rows" {
         let s = Store.open_memory()?
         defer Store.close(move s)
         let cases = [
+            ("id", "0"),
+            ("id", "-3"),
             ("chapter", "-1"),
             ("chapter", "4294967296"),
             ("chapter", "'abc'"),
@@ -736,6 +738,21 @@ test "corrupt bookmark columns are corrupt rows" {
                 .Ok(_) => assert false
             }
         }
+    }
+}
+
+test "a bookmark row numbered zero is refused, not taken for an unsaved one" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let first = s.add_bookmark(bookmark("a", 0u32, 0u32, 0u64))?
+        assert first > 0i64
+        let _ = s.add_bookmark(bookmark("a", 0u32, 1u32, 0u64))?
+        let _ = s.add_bookmark(bookmark("b", 0u32, 0u32, 0u64))?
+        raw(mut s, "UPDATE bookmarks SET id = 0 WHERE id = $first")?
+        if (try s.list_bookmarks("a")) is .Err(.CorruptRow { message }) { assert message == "id is not positive" } else { assert false }
+        // Other books are not affected.
+        assert s.list_bookmarks("b")?.len() == 1
     }
 }
 
