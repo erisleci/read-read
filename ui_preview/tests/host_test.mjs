@@ -383,9 +383,12 @@ if (dir) {
     assert.ok(epubTexts.includes('Wasm EPUB Voyage'), `expected EPUB title in Wasm frame, got: ${epubTexts}`)
     assert.ok(epubTexts.includes('Parsed cleanly in WebAssembly.'), `expected EPUB paragraph in Wasm frame`)
 
-    // Clicking Library -> Open book inside the Blood UI sets takeFilePickerRequest().
+    // Clicking Contents and marks -> Library -> Open book inside the Blood UI sets takeFilePickerRequest().
+    const navBtn = frame.controls.find(c => c.name === 'Contents and marks')
+    assert.ok(navBtn, 'expected Contents and marks button control in the reader header')
+    frame = ui.step(270, 17, 1, Number(navBtn.id & 0xffffffffn), Number(navBtn.id >> 32n))
     const libBtn = frame.controls.find(c => c.name === 'Library')
-    assert.ok(libBtn, 'expected Library button control')
+    assert.ok(libBtn, 'expected Library button control in the contents panel')
     frame = ui.step(280, 17, 1, Number(libBtn.id & 0xffffffffn), Number(libBtn.id >> 32n))
     const openBtn = frame.controls.find(c => c.name === 'Open book')
     assert.ok(openBtn, 'expected Open book button control in Library view')

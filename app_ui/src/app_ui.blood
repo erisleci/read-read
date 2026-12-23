@@ -3,40 +3,141 @@ namespace app_ui
 /// Most bytes of read text handed to the assistant for one question.
 pub const CONTEXT_BYTES: u64 = 6000u64
 
-pub const FONT_MIN: f32 = 13.0
-pub const FONT_MAX: f32 = 28.0
-
 @derive(Copy, Eq)
 pub enum Screen {
     Library
-    Chapters
     Reader
+}
+
+/// The side panel opened last, which stays when only one fits.
+@derive(Copy, Eq)
+pub enum SidePane {
+    Nav
+    Companion
+}
+
+@derive(Copy, Eq)
+pub enum NavTab {
+    Contents
+    Marks
+}
+
+/// Whether a table of contents entry shows its children. `Auto` opens parts and the
+/// entries around the section on screen.
+@derive(Copy, Eq)
+pub enum Fold {
+    Auto
+    Open
+    Closed
+}
+
+@derive(Copy, Eq)
+pub enum LibrarySort {
+    Recent
+    Title
+    Author
+}
+
+/// What a tap on the page does once it is known not to select a word.
+@derive(Copy, Eq)
+pub enum TapAction {
+    None
+    ToggleChrome
+    Prev { to: core.ReadingPos }
+    Next { from_start: core.ReadingPos, from_end: core.ReadingPos, to: core.ReadingPos }
+}
+
+/// Pointer and keyboard input on the page. A press may become a drag, a hold, a double click
+/// or a tap.
+@derive(Copy, Eq)
+pub enum PageEvent {
+    Press { para: u32, at: u64, on_word: bool }
+    PressBlank
+    Drag { para: u32, at: u64 }
+    Release { tap: TapAction }
+    Cancel
+    Hold { token: u64 }
+    TapElapsed { token: u64 }
+    /// Selects the first word at or after `from`, or grows or shrinks the selection by a word.
+    Adjust { forward: bool, from: core.ReadingPos }
+    Enter
+}
+
+/// One reading preference.
+@derive(Copy, Eq)
+pub enum Setting {
+    Theme { theme: Theme }
+    Family { family: FontFamily }
+    FontPt { pt: f32 }
+    Leading { leading: Leading }
+    Measure { measure: Measure }
 }
 
 @derive(Eq)
 pub enum Msg {
-    PrevChapter
-    NextChapter
-    GoPage { chapter: u32, page: u32, para: u32 }
-    FontSmaller
-    FontLarger
-    ConfirmHere
-    FinishChapter
-    TogglePanel
-    SelectStart { para: u32, at: u64 }
-    SelectDrag { para: u32, at: u64 }
+    // Moving through the book. None of these touch the horizon.
+    TurnNext { from_start: core.ReadingPos, from_end: core.ReadingPos, to: core.ReadingPos }
+    TurnPrev { to: core.ReadingPos }
+    Jump { to: core.ReadingPos, close_sheet: bool }
+    JumpBack
+    /// `start` is the press that begins a drag, which also clears a cancelled one.
+    PreviewScrub { to: core.ReadingPos, start: bool }
+    CommitScrub { to: core.ReadingPos }
+    CancelScrub
+    /// Moves along the rail by keyboard. A run of steps leaves one Back entry.
+    Nudge { to: core.ReadingPos }
+    GoToChanged { value: str }
+    GoToFailed
+
+    // Confirming.
+    MarkPage { start: core.ReadingPos, end: core.ReadingPos }
+    ConfirmSkipped
+    CancelCatchUp
+    CatchUpGoToHorizon
+    GoToHorizon { close_sheet: bool }
+    UndoConfirm
+    DismissToast { token: u64 }
+
+    FocusReader
+    Page { event: PageEvent }
+    ToggleChrome
     ClearSelection
+    DismissTop { sheet: bool }
+
+    // Panels and settings.
+    SetNav { open: bool, solo: bool }
+    SetCompanion { open: bool, solo: bool }
+    ChooseTab { tab: NavTab }
+    FilterChanged { value: str }
+    ToggleMaskAhead
+    SetFold { entry: u32, open: bool }
+    ToggleSettings
+    CloseSettings
+    Set { setting: Setting }
+
+    // Bookmarks.
+    AddBookmark { pos: core.ReadingPos, excerpt: str }
+    RemoveBookmark { pos: core.ReadingPos }
+
+    // The companion.
+    AskSelection { composer: ui.Id }
     Define
     WhoIs
     Recap
+    KeyIdeas
     InputChanged { value: str }
     Send
-    OpenLibrary
-    OpenChapters
+
+    // The library.
+    OpenLibrary { close_sheet: bool }
     BackToReader
-    JumpChapter { index: u32 }
     SelectBook { index: u64 }
     RequestOpenBook
+    LibraryQueryChanged { value: str }
+    SortLibrary { by: LibrarySort }
+    AskRemoveBook { id: str }
+    CancelRemoveBook
+    RemoveBook { id: str }
     DismissNotice
 }
 
@@ -48,6 +149,13 @@ pub struct Exchange {
     selection: str = ""
 }
 
+/// A saved place. `id` is the host's row id, or `0` until the host has stored it.
+pub struct Bookmark {
+    id: i64 = 0i64
+    pos: core.ReadingPos
+    excerpt: str
+}
+
 pub struct LibraryEntry {
     id: str
     title: str
@@ -55,37 +163,109 @@ pub struct LibraryEntry {
     format: str
     file_path: str
     chapter_count: u32
-    chapter: u32 = 0u32
     current_pos: core.ReadingPos = core.ReadingPos {}
     horizon: core.ReadingHorizon = core.ReadingHorizon {}
     horizon_validated: bool = true
     dirty_progress: bool = false
     history: Vec<Exchange> = []
+    bookmarks: Vec<Bookmark> = []
+    /// Orders "Recent": the entry opened last has the highest value.
+    last_opened: i64 = 0i64
     loaded_book: Option<core.Book> = Option.None
+}
+
+/// A page whose confirmation waits because text before it was jumped over.
+pub struct CatchUp {
+    book_id: str
+    from: core.ReadingPos
+    end: core.ReadingPos
+}
+
+/// The state a confirmation replaced, kept while its toast offers Undo.
+pub struct UndoConfirm {
+    horizon: core.ReadingHorizon
+    farthest: core.ReadingPos
+    /// The toast this belongs to, so an older timer cannot take a newer one down.
+    token: u64
+}
+
+/// A press on the page that has not ended yet.
+@derive(Copy)
+pub struct Gesture {
+    token: u64
+    /// The word nearest the press, where a selection would start.
+    word: Option<core.TextSelection>
+    /// The press landed on that word rather than beside it.
+    on_word: bool = false
+    selecting: bool = false
+}
+
+/// A tap on a word, held back until it can no longer become a double click.
+pub struct PendingTap {
+    token: u64
+    word: core.TextSelection
+    tap: TapAction
 }
 
 pub struct State {
     book: core.Book
-    /// The chapter on screen. Moving it never moves the horizon.
-    chapter: u32 = 0u32
-    /// Current 0-based page within `chapter` (`u32.MAX` means last page of chapter).
-    page: u32 = 0u32
-    /// When set (e.g. after restoring a saved position or changing font size),
-    /// `draw` resolves the page containing this paragraph.
-    page_from_para: Option<u32> = Option.None
+    /// Where the reader is. Moving it never moves the horizon.
     current_pos: core.ReadingPos = core.ReadingPos {}
-    font_pt: f32 = 17.0
-    panel_open: bool = true
+    /// Keeps a selected passage in view while text reflows, without saving a new position.
+    display_anchor: Option<core.ReadingPos> = Option.None
+    /// The end of what was reached by turning pages from the horizon or the opening position.
+    farthest_sequential_pos: core.ReadingPos = core.ReadingPos {}
+    /// Positions left by jumping, most recent last.
+    back: Vec<core.ReadingPos> = []
+    scrub_preview: Option<core.ReadingPos> = Option.None
+    /// The drag on the rail was called off, so letting go of it does nothing.
+    scrub_cancelled: bool = false
+    /// The last move was a keyboard step along the rail, so more steps add no Back entries.
+    nudging: bool = false
     horizon: core.ReadingHorizon = core.ReadingHorizon {}
+    undo: Option<UndoConfirm> = Option.None
+    catch_up: Option<CatchUp> = Option.None
+
     selection: Option<core.TextSelection> = Option.None
-    /// The word a drag started on, so dragging either way keeps it selected.
+    /// The word a selection started on, so extending it either way keeps that word.
     anchor: Option<core.TextSelection> = Option.None
-    /// The paragraph last pointed at in this chapter, which "Confirm" marks.
-    cursor_para: Option<u32> = Option.None
+    gesture: Option<Gesture> = Option.None
+    pending_tap: Option<PendingTap> = Option.None
+    /// Numbers gestures and toasts, so a late timer can tell it has been overtaken.
+    token: u64 = 0u64
+
+    theme: Theme = .Dark
+    font_family: FontFamily = .Serif
+    font_pt: f32 = 19.0
+    leading: Leading = .Normal
+    measure: Measure = .Medium
+    nav_open: bool = false
+    panel_open: bool = false
+    last_panel: SidePane = .Nav
+    chrome_visible: bool = true
+    settings_open: bool = false
+    prefs_dirty: bool = false
+
+    nav_tab: NavTab = .Contents
+    toc_filter: str = ""
+    toc_mask_ahead: bool = false
+    /// Entries folded or unfolded by hand, by index into the table of contents.
+    toc_folds: Map<u32, Fold> = Map.new()
+    go_to: str = ""
+    go_to_failed: bool = false
+    bookmarks: Vec<Bookmark> = []
+    /// Stored bookmarks the host still has to delete.
+    pending_remove_bookmark_ids: Vec<i64> = []
+
     input: str = ""
     history: Vec<Exchange> = []
     screen: Screen = .Reader
     library: Vec<LibraryEntry> = []
+    library_query: str = ""
+    library_sort: LibrarySort = .Recent
+    /// The library entry whose removal is waiting for confirmation.
+    confirm_remove_id: Option<str> = Option.None
+    pending_delete_book_id: Option<str> = Option.None
     status_notice: str = ""
     desktop_mode: bool = false
     pending_open_picker: bool = false
@@ -93,14 +273,20 @@ pub struct State {
     dirty_seq: u64 = 0u64
     active_progress_dirty: bool = false
     persisted_history_count: u64 = 0u64
+    /// `std.hot` handle of the page layout cache, or `0` to lay out every frame.
+    layout_cache: u64 = 0u64
 }
 
-priv fn clamp_pos(book: core.Book, pos: core.ReadingPos) -> core.ReadingPos {
+/// `pos` moved to the nearest position that exists in `book`.
+pub fn clamp_pos(book: core.Book, pos: core.ReadingPos) -> core.ReadingPos {
     if book.chapters.is_empty() { return core.ReadingPos {} }
-    let ch_ix = std.num.min(pos.chapter.to_u64(), book.chapters.len() - 1u64)
+    let ch_ix = pos.chapter.to_u64()
+    let past_end = ch_ix >= book.chapters.len()
+    if past_end { ch_ix = book.chapters.len() - 1u64 }
     let paragraphs = book.chapters[ch_ix].paragraphs.len()
     if paragraphs == 0u64 { return core.ReadingPos { chapter: ch_ix.to_u32() } }
-    let p_ix = std.num.min(pos.para.to_u64(), paragraphs - 1u64)
+    let past_para = pos.para.to_u64() >= paragraphs
+    let p_ix = if past_para { paragraphs - 1u64 } else { pos.para.to_u64() }
     let text = book.chapters[ch_ix].paragraphs[p_ix]
     core.ReadingPos {
         chapter: ch_ix.to_u32()
@@ -108,6 +294,9 @@ priv fn clamp_pos(book: core.Book, pos: core.ReadingPos) -> core.ReadingPos {
         byte_offset: text.floor_char_boundary(std.num.min(pos.byte_offset, text.len()))
     }
 }
+
+/// The later of two positions.
+priv fn later(a: core.ReadingPos, b: core.ReadingPos) -> core.ReadingPos { if a.is_before(b) { b } else { a } }
 
 priv fn validate_horizon(book: core.Book, horizon: core.ReadingHorizon) -> core.ReadingHorizon {
     if horizon.is_valid(book) {
@@ -143,7 +332,7 @@ pub fn State.default() -> State {
         library.push(make_sample_entry(b.clone()))
     }
     let horizon = core.ReadingHorizon { book_id: first.id.clone(), parser_version: core.PARSER_VERSION }
-    State { book: first, horizon, library }
+    State { book: first, horizon, library, layout_cache: new_layout_cache() }
 }
 
 pub fn State.for_desktop() -> State {
@@ -152,19 +341,32 @@ pub fn State.for_desktop() -> State {
     s
 }
 
+/// Records that something the host persists has changed.
+pub fn State.touch(mut s: State) { s.dirty_seq = s.dirty_seq + 1u64 }
+
+pub fn State.touch_prefs(mut s: State) {
+    s.prefs_dirty = true
+    s.touch()
+}
+
+pub fn State.touch_progress(mut s: State) {
+    s.active_progress_dirty = true
+    s.touch()
+}
+
 pub fn State.sync_active_to_library(mut s: State) {
     for i in 0..s.library.len() {
         if s.library[i].id == s.book.id {
             s.library[i].title = s.book.title.clone()
             s.library[i].author = s.book.author.clone()
             s.library[i].chapter_count = s.book.chapters.len().to_u32()
-            s.library[i].chapter = s.chapter
             s.library[i].current_pos = s.current_pos
             s.library[i].horizon = s.horizon.clone()
             s.library[i].horizon_validated = true
             s.library[i].dirty_progress = s.library[i].dirty_progress || s.active_progress_dirty
             s.library[i].history = s.history.clone()
-            s.library[i].loaded_book = .Some(s.book.clone())
+            s.library[i].bookmarks = s.bookmarks.clone()
+            if s.library[i].loaded_book.is_none() { s.library[i].loaded_book = .Some(s.book.clone()) }
             return
         }
     }
@@ -183,6 +385,57 @@ pub fn State.register_library_entry(mut s: State, move entry: LibraryEntry) {
     s.library.push(move entry)
 }
 
+/// Makes the entry the most recently opened one.
+pub fn State.mark_opened(mut s: State, book_id: str) {
+    let newest: i64 = 0i64
+    for e in s.library { newest = std.num.max(newest, e.last_opened) }
+    for i in 0..s.library.len() {
+        if s.library[i].id == book_id { s.library[i].last_opened = newest + 1i64 }
+    }
+}
+
+/// Drops everything tied to the page or book that was on screen.
+pub fn State.reset_view(mut s: State) {
+    s.display_anchor = .None
+    s.scrub_preview = .None
+    s.nudging = false
+    s.selection = .None
+    s.anchor = .None
+    s.gesture = .None
+    s.pending_tap = .None
+    s.catch_up = .None
+}
+
+/// Puts `book` in the reader. Its progress, chat and marks belong to that book alone.
+priv fn State.activate(
+    mut s: State,
+    move book: core.Book,
+    pos: core.ReadingPos,
+    move horizon: core.ReadingHorizon,
+    move history: Vec<Exchange>,
+    move bookmarks: Vec<Bookmark>,
+) {
+    let clamped = clamp_pos(book, pos)
+    s.reset_view()
+    s.farthest_sequential_pos = later(horizon.confirmed, clamped)
+    s.book = book
+    s.current_pos = clamped
+    s.horizon = horizon
+    s.history = history
+    s.bookmarks = bookmarks
+    s.persisted_history_count = s.history.len()
+    s.back = []
+    s.undo = .None
+    s.toc_folds = Map.new()
+    s.toc_filter = ""
+    s.go_to = ""
+    s.go_to_failed = false
+    s.input = ""
+    s.pending_load_book_id = .None
+    s.status_notice = ""
+    s.screen = .Reader
+}
+
 priv fn activate_book_inner(
     mut s: State,
     move book: core.Book,
@@ -197,12 +450,17 @@ priv fn activate_book_inner(
     let clamped = clamp_pos(book, pos)
     let valid_horizon = validate_horizon(book, horizon)
     let preserve_dirty = false
+    let bookmarks: Vec<Bookmark> = []
+    let last_opened: i64 = 0i64
     for entry in s.library {
         if entry.id == book.id {
             preserve_dirty = entry.dirty_progress
+            bookmarks = entry.bookmarks.clone()
+            last_opened = entry.last_opened
             break
         }
     }
+    let book_id = book.id.clone()
     let entry = LibraryEntry {
         id: book.id.clone()
         title: book.title.clone()
@@ -210,33 +468,22 @@ priv fn activate_book_inner(
         format: format.clone()
         file_path: file_path.clone()
         chapter_count: book.chapters.len().to_u32()
-        chapter: clamped.chapter
         current_pos: clamped
         horizon: valid_horizon.clone()
         horizon_validated: true
         dirty_progress: preserve_dirty
         history: history.clone()
+        bookmarks: bookmarks.clone()
+        last_opened
         loaded_book: .Some(book.clone())
     }
     s.register_library_entry(move entry)
-    s.book = book
-    s.chapter = clamped.chapter
-    s.page = 0u32
-    s.page_from_para = if clamped.para > 0u32 || clamped.byte_offset > 0u64 { .Some(clamped.para) } else { .None }
-    s.current_pos = clamped
-    s.horizon = valid_horizon
-    s.history = history
-    s.selection = .None
-    s.anchor = .None
-    s.cursor_para = if clamped.para > 0u32 || clamped.byte_offset > 0u64 { .Some(clamped.para) } else { .None }
-    s.input = ""
-    s.pending_load_book_id = .None
-    s.status_notice = ""
+    s.activate(move book, clamped, move valid_horizon, move history, move bookmarks)
     s.active_progress_dirty = preserve_dirty
-    s.persisted_history_count = s.history.len()
-    s.screen = .Reader
+    if sync_outgoing { s.mark_opened(book_id) }
 }
 
+/// Opens a book the host has read. Bookmarks already on its library entry are kept.
 pub fn State.open_loaded_book(
     mut s: State,
     move book: core.Book,
@@ -247,7 +494,7 @@ pub fn State.open_loaded_book(
     move history: Vec<Exchange>,
 ) {
     activate_book_inner(mut s, move book, format, file_path, pos, move horizon, move history, true)
-    s.dirty_seq = s.dirty_seq + 1u64
+    s.touch()
 }
 
 /// Activates a book during startup hydration without overwriting the initial
@@ -262,6 +509,57 @@ pub fn State.activate_hydrated_book(
     move history: Vec<Exchange>,
 ) {
     activate_book_inner(mut s, move book, format, file_path, pos, move horizon, move history, false)
+}
+
+/// Replaces the bookmarks of one book, on screen or not.
+pub fn State.set_bookmarks(mut s: State, book_id: str, move bookmarks: Vec<Bookmark>) {
+    for i in 0..s.library.len() {
+        if s.library[i].id == book_id { s.library[i].bookmarks = bookmarks.clone() }
+    }
+    if s.book.id == book_id { s.bookmarks = bookmarks }
+}
+
+/// Takes a book and everything known about it out of the app. If it was open, the most recent
+/// book still in memory takes its place, behind the library.
+pub fn State.forget_book(mut s: State, book_id: str) {
+    let was_active = s.book.id == book_id
+    if !was_active { s.sync_active_to_library() }
+    s.library.retain(|e: LibraryEntry| -> bool { e.id != book_id })
+    if s.confirm_remove_id == .Some(book_id.clone()) { s.confirm_remove_id = .None }
+    if !was_active { return }
+    let next: Option<u64> = .None
+    for i in 0..s.library.len() {
+        if s.library[i].loaded_book.is_none() { continue }
+        if next is .Some(n) {
+            if s.library[i].last_opened > s.library[n].last_opened { next = .Some(i) }
+        } else {
+            next = .Some(i)
+        }
+    }
+    let screen = s.screen
+    if next is .Some(i) {
+        open_library_entry(mut s, i)
+        s.active_progress_dirty = s.library[i].dirty_progress
+    } else {
+        let book = core.sample_book()
+        let horizon = core.ReadingHorizon { book_id: book.id.clone(), parser_version: core.PARSER_VERSION }
+        s.library.push(make_sample_entry(book.clone()))
+        s.activate(move book, core.ReadingPos {}, move horizon, [], [])
+        s.active_progress_dirty = false
+    }
+    s.screen = screen
+}
+
+/// Puts a library entry whose text is in memory in the reader.
+priv fn open_library_entry(mut s: State, index: u64) {
+    if s.library[index].loaded_book is .Some(b) {
+        let book = b.clone()
+        let pos = s.library[index].current_pos
+        let horizon = validate_horizon(book, s.library[index].horizon)
+        let history = s.library[index].history.clone()
+        let bookmarks = s.library[index].bookmarks.clone()
+        s.activate(move book, pos, move horizon, move history, move bookmarks)
+    }
 }
 
 pub fn State.set_notice(mut s: State, move notice: str) {
@@ -302,25 +600,33 @@ pub fn take_file_picker_request(mut s: State) -> bool {
     true
 }
 
+/// "Ch. 2, ¶3" for a position, counting from one.
+pub fn place_label(pos: core.ReadingPos) -> str {
+    let chapter_no = pos.chapter.to_u64() + 1u64
+    let para_no = pos.para.to_u64() + 1u64
+    "Ch. $chapter_no, ¶$para_no"
+}
+
+/// Whether any reading has been confirmed.
+pub fn has_horizon(h: core.ReadingHorizon) -> bool { h.confirmed != core.ReadingPos {} }
+
 pub fn entry_progress_badge(entry: LibraryEntry, is_active: bool) -> str {
-    let at = entry.horizon.confirmed
+    let confirmed = has_horizon(entry.horizon)
     if !entry.horizon_validated {
-        let ch = entry.current_pos.chapter.to_u64() + 1u64
-        if (at != core.ReadingPos {}) {
-            let h_ch = at.chapter.to_u64() + 1u64
-            let h_para = at.para.to_u64() + 1u64
-            return "Saved · Ch. $h_ch, Para $h_para"
+        if confirmed {
+            let place = place_label(entry.horizon.confirmed)
+            return "Saved · $place"
         }
         if entry.current_pos != (core.ReadingPos {}) {
+            let ch = entry.current_pos.chapter.to_u64() + 1u64
             return "Saved · Ch. $ch"
         }
         return "Saved"
     }
-    if (at != core.ReadingPos {}) {
-        let chapter_no = at.chapter.to_u64() + 1u64
-        let para_no = at.para.to_u64() + 1u64
-        return "Horizon: Ch. $chapter_no, Para $para_no"
+    if confirmed {
+        let place = place_label(entry.horizon.confirmed)
+        return "Read to $place"
     }
-    if is_active { return "Open · Not started" }
+    if is_active { return "Open · Nothing confirmed" }
     "Not started"
 }

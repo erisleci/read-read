@@ -145,10 +145,6 @@ priv fn read_book_file_bounded(path: str) -> Result<Vec<u8>, str> needs { std.sy
 priv fn window_title(s: app_ui.State) -> str {
     match s.screen {
         .Library => "read-read — Library"
-        .Chapters => {
-            let title = s.book.title.clone()
-            if title.is_empty() { "read-read — Chapters" } else { "read-read — $title (Chapters)" }
-        }
         .Reader => {
             let title = s.book.title.clone()
             if title.is_empty() { "read-read" } else { "read-read — $title" }
@@ -168,6 +164,64 @@ priv fn chat_records_to_exchanges(records: Vec<storage.ChatMessageRecord>) -> Ve
         })
     }
     out
+}
+
+priv fn bookmark_records_to_marks(records: Vec<storage.BookmarkRecord>) -> Vec<app_ui.Bookmark> {
+    let out = Vec.with_capacity<app_ui.Bookmark>(records.len())
+    for r in records {
+        out.push(app_ui.Bookmark {
+            id: r.id
+            pos: core.ReadingPos { chapter: r.chapter, para: r.para, byte_offset: r.byte_offset }
+            excerpt: r.excerpt.clone()
+        })
+    }
+    out
+}
+
+/// The row that keeps a library entry's book listed after a restart.
+priv fn entry_book_record(entry: app_ui.LibraryEntry, now: i64) -> storage.BookRecord {
+    let format = if !entry.format.is_empty() {
+        entry.format.clone()
+    } else if is_sample_book_id(entry.id) {
+        "sample"
+    } else {
+        "txt"
+    }
+    storage.BookRecord {
+        id: entry.id.clone()
+        title: entry.title.clone()
+        author: entry.author.clone()
+        format
+        file_path: entry.file_path.clone()
+        parser_version: core.PARSER_VERSION
+        added_at: now
+        updated_at: now
+    }
+}
+
+priv fn apply_preferences(mut state: app_ui.State, prefs: storage.PreferencesRecord) {
+    state.theme = app_ui.Theme.from_str(prefs.theme)
+    state.font_family = app_ui.FontFamily.from_str(prefs.font_family)
+    state.font_pt = app_ui.clamp_font_pt(prefs.font_pt)
+    state.leading = app_ui.Leading.from_str(prefs.leading)
+    state.measure = app_ui.Measure.from_str(prefs.measure)
+    state.nav_open = prefs.nav_open
+    state.panel_open = prefs.panel_open
+    // Decides which panel stays when the window has room for one.
+    if prefs.panel_open && !prefs.nav_open { state.last_panel = .Companion }
+}
+
+priv fn preferences_record(state: app_ui.State, now: i64) -> storage.PreferencesRecord {
+    storage.PreferencesRecord {
+        theme: state.theme.as_str()
+        font_family: state.font_family.as_str()
+        font_pt: state.font_pt
+        leading: state.leading.as_str()
+        measure: state.measure.as_str()
+        nav_open: state.nav_open
+        panel_open: state.panel_open
+        updated_at: now
+    }
 }
 
 priv fn is_sample_book_id(book_id: str) -> bool {
@@ -202,6 +256,10 @@ pub struct HostSession {
     persisted_chats: Map<str, u64> = Map.new()
     blocked_progress_books: Set<str> = Set.new()
     blocked_chat_books: Set<str> = Set.new()
+    /// Books whose stored bookmarks could not be read, so none are written either.
+    blocked_bookmark_books: Set<str> = Set.new()
+    /// The stored preferences could not be read, so they are left as they are.
+    blocked_preferences: bool = false
 }
 
 pub fn HostSession.new() -> HostSession {
@@ -215,7 +273,25 @@ priv fn HostSession.next_timestamp(mut session: HostSession) -> i64 needs { std.
     next
 }
 
-/// Loads saved library entries, restores the last opened book (or imports CLI
+/// A book's stored bookmarks. When they cannot be read, writing them is blocked as well.
+priv fn HostSession.load_bookmarks(
+    mut session: HostSession,
+    mut store: storage.Store,
+    book_id: str,
+) -> Result<Vec<app_ui.Bookmark>, str> needs { std.sys.Fs } {
+    match (try store.list_bookmarks(book_id)) {
+        .Ok(rows) => {
+            let _ = session.blocked_bookmark_books.remove(book_id)
+            .Ok(bookmark_records_to_marks(rows))
+        }
+        .Err(e) => {
+            let _ = session.blocked_bookmark_books.insert(book_id.clone())
+            .Err(e.message())
+        }
+    }
+}
+
+/// Loads saved preferences and library entries, restores the last opened book (or imports CLI
 /// file paths), and returns the hydrated desktop UI state.
 pub fn HostSession.hydrate(
     mut session: HostSession,
@@ -223,6 +299,16 @@ pub fn HostSession.hydrate(
     open_paths: [str],
 ) -> app_ui.State needs { std.sys.Fs, std.sys.Clock } {
     let state = app_ui.State.for_desktop()
+    let prefs_notice = ""
+    match (try store.load_preferences()) {
+        .Ok(.Some(prefs)) => apply_preferences(mut state, prefs)
+        .Ok(.None) => ()
+        .Err(e) => {
+            session.blocked_preferences = true
+            let msg = e.message()
+            prefs_notice = "Saved reading settings could not be read, so changes to them will not be kept: $msg"
+        }
+    }
     let saved_books = try {
         store.list_books()?
     } catch {
@@ -247,6 +333,14 @@ pub fn HostSession.hydrate(
                 let _ = session.blocked_chat_books.insert(rec.id.clone())
                 if load_notice.is_empty() { load_notice = e.message() }
                 Vec.new<app_ui.Exchange>()
+            }
+        }
+
+        let bookmarks = match session.load_bookmarks(mut store, rec.id) {
+            .Ok(marks) => marks
+            .Err(msg) => {
+                if load_notice.is_empty() { load_notice = msg }
+                Vec.new<app_ui.Bookmark>()
             }
         }
 
@@ -296,12 +390,13 @@ pub fn HostSession.hydrate(
             format: rec.format.clone()
             file_path: rec.file_path.clone()
             chapter_count
-            chapter: current_pos.chapter
             current_pos
             horizon
             horizon_validated
             dirty_progress: false
             history
+            bookmarks
+            last_opened: rec.updated_at
             loaded_book
         })
     }
@@ -343,6 +438,10 @@ pub fn HostSession.hydrate(
 
     if !load_notice.is_empty() && state.status_notice.is_empty() {
         state.set_notice("Some saved library data could not be loaded: $load_notice")
+    }
+    if !prefs_notice.is_empty() {
+        let other = state.status_notice.clone()
+        state.set_notice(if other.is_empty() { prefs_notice } else { "$other $prefs_notice" })
     }
     session.last_saved_dirty_seq = state.dirty_seq
     state
@@ -398,8 +497,8 @@ priv fn HostSession.restore_book_record(
 }
 
 /// Imports a local `.txt` / `.md` / `.epub` file from disk, resolves its path,
-/// upserts it into SQLite, restores any existing validated progress/chat for its
-/// content hash, and opens it in the reader.
+/// upserts it into SQLite, restores any existing validated progress, chat and
+/// bookmarks for its content hash, and opens it in the reader.
 pub fn HostSession.import_file(
     mut session: HostSession,
     mut store: storage.Store,
@@ -497,10 +596,16 @@ priv fn HostSession.open_parsed_book(
         }
     }
 
+    let bookmarks = session.load_bookmarks(mut store, book_id)
+
     if hydrating {
         state.activate_hydrated_book(move book, fmt_str, abs_path, current_pos, move horizon, move history)
     } else {
         state.open_loaded_book(move book, fmt_str, abs_path, current_pos, move horizon, move history)
+    }
+    match move bookmarks {
+        .Ok(marks) => state.set_bookmarks(book_id, move marks)
+        .Err(msg) => if notice.is_empty() { notice = msg }
     }
     if !notice.is_empty() { state.set_notice(move notice) }
     session.last_saved_dirty_seq = state.dirty_seq
@@ -573,13 +678,102 @@ priv fn has_pending_work(session: HostSession, state: app_ui.State) -> bool {
     for entry in state.library {
         if entry.dirty_progress { return true }
         let already = session.persisted_chats.lookup(entry.id) ?? 0u64
-        if entry.history.len() > already { return true }
+        if entry.history.len() > already || has_unsaved_bookmark(entry.bookmarks) { return true }
+    }
+    if state.prefs_dirty && !session.blocked_preferences { return true }
+    if !state.pending_remove_bookmark_ids.is_empty() { return true }
+    has_unsaved_bookmark(state.bookmarks)
+}
+
+/// Whether any bookmark has no database row yet.
+priv fn has_unsaved_bookmark(bookmarks: Vec<app_ui.Bookmark>) -> bool {
+    for b in bookmarks {
+        if b.id == 0i64 { return true }
     }
     false
 }
 
-/// Persists dirty book metadata, reading progress, confirmed spoiler horizons,
-/// and newly appended chat messages to SQLite for all modified books.
+/// Stores changed preferences. They stay marked as changed until that worked.
+priv fn HostSession.flush_preferences(
+    mut session: HostSession,
+    mut store: storage.Store,
+    mut state: app_ui.State,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    if !state.prefs_dirty || session.blocked_preferences { return .Ok(()) }
+    let rec = preferences_record(state, session.next_timestamp())
+    if (try store.save_preferences(rec)) is .Err(e) { return .Err(e.message()) }
+    state.prefs_dirty = false
+    .Ok(())
+}
+
+/// Deletes removed bookmarks, then stores new ones and hands their row ids back.
+/// Work that failed is kept for the next flush. Returns the first problem met.
+priv fn HostSession.flush_bookmarks(
+    mut session: HostSession,
+    mut store: storage.Store,
+    mut state: app_ui.State,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let first_err = ""
+    let not_removed: Vec<i64> = []
+    for id in state.pending_remove_bookmark_ids {
+        if (try store.remove_bookmark(id)) is .Err(e) {
+            not_removed.push(id)
+            if first_err.is_empty() { first_err = e.message() }
+        }
+    }
+    state.pending_remove_bookmark_ids = not_removed
+
+    for i in 0..state.library.len() {
+        if !has_unsaved_bookmark(state.library[i].bookmarks) { continue }
+        let book_id = state.library[i].id.clone()
+        if session.blocked_bookmark_books.contains(book_id) {
+            let title = state.library[i].title.clone()
+            if first_err.is_empty() { first_err = "Refused to change unreadable saved bookmarks for \"$title\"." }
+            continue
+        }
+        // Without its book row a bookmark would not be found after a restart. An existing
+        // row is left alone, so marking a page does not reorder the library.
+        let book_ok = match (try store.get_book(book_id)) {
+            .Ok(.Some(_)) => true
+            .Ok(.None) => match (try store.upsert_book(entry_book_record(state.library[i], session.next_timestamp()))) {
+                .Ok(_) => true
+                .Err(e) => {
+                    if first_err.is_empty() { first_err = e.message() }
+                    false
+                }
+            }
+            .Err(e) => {
+                if first_err.is_empty() { first_err = e.message() }
+                false
+            }
+        }
+        if !book_ok { continue }
+        for j in 0..state.library[i].bookmarks.len() {
+            if state.library[i].bookmarks[j].id != 0i64 { continue }
+            let pos = state.library[i].bookmarks[j].pos
+            let added = try store.add_bookmark(storage.BookmarkRecord {
+                book_id: book_id.clone()
+                chapter: pos.chapter
+                para: pos.para
+                byte_offset: pos.byte_offset
+                excerpt: state.library[i].bookmarks[j].excerpt.clone()
+                created_at: session.next_timestamp()
+            })
+            if added is .Ok(id) {
+                state.library[i].bookmarks[j].id = id
+            } else if added is .Err(e) {
+                if first_err.is_empty() { first_err = e.message() }
+                break
+            }
+        }
+        if book_id == state.book.id { state.bookmarks = state.library[i].bookmarks.clone() }
+    }
+    if first_err.is_empty() { .Ok(()) } else { .Err(first_err) }
+}
+
+/// Persists changed preferences and bookmarks, dirty book metadata, reading
+/// progress, confirmed spoiler horizons, and newly appended chat messages to
+/// SQLite for all modified books.
 /// Only acknowledges work that actually succeeded.
 pub fn HostSession.flush_dirty(
     mut session: HostSession,
@@ -591,6 +785,11 @@ pub fn HostSession.flush_dirty(
 
     let save_err = ""
     let active_id = state.book.id.clone()
+
+    if session.flush_preferences(mut store, mut state) is .Err(msg) { save_err = msg }
+    if session.flush_bookmarks(mut store, mut state) is .Err(msg) {
+        if save_err.is_empty() { save_err = msg }
+    }
 
     // Persist dirty progress for every library entry (with active book last so it
     // gets the latest monotonic `updated_at` timestamp).
@@ -609,23 +808,7 @@ pub fn HostSession.flush_dirty(
             }
 
             let now = session.next_timestamp()
-            let fmt = if !state.library[i].format.is_empty() {
-                state.library[i].format.clone()
-            } else if is_sample_book_id(entry_id) {
-                "sample"
-            } else {
-                "txt"
-            }
-            let book_ok = match (try store.upsert_book(storage.BookRecord {
-                id: entry_id.clone()
-                title: state.library[i].title.clone()
-                author: state.library[i].author.clone()
-                format: fmt
-                file_path: state.library[i].file_path.clone()
-                parser_version: core.PARSER_VERSION
-                added_at: now
-                updated_at: now
-            })) {
+            let book_ok = match (try store.upsert_book(entry_book_record(state.library[i], now))) {
                 .Ok(_) => true
                 .Err(e) => {
                     if save_err.is_empty() { save_err = e.message() }
@@ -676,23 +859,7 @@ pub fn HostSession.flush_dirty(
             // Ensure the parent book row exists in SQLite so startup hydration
             // enumerates this book and restores its chat history.
             let now_book = session.next_timestamp()
-            let fmt = if !entry.format.is_empty() {
-                entry.format.clone()
-            } else if is_sample_book_id(entry.id) {
-                "sample"
-            } else {
-                "txt"
-            }
-            if (try store.upsert_book(storage.BookRecord {
-                id: entry.id.clone()
-                title: entry.title.clone()
-                author: entry.author.clone()
-                format: fmt
-                file_path: entry.file_path.clone()
-                parser_version: core.PARSER_VERSION
-                added_at: now_book
-                updated_at: now_book
-            })) is .Err(e) {
+            if (try store.upsert_book(entry_book_record(entry, now_book))) is .Err(e) {
                 if save_err.is_empty() { save_err = e.message() }
                 continue
             }
@@ -723,7 +890,7 @@ pub fn HostSession.flush_dirty(
     state.persisted_history_count = session.persisted_chats.lookup(active_id) ?? state.persisted_history_count
     if !save_err.is_empty() {
         session.last_failed_dirty_seq = .Some(state.dirty_seq)
-        state.set_notice("Could not save reading progress: $save_err")
+        state.set_notice("Could not save your changes: $save_err")
         return FlushOutcome { had_error: true, notice_changed: true }
     }
     session.last_failed_dirty_seq = .None
@@ -731,29 +898,61 @@ pub fn HostSession.flush_dirty(
     FlushOutcome {}
 }
 
+/// Deletes a book with everything stored about it, then takes it out of the app.
+/// If the delete fails, the book stays. The file on disk is never touched.
+priv fn HostSession.remove_book(
+    mut session: HostSession,
+    mut store: storage.Store,
+    mut state: app_ui.State,
+    book_id: str,
+) needs { std.sys.Fs } {
+    if is_sample_book_id(book_id) { return }
+    if (try store.delete_book(book_id)) is .Err(e) {
+        let msg = e.message()
+        state.set_notice("Could not remove the book: $msg")
+        return
+    }
+    let _ = session.persisted_chats.remove(book_id)
+    let _ = session.blocked_progress_books.remove(book_id)
+    let _ = session.blocked_chat_books.remove(book_id)
+    let _ = session.blocked_bookmark_books.remove(book_id)
+    if state.pending_load_book_id == .Some(book_id.clone()) { state.pending_load_book_id = .None }
+    state.forget_book(book_id)
+    // The book may have been what kept earlier changes from being saved, so try those again.
+    session.last_failed_dirty_seq = .None
+    state.set_notice("")
+}
+
 /// Runs desktop side effects requested by `app_ui` during the previous UI turn:
-/// 1) persist dirty state, 2) load any file-backed library book selected by the user,
-/// 3) open the native file picker when requested.
+/// 1) delete a removed book, 2) persist dirty state, 3) load any file-backed library
+/// book selected by the user, 4) open the native file picker when requested.
 /// Returns `true` if `state` was updated and the window should redraw.
 pub fn HostSession.step_effects(
     mut session: HostSession,
     mut store: storage.Store,
     mut state: app_ui.State,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    let changed = false
+    // Before the flush, so a removed book is never written again.
+    if state.pending_delete_book_id.clone() is .Some(book_id) {
+        state.pending_delete_book_id = .None
+        session.remove_book(mut store, mut state, book_id)
+        changed = true
+    }
+
     // Avoid busy-looping on a persistent save error when the user has not made
     // any new edits or requested any new host actions.
     let same_failed_seq = session.last_failed_dirty_seq == .Some(state.dirty_seq)
-    if same_failed_seq && state.pending_load_book_id.is_none() && !state.pending_open_picker {
-        return false
-    }
+    let wants_book = state.pending_load_book_id.is_some() || state.pending_open_picker
+    if same_failed_seq && !wants_book { return changed }
     let flush = session.flush_dirty(mut store, mut state)
     if flush.had_error {
         // Keep the error notice visible and avoid replacing unsaved state.
         state.pending_load_book_id = .None
         state.pending_open_picker = false
-        return !same_failed_seq
+        return changed || wants_book || !same_failed_seq
     }
-    let changed = flush.notice_changed
+    changed = changed || flush.notice_changed
 
     let pending = state.pending_load_book_id.clone()
     if pending is .Some(target_id) {
@@ -811,6 +1010,39 @@ pub fn HostSession.step_effects(
     changed
 }
 
+/// The face slot `app_ui` draws serif headings in; `ui.FACE_USER` holds the text face.
+priv const SERIF_BOLD_FACE: u8 = ui.FACE_USER + 1u8
+priv const WEIGHT_REGULAR: u8 = 0u8
+priv const WEIGHT_SEMIBOLD: u8 = 2u8
+
+/// Serif families to read in, best first. The toolkit draws an unknown family as sans.
+priv fn serif_families() -> Vec<str> {
+    ["Georgia", "Charter", "Noto Serif", "Liberation Serif", "DejaVu Serif", "Times New Roman"]
+}
+
+priv fn use_serif(mut r: ui.app.Runner<u8, app_ui.Msg>, family: str) needs { ui.WindowHost } {
+    r.font(ui.FACE_USER, family, WEIGHT_REGULAR)
+    r.font(SERIF_BOLD_FACE, family, WEIGHT_SEMIBOLD)
+}
+
+/// Settles on the first serif family that the open window can load.
+priv fn use_installed_serif(mut r: ui.app.Runner<u8, app_ui.Msg>) needs { ui.WindowHost } {
+    let handle = r.window_handle(0u8)
+    for family in serif_families() {
+        let name = std.bytes.of_str(family)
+        if ui.WindowHost.font(handle, ui.FACE_USER.to_u64(), name.view_of(), WEIGHT_REGULAR.to_u64()) == 1u64 {
+            use_serif(mut r, family)
+            return
+        }
+    }
+}
+
+priv fn window_spec(s: app_ui.State) -> ui.app.WindowSpec {
+    let spec = ui.app.WindowSpec.standard(1100.0, 760.0)
+    spec.theme = if s.theme.is_light() { .Light } else { .Dark }
+    spec
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let raw_args = std.os.args()
@@ -852,11 +1084,15 @@ pub fn main() -> u8 {
 
         let r = ui.app.Runner.open<u8, app_ui.Msg>()
         defer r.close()
+        use_serif(mut r, "Georgia")
         let open_failed = false
+        let serif_checked = false
+        // Reading keys work from the start, and again after a book opens from the library.
+        let focus_reader = true
         while r.next(
             mut state,
             |s: app_ui.State, mut sh: ui.app.Shell<u8, app_ui.Msg>| {
-                sh.window(0u8, window_title(s), 1100.0, 760.0)
+                sh.window_with(0u8, window_title(s), window_spec(s))
             },
             |_id: u8, s: app_ui.State, mut v: ui.View<app_ui.Msg>| {
                 app_ui.draw(s, mut v)
@@ -867,7 +1103,17 @@ pub fn main() -> u8 {
                 open_failed = true
                 break
             }
+            if !serif_checked {
+                serif_checked = true
+                use_installed_serif(mut r)
+            }
+            let reading = state.screen is .Reader
+            if focus_reader && reading {
+                focus_reader = false
+                if !r.send(mut state, 0u8, .FocusReader, app_ui.on) { focus_reader = true }
+            }
             if session.step_effects(mut store, mut state) {
+                focus_reader = focus_reader || (!reading && state.screen is .Reader)
                 r.invalidate_all()
                 r.wake_now()
             }

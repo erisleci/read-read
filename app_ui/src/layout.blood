@@ -1,0 +1,110 @@
+namespace app_ui
+
+pub const HEADER_H: f32 = 56.0
+pub const NAV_W: f32 = 280.0
+pub const COMPANION_W: f32 = 340.0
+
+/// How a side panel is on screen for the current window size.
+@derive(Copy, Eq)
+pub enum PaneMode {
+    Closed
+    /// Beside the reader, which gives up the width.
+    Docked
+    /// Over the whole window, leaving the reader's layout alone.
+    Sheet
+}
+
+/// Every size of the reader screen. It is settled before any text is wrapped and depends only
+/// on the window, the type settings and which panels are open, so selecting text, confirming
+/// a page or showing a notice cannot move a line.
+@derive(Copy)
+pub struct ReaderLayout {
+    vw: f32
+    vh: f32
+    nav: PaneMode
+    companion: PaneMode
+    /// At most one panel fits, so opening one closes the other.
+    solo: bool
+    compact: bool
+    center_x: f32
+    center_w: f32
+    footer_h: f32
+    /// The page-turn controls sit in the footer corners instead of the margins.
+    corner_edges: bool
+    column: f32
+    /// The window leaves less room than the chosen column width asks for.
+    column_limited: bool
+    pad_y: f32
+    title_pt: f32
+    size: PageBox
+}
+
+/// Which panels show, with the one used last winning when only one fits.
+priv fn pane_modes(nav_open: bool, companion_open: bool, last: SidePane, vw: f32) -> (PaneMode, PaneMode) {
+    let nav_wins = nav_open && (!companion_open || last is .Nav)
+    let companion_wins = companion_open && !nav_wins
+    if vw < 840.0 {
+        return (if nav_wins { .Sheet } else { .Closed }, if companion_wins { .Sheet } else { .Closed })
+    }
+    if vw < 900.0 {
+        return (if nav_open { .Docked } else { .Closed }, if companion_wins { .Sheet } else { .Closed })
+    }
+    if vw < 1180.0 {
+        return (if nav_wins { .Docked } else { .Closed }, if companion_wins { .Docked } else { .Closed })
+    }
+    (if nav_open { .Docked } else { .Closed }, if companion_open { .Docked } else { .Closed })
+}
+
+pub fn ReaderLayout.of(s: State, vw: f32, vh: f32) -> ReaderLayout {
+    let (nav, companion) = pane_modes(s.nav_open, s.panel_open, s.last_panel, vw)
+    let compact = vw < 840.0
+    let short = vh <= 610.0
+    let left: f32 = if nav is .Docked { NAV_W } else { 0.0 }
+    let right: f32 = if companion is .Docked { COMPANION_W } else { 0.0 }
+    let center_w = std.num.max(vw - left - right, 1.0)
+    let corner_edges = center_w < 600.0
+    let room = std.num.max(center_w - (if corner_edges { 44.0 } else { 108.0 }), 120.0)
+    let wanted = s.measure.em() * s.font_pt
+    let pad_y: f32 = if short { 6.0 } else if compact { 12.0 } else { 24.0 }
+    let footer_h: f32 = if compact { 82.0 } else { 64.0 }
+    let line_h = s.font_pt * s.leading.ratio()
+    let page_h = std.num.max(vh - HEADER_H - footer_h - pad_y * 2.0, line_h)
+    let opener_h: f32 = if short { 70.0 } else if compact { 94.0 } else { 130.0 }
+    ReaderLayout {
+        vw
+        vh
+        nav
+        companion
+        solo: vw < 1180.0
+        compact
+        center_x: left
+        center_w
+        footer_h
+        corner_edges
+        column: std.num.min(wanted, room)
+        column_limited: wanted > room
+        pad_y
+        title_pt: if short { 24.0 } else if compact { 28.0 } else { 36.0 }
+        size: PageBox { wrap_width: std.num.min(wanted, room), page_h, line_h, opener_h: opener_room(opener_h, page_h, line_h) }
+    }
+}
+
+/// The chapter opener's height, or nothing when it would leave no room for prose.
+priv fn opener_room(opener_h: f32, page_h: f32, line_h: f32) -> f32 {
+    if opener_h + line_h * 2.0 > page_h { 0.0 } else { opener_h }
+}
+
+/// Makes room in the opener for a chapter title of `lines` lines.
+pub fn ReaderLayout.grow_opener(mut l: ReaderLayout, lines: u64) {
+    if lines < 2u64 || l.size.opener_h == 0.0 { return }
+    let extra = (lines - 1u64).to_f32() * title_line_h(l.title_pt)
+    l.size.opener_h = opener_room(l.size.opener_h + extra, l.size.page_h, l.size.line_h)
+}
+
+priv fn title_line_h(title_pt: f32) -> f32 { title_pt * 1.2 }
+
+/// The top of the page area, below the header and the page padding.
+pub fn ReaderLayout.page_top(l: ReaderLayout) -> f32 { HEADER_H + l.pad_y }
+
+/// Height of the page plane between header and footer.
+pub fn ReaderLayout.plane_h(l: ReaderLayout) -> f32 { std.num.max(l.vh - HEADER_H - l.footer_h, 1.0) }

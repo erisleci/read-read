@@ -1,65 +1,434 @@
 namespace app_ui
 
+pub const FONT_MIN: f32 = 13.0
+pub const FONT_MAX: f32 = 28.0
+pub const FONT_DEFAULT: f32 = 19.0
+
+/// The four reading themes. `Dark` is the "Soft Dark" default.
+@derive(Copy, Eq)
+pub enum Theme { Light, Sepia, Dark, Black }
+
+@derive(Copy, Eq)
+pub enum FontFamily { Serif, Sans, Mono }
+
+@derive(Copy, Eq)
+pub enum Leading { Tight, Normal, Loose }
+
+@derive(Copy, Eq)
+pub enum Measure { Narrow, Medium, Wide }
+
+/// Opaque sRGB colors of one theme. Copper only ever marks the confirmed
+/// horizon or a withheld passage; accent colors everything that browses.
+@derive(Copy)
+pub struct Palette {
+    paper: u32
+    panel: u32
+    ink: u32
+    quiet: u32
+    rule: u32
+    hover: u32
+    selected: u32
+    accent: u32
+    on_accent: u32
+    copper: u32
+    selection: u32
+}
+
+/// Whether the paper is light, for the parts of a window the host draws.
+pub fn Theme.is_light(t: Theme) -> bool { t == .Light || t == .Sepia }
+
+pub fn Theme.palette(t: Theme) -> Palette {
+    match t {
+        .Light => Palette {
+            paper: 0xfcfbf7u32, panel: 0xf5f4eeu32, ink: 0x232923u32, quiet: 0x58615bu32
+            rule: 0xd9dcd3u32, hover: 0xe9ece5u32, selected: 0xdcebe5u32, accent: 0x17594fu32
+            on_accent: 0xffffffu32, copper: 0x934821u32, selection: 0xf1d7a7u32
+        }
+        .Sepia => Palette {
+            paper: 0xf6ebd3u32, panel: 0xf0e3c7u32, ink: 0x422e20u32, quiet: 0x67533eu32
+            rule: 0xd7c5a4u32, hover: 0xebdbbbu32, selected: 0xe6d5b0u32, accent: 0x434c28u32
+            on_accent: 0xfff8e7u32, copper: 0x803719u32, selection: 0xebc68eu32
+        }
+        .Dark => Palette {
+            paper: 0x1e2222u32, panel: 0x232929u32, ink: 0xe5e3d9u32, quiet: 0xb5beb7u32
+            rule: 0x3d4745u32, hover: 0x2d3635u32, selected: 0x303f3du32, accent: 0x9adbc6u32
+            on_accent: 0x142e29u32, copper: 0xf6b183u32, selection: 0x614629u32
+        }
+        .Black => Palette {
+            paper: 0x000000u32, panel: 0x0b0b0bu32, ink: 0xd3d0c9u32, quiet: 0xa39f99u32
+            rule: 0x353535u32, hover: 0x191919u32, selected: 0x242424u32, accent: 0xb1dbc9u32
+            on_accent: 0x141414u32, copper: 0xeaae7du32, selection: 0x503e24u32
+        }
+    }
+}
+
+pub fn Theme.as_str(t: Theme) -> str {
+    match t {
+        .Light => "light"
+        .Sepia => "sepia"
+        .Dark => "dark"
+        .Black => "black"
+    }
+}
+
+/// Unknown names give the default theme.
+pub fn Theme.from_str(name: str) -> Theme {
+    for t in THEMES {
+        if t.as_str() == name { return t }
+    }
+    .Dark
+}
+
+pub fn Theme.label(t: Theme) -> str {
+    match t {
+        .Light => "Light"
+        .Sepia => "Sepia"
+        .Dark => "Soft Dark"
+        .Black => "Black"
+    }
+}
+
+pub fn FontFamily.as_str(f: FontFamily) -> str {
+    match f {
+        .Serif => "serif"
+        .Sans => "sans"
+        .Mono => "mono"
+    }
+}
+
+/// Unknown names give the default typeface.
+pub fn FontFamily.from_str(name: str) -> FontFamily {
+    for f in FAMILIES {
+        if f.as_str() == name { return f }
+    }
+    .Serif
+}
+
+pub fn FontFamily.label(f: FontFamily) -> str {
+    match f {
+        .Serif => "Serif"
+        .Sans => "Sans"
+        .Mono => "Mono"
+    }
+}
+
+/// The face slot prose is set in. The host fills `ui.FACE_USER` with a serif.
+pub fn FontFamily.face(f: FontFamily) -> u8 {
+    match f {
+        .Serif => ui.FACE_USER
+        .Sans => ui.FACE_REGULAR
+        .Mono => ui.FACE_MONO
+    }
+}
+
+pub fn Leading.as_str(l: Leading) -> str {
+    match l {
+        .Tight => "tight"
+        .Normal => "normal"
+        .Loose => "loose"
+    }
+}
+
+/// Unknown names give the default line spacing.
+pub fn Leading.from_str(name: str) -> Leading {
+    for l in LEADINGS {
+        if l.as_str() == name { return l }
+    }
+    .Normal
+}
+
+pub fn Leading.label(l: Leading) -> str {
+    match l {
+        .Tight => "Tight"
+        .Normal => "Normal"
+        .Loose => "Loose"
+    }
+}
+
+/// Line height as a multiple of the type size.
+pub fn Leading.ratio(l: Leading) -> f32 {
+    match l {
+        .Tight => 1.38
+        .Normal => 1.62
+        .Loose => 1.88
+    }
+}
+
+pub fn Measure.as_str(m: Measure) -> str {
+    match m {
+        .Narrow => "narrow"
+        .Medium => "medium"
+        .Wide => "wide"
+    }
+}
+
+/// Unknown names give the default column width.
+pub fn Measure.from_str(name: str) -> Measure {
+    for m in MEASURES {
+        if m.as_str() == name { return m }
+    }
+    .Medium
+}
+
+pub fn Measure.label(m: Measure) -> str {
+    match m {
+        .Narrow => "Narrow"
+        .Medium => "Medium"
+        .Wide => "Wide"
+    }
+}
+
+/// Column width as a multiple of the type size.
+pub fn Measure.em(m: Measure) -> f32 {
+    match m {
+        .Narrow => 26.0
+        .Medium => 31.0
+        .Wide => 37.0
+    }
+}
+
+pub const THEMES: [Theme; 4] = [Theme.Light, Theme.Sepia, Theme.Dark, Theme.Black]
+pub const FAMILIES: [FontFamily; 3] = [FontFamily.Serif, FontFamily.Sans, FontFamily.Mono]
+pub const LEADINGS: [Leading; 3] = [Leading.Tight, Leading.Normal, Leading.Loose]
+pub const MEASURES: [Measure; 3] = [Measure.Narrow, Measure.Medium, Measure.Wide]
+
+/// A usable type size for any stored value, `NaN` and infinities included.
+pub fn clamp_font_pt(pt: f32) -> f32 {
+    if !std.f32.is_finite(pt) { return FONT_DEFAULT }
+    std.num.max(std.num.min(pt, FONT_MAX), FONT_MIN)
+}
+
 priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
-/// The warm dark reading theme, interned once per frame.
-@derive(Copy)
+/// Every style of the app, interned once per frame.
 pub struct Look {
-    page: ui.StyleId
-    bar: ui.StyleId
+    pal: Palette
+    // Surfaces.
+    paper: ui.StyleId
     panel: ui.StyleId
+    rule: ui.StyleId
     card: ui.StyleId
-    notice: ui.StyleId
-    badge: ui.StyleId
+    copper_card: ui.StyleId
+    quote: ui.StyleId
+    bubble: ui.StyleId
     mark: ui.StyleId
+    rail: ui.StyleId
+    rail_fill: ui.StyleId
+    tick: ui.StyleId
+    knob: ui.StyleId
+    copper_rule: ui.StyleId
+    selected_row: ui.StyleId
+    layer: ui.StyleId
+    backdrop: ui.StyleId
+    scrim: ui.StyleId
+    sheet: ui.StyleId
+    floating: ui.StyleId
+    pill: ui.StyleId
+    /// Marks where keyboard focus is while the page itself owns it.
+    page_focus: ui.StyleId
+    // Controls. `hit` is an invisible press target with an accessible name.
+    page_hit: ui.StyleId
+    hit: ui.StyleId
+    hit_card: ui.StyleId
     button: ui.StyleId
-    button_off: ui.StyleId
-    accent_button: ui.StyleId
-    title: ui.StyleId
-    heading: ui.StyleId
+    button_on: ui.StyleId
+    ghost: ui.StyleId
+    primary: ui.StyleId
+    confirm: ui.StyleId
+    danger: ui.StyleId
+    off: ui.StyleId
+    link: ui.StyleId
+    field: ui.StyleId
+    // Text.
+    reader_title: ui.StyleId
+    chapter_no: ui.StyleId
+    chapter_title: ui.StyleId
     body: ui.StyleId
-    ui_text: ui.StyleId
-    muted: ui.StyleId
+    heading: ui.StyleId
+    hero: ui.StyleId
+    label: ui.StyleId
+    label_strong: ui.StyleId
+    prose: ui.StyleId
+    meta: ui.StyleId
+    meta_center: ui.StyleId
     accent: ui.StyleId
+    copper: ui.StyleId
+    copper_center: ui.StyleId
+    glyph: ui.StyleId
+    glyph_quiet: ui.StyleId
+    glyph_edge: ui.StyleId
+    diamond: ui.StyleId
+    /// The dot in front of the section on screen.
+    dot: ui.StyleId
+    name_on: ui.StyleId
+    label_center: ui.StyleId
+    clear: ui.StyleId
+    hint: ui.StyleId
 }
 
 priv fn fill_style(mut v: ui.View<Msg>, color: u32, radius: f32) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(rgb(color)), radius })
+    v.style(ui.Style { bg: .Some(rgb(color)), radius, squircle: radius > 2.0 })
 }
 
-priv fn text_style(mut v: ui.View<Msg>, color: u32, size: f32, face: u8) -> ui.StyleId {
-    // Lines are wrapped here, so the host must not wrap them a second time.
-    v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font.sized(size, face), skip_text_measure: true })
+priv fn card_style(mut v: ui.View<Msg>, bg: u32, border: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(bg)), border: .Some(rgb(border)), border_w: 1.0, radius, squircle: true })
 }
 
-priv fn button_style(mut v: ui.View<Msg>, bg: u32, hover: u32, ink: u32) -> ui.StyleId {
+/// A card that floats over the page on its own layer, so opening it moves nothing.
+priv fn floating_style(mut v: ui.View<Msg>, pal: Palette, radius: f32, blocks_input: bool) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(rgb(bg))
-        hover_bg: .Some(rgb(hover))
-        color: .Some(rgb(ink))
-        radius: 6.0
-        pad: ui.Insets.xy(10.0, 6.0)
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        bg: .Some(rgb(pal.panel))
+        border: .Some(rgb(pal.rule))
+        border_w: 1.0
+        radius
+        squircle: true
+        shadow_blur: 28.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.30
+        overlay: true
+        blocks_input
     })
 }
 
-pub fn Look.of(mut v: ui.View<Msg>, font_pt: f32) -> Look {
+priv fn text_style(mut v: ui.View<Msg>, color: u32, size: f32, face: u8, align: ui.TextAlign) -> ui.StyleId {
+    // Lines are wrapped here, so the host must not wrap them a second time.
+    v.style(ui.Style {
+        color: .Some(rgb(color))
+        font: ui.Font.aligned(size, face, align)
+        text_trim: .Cap
+        skip_text_measure: true
+    })
+}
+
+@derive(Copy)
+priv struct ButtonInk {
+    bg: Option<u32> = Option.None
+    border: Option<u32> = Option.None
+    hover: u32
+    pressed: u32
+    ink: u32
+    face: u8 = 1u8
+}
+
+priv fn button_style(mut v: ui.View<Msg>, b: ButtonInk) -> ui.StyleId {
+    let bg = if b.bg is .Some(c) { rgb(c) } else { ui.Color.clear() }
+    let border = if b.border is .Some(c) { rgb(c) } else { ui.Color.clear() }
+    v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(rgb(b.hover))
+        pressed_bg: .Some(rgb(b.pressed))
+        border: .Some(border)
+        border_w: 1.0
+        color: .Some(rgb(b.ink))
+        radius: 7.0
+        squircle: true
+        pad: ui.Insets.zero()
+        text_trim: .Cap
+        font: ui.Font.aligned(13.0, b.face, .Center)
+    })
+}
+
+/// An invisible label over a full-size press target. What it looks like is drawn on top.
+priv fn hit_style(mut v: ui.View<Msg>, hover: Option<u32>, radius: f32) -> ui.StyleId {
+    let hover_bg = if hover is .Some(c) { rgb(c) } else { ui.Color.clear() }
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(hover_bg)
+        font: ui.Font.sized(0.0, 0u8)
+        pad: ui.Insets.zero()
+        radius
+        squircle: radius > 0.0
+    })
+}
+
+pub fn Look.of(mut v: ui.View<Msg>, theme: Theme, font_family: FontFamily, font_pt: f32, title_pt: f32) -> Look {
+    let pal = theme.palette()
+    let serif = ui.FACE_USER
+    let serif_strong = ui.FACE_USER + 1u8
+    let overlay = ui.Style { overlay: true, blocks_input: false }
     Look {
-        page: fill_style(mut v, 0x1c1916u32, 0.0)
-        bar: fill_style(mut v, 0x26221eu32, 0.0)
-        panel: fill_style(mut v, 0x221e1au32, 0.0)
-        card: fill_style(mut v, 0x2f2a24u32, 8.0)
-        notice: fill_style(mut v, 0x332b22u32, 0.0)
-        badge: fill_style(mut v, 0x453520u32, 4.0)
-        mark: fill_style(mut v, 0x6b4a24u32, 3.0)
-        button: button_style(mut v, 0x3a332cu32, 0x4a4138u32, 0xe8dfd0u32)
-        button_off: button_style(mut v, 0x2c2722u32, 0x2c2722u32, 0x7d7368u32)
-        accent_button: button_style(mut v, 0xd9a05bu32, 0xe8b26eu32, 0x1c1916u32)
-        title: text_style(mut v, 0xf1e8d9u32, 17.0, ui.FACE_SEMIBOLD)
-        heading: text_style(mut v, 0xf1e8d9u32, 24.0, ui.FACE_SEMIBOLD)
-        body: text_style(mut v, 0xe4dacau32, font_pt, ui.FACE_REGULAR)
-        ui_text: text_style(mut v, 0xe4dacau32, 13.0, ui.FACE_REGULAR)
-        muted: text_style(mut v, 0x9c9083u32, 12.0, ui.FACE_REGULAR)
-        accent: text_style(mut v, 0xd9a05bu32, 12.0, ui.FACE_SEMIBOLD)
+        pal
+        paper: fill_style(mut v, pal.paper, 0.0)
+        panel: fill_style(mut v, pal.panel, 0.0)
+        rule: fill_style(mut v, pal.rule, 0.0)
+        card: card_style(mut v, pal.panel, pal.rule, 12.0)
+        copper_card: card_style(mut v, pal.paper, pal.rule, 12.0)
+        quote: card_style(mut v, pal.hover, pal.rule, 10.0)
+        bubble: card_style(mut v, pal.selected, pal.rule, 12.0)
+        mark: fill_style(mut v, pal.selection, 2.0)
+        rail: fill_style(mut v, pal.rule, 1.5)
+        rail_fill: fill_style(mut v, pal.accent, 1.5)
+        tick: fill_style(mut v, pal.quiet, 0.0)
+        knob: v.style(ui.Style { bg: .Some(rgb(pal.accent)), border: .Some(rgb(pal.paper)), border_w: 2.0, corners: .Circle })
+        copper_rule: fill_style(mut v, pal.copper, 0.0)
+        selected_row: fill_style(mut v, pal.selected, 7.0)
+        layer: v.style(overlay)
+        backdrop: v.style(ui.Style { bg: .Some(ui.Color.clear()), overlay: true, blocks_input: true })
+        scrim: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000u32, 0.42)), overlay: true, blocks_input: true })
+        sheet: v.style(ui.Style { bg: .Some(rgb(pal.panel)), overlay: true, blocks_input: true })
+        floating: floating_style(mut v, pal, 12.0, true)
+        pill: floating_style(mut v, pal, 12.0, false)
+        page_focus: v.style(ui.Style { focus_for: page_id() })
+        page_hit: v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(ui.Color.clear())
+            pressed_bg: .Some(ui.Color.clear())
+            font: ui.Font.sized(0.0, 0u8)
+            pad: ui.Insets.zero()
+        })
+        hit: hit_style(mut v, .Some(pal.hover), 7.0)
+        hit_card: hit_style(mut v, .Some(pal.hover), 12.0)
+        button: button_style(mut v, ButtonInk { bg: .Some(pal.panel), border: .Some(pal.rule), hover: pal.hover, pressed: pal.selected, ink: pal.ink })
+        button_on: button_style(mut v, ButtonInk {
+            bg: .Some(pal.selected), border: .Some(pal.accent), hover: pal.selected, pressed: pal.selected, ink: pal.accent, face: ui.FACE_SEMIBOLD
+        })
+        ghost: button_style(mut v, ButtonInk { hover: pal.hover, pressed: pal.selected, ink: pal.ink })
+        primary: button_style(mut v, ButtonInk {
+            bg: .Some(pal.accent), border: .Some(pal.accent), hover: pal.ink, pressed: pal.accent, ink: pal.on_accent, face: ui.FACE_SEMIBOLD
+        })
+        confirm: button_style(mut v, ButtonInk {
+            bg: .Some(pal.panel), border: .Some(pal.copper), hover: pal.hover, pressed: pal.selected, ink: pal.copper, face: ui.FACE_SEMIBOLD
+        })
+        danger: button_style(mut v, ButtonInk {
+            bg: .Some(pal.copper), border: .Some(pal.copper), hover: pal.ink, pressed: pal.copper, ink: pal.paper, face: ui.FACE_SEMIBOLD
+        })
+        off: card_style(mut v, pal.panel, pal.rule, 7.0)
+        link: button_style(mut v, ButtonInk { hover: pal.hover, pressed: pal.selected, ink: pal.accent })
+        field: v.style(ui.Style {
+            bg: .Some(rgb(pal.paper))
+            border: .Some(rgb(pal.rule))
+            hover_border: .Some(rgb(pal.quiet))
+            border_w: 1.0
+            radius: 10.0
+            squircle: true
+            color: .Some(rgb(pal.ink))
+            caret_ink: .Some(rgb(pal.accent))
+            pad: ui.Insets.xy(10.0, 8.0)
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        })
+        reader_title: text_style(mut v, pal.quiet, 16.0, serif, .Center)
+        chapter_no: text_style(mut v, pal.quiet, 11.0, ui.FACE_SEMIBOLD, .Center)
+        chapter_title: text_style(mut v, pal.ink, title_pt, serif, .Center)
+        body: text_style(mut v, pal.ink, font_pt, font_family.face(), .Left)
+        heading: text_style(mut v, pal.ink, 15.0, ui.FACE_SEMIBOLD, .Left)
+        hero: text_style(mut v, pal.ink, 22.0, serif_strong, .Left)
+        label: text_style(mut v, pal.ink, 13.0, ui.FACE_REGULAR, .Left)
+        label_strong: text_style(mut v, pal.ink, 13.0, ui.FACE_SEMIBOLD, .Left)
+        prose: text_style(mut v, pal.ink, 14.0, ui.FACE_REGULAR, .Left)
+        meta: text_style(mut v, pal.quiet, 12.0, ui.FACE_REGULAR, .Left)
+        meta_center: text_style(mut v, pal.quiet, 12.0, ui.FACE_REGULAR, .Center)
+        accent: text_style(mut v, pal.accent, 13.0, ui.FACE_SEMIBOLD, .Left)
+        copper: text_style(mut v, pal.copper, 12.0, ui.FACE_SEMIBOLD, .Left)
+        copper_center: text_style(mut v, pal.copper, 11.0, ui.FACE_SEMIBOLD, .Center)
+        glyph: text_style(mut v, pal.ink, 16.0, ui.FACE_REGULAR, .Center)
+        glyph_quiet: text_style(mut v, pal.quiet, 13.0, ui.FACE_REGULAR, .Center)
+        glyph_edge: text_style(mut v, pal.quiet, 26.0, ui.FACE_REGULAR, .Center)
+        diamond: text_style(mut v, pal.copper, 11.0, ui.FACE_REGULAR, .Center)
+        dot: text_style(mut v, pal.accent, 10.0, ui.FACE_REGULAR, .Center)
+        name_on: text_style(mut v, pal.accent, 12.0, ui.FACE_SEMIBOLD, .Center)
+        label_center: text_style(mut v, pal.ink, 13.0, ui.FACE_REGULAR, .Center)
+        hint: text_style(mut v, pal.quiet, 13.0, ui.FACE_REGULAR, .Left)
+        clear: v.style(ui.Style { bg: .Some(ui.Color.clear()) })
     }
 }

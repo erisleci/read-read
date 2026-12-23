@@ -1,70 +1,220 @@
 namespace app_ui
 
-priv fn show_chapter(mut s: State, chapter: u32) {
-    s.chapter = chapter
-    s.page = 0u32
-    s.page_from_para = .None
-    s.current_pos = core.ReadingPos { chapter, para: 0u32, byte_offset: 0u64 }
-    s.selection = .None
-    s.anchor = .None
-    s.cursor_para = .None
-    s.active_progress_dirty = true
-    s.dirty_seq = s.dirty_seq + 1u64
+/// A press held this long selects the word under it.
+priv const HOLD_MS: i64 = 450i64
+/// A tap on a word waits this long for a second one before it turns the page.
+priv const DOUBLE_TAP_MS: i64 = 400i64
+/// How long a confirmation can be undone from its toast.
+priv const UNDO_SECONDS: i64 = 6i64
+
+priv fn next_token(mut s: State) -> u64 {
+    s.token = s.token + 1u64
+    s.token
 }
 
-priv fn show_page(mut s: State, chapter: u32, page: u32, para: u32) {
-    s.chapter = chapter
-    s.page = page
-    s.page_from_para = .None
-    s.current_pos = clamp_pos(s.book, core.ReadingPos { chapter, para, byte_offset: 0u64 })
-    s.selection = .None
-    s.anchor = .None
-    s.cursor_para = .None
-    s.active_progress_dirty = true
-    s.dirty_seq = s.dirty_seq + 1u64
+/// Shows `to`. Turning, jumping and scrubbing all end here, and none of them confirm anything.
+priv fn go_to(mut s: State, to: core.ReadingPos) {
+    s.reset_view()
+    s.current_pos = clamp_pos(s.book, to)
+    s.touch_progress()
 }
 
-/// Marks everything up to the end of paragraph `para` of the chapter on screen as read.
-priv fn confirm_to(mut s: State, para: u32) {
-    if s.chapter.to_u64() >= s.book.chapters.len() { return }
-    let ch = s.book.chapters[s.chapter.to_u64()]
-    if para.to_u64() >= ch.paragraphs.len() { return }
-    let end = ch.paragraphs[para.to_u64()].len()
-    s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { chapter: s.chapter, para, byte_offset: end })
-    s.active_progress_dirty = true
-    s.dirty_seq = s.dirty_seq + 1u64
+/// Goes to `to` and remembers where that left from.
+priv fn jump(mut s: State, to: core.ReadingPos) {
+    let target = clamp_pos(s.book, to)
+    if target != s.current_pos { s.back.push(s.current_pos) }
+    go_to(mut s, target)
+}
+
+/// Turns forward. A page that was itself reached in sequence counts as passed in sequence.
+priv fn turn_next(mut s: State, from_start: core.ReadingPos, from_end: core.ReadingPos, to: core.ReadingPos) {
+    let reached = later(s.horizon.confirmed, s.farthest_sequential_pos)
+    if !core.unread_between(s.book, reached, from_start) {
+        s.farthest_sequential_pos = later(reached, from_end)
+    }
+    go_to(mut s, to)
+}
+
+/// Whether text before `start` was jumped over: not confirmed, and not reached page by page.
+pub fn skipped_before(s: State, start: core.ReadingPos) -> bool {
+    core.unread_between(s.book, later(s.horizon.confirmed, s.farthest_sequential_pos), start)
+}
+
+/// The only place the horizon moves forward.
+priv fn commit_horizon(mut s: State, end: core.ReadingPos, mut cmds: ui.Cmds<Msg>) {
+    let token = next_token(mut s)
+    let before = s.horizon.clone()
+    s.undo = .Some(UndoConfirm { horizon: move before, farthest: s.farthest_sequential_pos, token })
+    s.horizon = core.ReadingHorizon.at(s.book, end)
+    s.farthest_sequential_pos = later(s.farthest_sequential_pos, s.horizon.confirmed)
+    s.catch_up = .None
+    s.touch_progress()
+    cmds.after(std.time.seconds(UNDO_SECONDS), .DismissToast { token })
+}
+
+/// Confirms the page from `start` to `end`, asking first if that would also confirm text
+/// that was jumped over.
+priv fn mark_page(mut s: State, start: core.ReadingPos, end: core.ReadingPos, mut cmds: ui.Cmds<Msg>) {
+    if clamp_pos(s.book, end) != end || !s.horizon.confirmed.is_before(end) { return }
+    if skipped_before(s, start) {
+        s.settings_open = false
+        s.catch_up = .Some(CatchUp { book_id: s.book.id.clone(), from: s.horizon.confirmed, end })
+        cmds.focus(catch_up_id("mark_all"))
+        return
+    }
+    commit_horizon(mut s, end, mut cmds)
+    // The control that was pressed is gone now, so the page takes the keyboard back.
+    cmds.focus(page_id())
 }
 
 priv fn word_at(s: State, para: u32, at: u64) -> Option<core.TextSelection> {
-    if s.chapter.to_u64() >= s.book.chapters.len() { return .None }
-    let ch = s.book.chapters[s.chapter.to_u64()]
+    let chapter = shown_pos(s).chapter
+    if chapter.to_u64() >= s.book.chapters.len() { return .None }
+    let ch = s.book.chapters[chapter.to_u64()]
     if para.to_u64() >= ch.paragraphs.len() { return .None }
     let (start, end) = core.word_bounds_at(ch.paragraphs[para.to_u64()], at)
-    .Some(core.TextSelection { chapter: s.chapter, para, start, end })
+    .Some(core.TextSelection { chapter, para, start, end })
 }
 
-priv fn non_empty(sel: core.TextSelection) -> Option<core.TextSelection> {
-    if sel.end > sel.start { .Some(sel) } else { .None }
+priv fn select(mut s: State, sel: core.TextSelection) {
+    if sel.end <= sel.start { return }
+    s.selection = .Some(sel)
+    s.display_anchor = .Some(core.ReadingPos { chapter: sel.chapter, para: sel.para, byte_offset: sel.start })
+}
+
+/// Drops the selection but leaves the page where the reader is looking.
+priv fn clear_selection(mut s: State) {
+    s.selection = .None
+    s.anchor = .None
+    s.gesture = .None
+    s.pending_tap = .None
+}
+
+/// Extends the selection from its first word to the word at `at`.
+priv fn select_to(mut s: State, para: u32, at: u64) {
+    let .Some(a) = s.anchor else { return }
+    let .Some(b) = word_at(s, para, at) else { return }
+    if a.para != b.para || a.chapter != b.chapter { return }
+    select(mut s, core.TextSelection { start: std.num.min(a.start, b.start), end: std.num.max(a.end, b.end), ..a })
+}
+
+priv fn start_selection(mut s: State, word: core.TextSelection) {
+    s.anchor = .Some(word)
+    s.pending_tap = .None
+    if s.gesture is .Some(g) { s.gesture = .Some(Gesture { selecting: true, ..g }) }
+    select(mut s, word)
+}
+
+/// Shift+arrow on the page: selects the first word, then grows or shrinks by a word.
+priv fn adjust_selection(mut s: State, forward: bool, from: core.ReadingPos) {
+    let .Some(sel) = s.selection else {
+        let .Some(text) = paragraph_text(s.book, from.chapter, from.para) else { return }
+        let at = from.byte_offset
+        while at < text.len() {
+            if word_at(s, from.para, at) is .Some(w) {
+                if w.end > w.start {
+                    start_selection(mut s, w)
+                    return
+                }
+            }
+            at = core.next_boundary(text, at)
+        }
+        return
+    }
+    let .Some(text) = paragraph_text(s.book, sel.chapter, sel.para) else { return }
+    if forward {
+        let at = sel.end
+        while at < text.len() {
+            at = core.next_boundary(text, at)
+            let (start, end) = core.word_bounds_at(text, at)
+            if start >= sel.end && end > start {
+                select(mut s, core.TextSelection { end, ..sel })
+                return
+            }
+        }
+        return
+    }
+    let at = sel.end
+    while at > sel.start {
+        at = text.floor_char_boundary(at - 1u64)
+        let (start, end) = core.word_bounds_at(text, at)
+        if end < sel.end && end > start && start >= sel.start {
+            select(mut s, core.TextSelection { end, ..sel })
+            return
+        }
+    }
+}
+
+priv fn paragraph_text(book: core.Book, chapter: u32, para: u32) -> Option<str> {
+    if chapter.to_u64() >= book.chapters.len() { return .None }
+    let ch = book.chapters[chapter.to_u64()]
+    if para.to_u64() >= ch.paragraphs.len() { return .None }
+    .Some(ch.paragraphs[para.to_u64()].clone())
+}
+
+priv fn run_tap(mut s: State, tap: TapAction, mut cmds: ui.Cmds<Msg>) {
+    match tap {
+        .None => ()
+        .ToggleChrome => s.chrome_visible = !s.chrome_visible
+        .Prev { to } => {
+            go_to(mut s, to)
+            cmds.focus(page_id())
+        }
+        .Next { from_start, from_end, to } => {
+            turn_next(mut s, from_start, from_end, to)
+            cmds.focus(page_id())
+        }
+    }
+}
+
+/// Where the page on screen is anchored: the selected passage while text reflows around it,
+/// else the reading position.
+pub fn shown_pos(s: State) -> core.ReadingPos { s.display_anchor ?? s.current_pos }
+
+/// Whether the whole selection lies before the confirmed horizon.
+pub fn selection_is_read(s: State) -> bool {
+    let .Some(sel) = s.selection else { return false }
+    if !s.horizon.is_valid(s.book) { return false }
+    let end = core.ReadingPos { chapter: sel.chapter, para: sel.para, byte_offset: sel.end }
+    !s.horizon.confirmed.is_before(end)
+}
+
+/// The selection the companion may be shown. One that crosses the horizon is withheld whole,
+/// because even its read half would be a misleading quote.
+priv fn safe_selection(s: State) -> Option<core.TextSelection> { if selection_is_read(s) { s.selection } else { .None } }
+
+/// The selected text when it may be quoted, shortened for a label, or `""`.
+pub fn safe_selection_label(s: State) -> str {
+    let .Some(sel) = safe_selection(s) else { return "" }
+    truncate_label(core.selected_text(s.book, sel))
+}
+
+priv fn truncate_label(text: str) -> str {
+    if text.len() <= 72u64 { return text.clone() }
+    let head: view str = text[0u64..text.floor_char_boundary(72u64)]
+    let trimmed = head.trim_end()
+    "$trimmed…"
 }
 
 priv fn char_count(text: str) -> u64 {
     let n: u64 = 0u64
-    for _c in text.chars() { n = n + 1u64 }
+    for _c in text.chars() { n += 1u64 }
     n
 }
 
 /// A deterministic stand-in for the assistant. It only ever quotes the
 /// spoiler-safe context, so it exercises the same boundary a real model will.
 priv fn mock_reply(s: State) -> str {
-    let ctx = core.build_spoiler_safe_context(s.book, s.horizon, s.selection, CONTEXT_BYTES)
+    let ctx = core.build_spoiler_safe_context(s.book, s.horizon, safe_selection(s), CONTEXT_BYTES)
+    let withheld = s.selection.is_some() && !selection_is_read(s)
     if ctx.allowed_excerpt.is_empty() {
-        return "Nothing is confirmed as read yet, so no book text was included. Tap a paragraph, then confirm it."
+        return "Nothing is confirmed as read yet, so no book text was included. Mark a page read to share it."
     }
-    let about = if ctx.selected_text.len() > 0u64 {
-        let passage = ctx.selected_text.clone()
-        "You asked about \"$passage\"."
-    } else if s.selection is .Some(_) {
+    let about = if withheld {
         "Your selection is past your horizon, so it was withheld."
+    } else if !ctx.selected_text.is_empty() {
+        let passage = truncate_label(ctx.selected_text)
+        "You asked about “$passage”."
     } else {
         "No passage is selected."
     }
@@ -74,99 +224,310 @@ priv fn mock_reply(s: State) -> str {
     "$about I used $count characters of spoiler-safe context, ending at chapter $chapter_no, paragraph $para_no. (Mock reply.)"
 }
 
+/// Sends `question` with only confirmed text behind it. The place kept with the exchange is
+/// never past the horizon either.
 priv fn ask(mut s: State, move question: str) {
     let answer = mock_reply(s)
-    let para = s.cursor_para ?? 0u32
+    let at = s.horizon.confirmed
+    if safe_selection(s) is .Some(sel) { at = core.ReadingPos { chapter: sel.chapter, para: sel.para } }
     let selection = safe_selection_label(s)
-    s.history.push(Exchange { question, answer, chapter: s.chapter, para, selection })
+    s.history.push(Exchange { question, answer, chapter: at.chapter, para: at.para, selection })
+    open_companion(mut s)
+    s.touch()
+}
+
+priv fn open_companion(mut s: State) {
+    s.last_panel = .Companion
+    if s.panel_open { return }
     s.panel_open = true
-    s.dirty_seq = s.dirty_seq + 1u64
+    s.touch_prefs()
 }
 
-/// The selected text, shortened for on-screen reader display chips only.
-pub fn selection_label(s: State) -> str {
-    let .Some(sel) = s.selection else { return "" }
-    truncate_label(core.selected_text(s.book, sel))
+priv fn close_sheets(mut s: State) {
+    if !s.nav_open && !s.panel_open { return }
+    s.nav_open = false
+    s.panel_open = false
+    s.touch_prefs()
 }
 
-/// The spoiler-safe portion of the selection for assistant-bound prompts.
-priv fn safe_selection_label(s: State) -> str {
-    let ctx = core.build_spoiler_safe_context(s.book, s.horizon, s.selection, CONTEXT_BYTES)
-    truncate_label(ctx.selected_text)
+/// Closes whatever is on top, one layer at a time.
+priv fn dismiss_top(mut s: State, sheet: bool, mut cmds: ui.Cmds<Msg>) {
+    if s.catch_up.is_some() {
+        s.catch_up = .None
+        cmds.focus(page_id())
+    } else if s.settings_open {
+        s.settings_open = false
+        cmds.focus(settings_button_id())
+    } else if s.selection.is_some() {
+        clear_selection(mut s)
+        cmds.focus(page_id())
+    } else if sheet {
+        close_sheets(mut s)
+        cmds.focus(page_id())
+    } else if s.scrub_preview.is_some() {
+        s.scrub_preview = .None
+    } else {
+        s.status_notice = ""
+    }
 }
 
-priv fn truncate_label(text: str) -> str {
-    if text.len() <= 48u64 { return text.clone() }
-    let head = text[0u64..text.floor_char_boundary(48u64)].clone()
-    "$head..."
+priv fn add_bookmark(mut s: State, pos: core.ReadingPos, move excerpt: str) {
+    let at = clamp_pos(s.book, pos)
+    let insert = s.bookmarks.len()
+    for i in 0..s.bookmarks.len() {
+        if s.bookmarks[i].pos == at { return }
+        if at.is_before(s.bookmarks[i].pos) {
+            insert = i
+            break
+        }
+    }
+    let added: Vec<Bookmark> = []
+    for i in 0..s.bookmarks.len() {
+        if i == insert { added.push(Bookmark { pos: at, excerpt: excerpt.clone() }) }
+        added.push(s.bookmarks[i].clone())
+    }
+    if insert == s.bookmarks.len() { added.push(Bookmark { pos: at, excerpt }) }
+    s.bookmarks = added
+    s.touch()
 }
 
-pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+priv fn remove_bookmark(mut s: State, pos: core.ReadingPos) {
+    for b in s.bookmarks {
+        if b.pos == pos && b.id != 0i64 {
+            s.pending_remove_bookmark_ids.push(b.id)
+            break
+        }
+    }
+    s.bookmarks.retain(|b: Bookmark| -> bool { b.pos != pos })
+    s.touch()
+}
+
+priv fn select_book(mut s: State, index: u64) {
+    if index >= s.library.len() { return }
+    s.sync_active_to_library()
+    s.confirm_remove_id = .None
+    // Desktop file-backed books always revalidate against disk so external edits
+    // cannot serve stale content or reuse an obsolete spoiler horizon.
+    let needs_disk_load = s.desktop_mode && !s.library[index].file_path.is_empty()
+    if s.library[index].id == s.book.id && !needs_disk_load {
+        s.screen = .Reader
+        s.status_notice = ""
+        return
+    }
+    if needs_disk_load || s.library[index].loaded_book.is_none() {
+        s.pending_load_book_id = .Some(s.library[index].id.clone())
+        s.status_notice = "Loading book..."
+        return
+    }
+    let id = s.library[index].id.clone()
+    open_library_entry(mut s, index)
+    s.mark_opened(id)
+    s.touch_progress()
+}
+
+priv fn ask_about_selection(mut s: State, define: bool) {
+    if s.selection.is_none() { return }
+    let label = safe_selection_label(s)
+    if define {
+        ask(mut s, if label.is_empty() { "Define the selected passage in context." } else { "Define “$label” in context." })
+    } else {
+        ask(mut s, if label.is_empty() { "Who or what is the selected passage?" } else { "Who or what is “$label”?" })
+    }
+}
+
+priv fn on_press(mut s: State, para: u32, at: u64, pressed_word: bool, mut cmds: ui.Cmds<Msg>) {
+    let word = word_at(s, para, at)
+    let on_word = pressed_word
+    let pending = s.pending_tap
+    s.pending_tap = .None
+    if pending is .Some(first) {
+        if on_word && word == .Some(first.word) {
+            let token = next_token(mut s)
+            s.gesture = .Some(Gesture { token, word, on_word })
+            start_selection(mut s, first.word)
+            return
+        }
+        // The first tap was a tap after all. The page it leaves is not the one pressed now.
+        run_tap(mut s, first.tap, mut cmds)
+        if first.tap != TapAction.None && first.tap != TapAction.ToggleChrome {
+            word = .None
+            on_word = false
+        }
+    }
+    let token = next_token(mut s)
+    s.gesture = .Some(Gesture { token, word, on_word })
+    if on_word { cmds.after(std.time.millis(HOLD_MS), .Page { event: .Hold { token } }) }
+}
+
+priv fn on_drag(mut s: State, para: u32, at: u64) {
+    let .Some(g) = s.gesture else { return }
+    if !g.selecting {
+        let .Some(w) = g.word else { return }
+        s.anchor = .Some(w)
+        s.gesture = .Some(Gesture { selecting: true, ..g })
+    }
+    select_to(mut s, para, at)
+}
+
+priv fn on_release(mut s: State, tap: TapAction, mut cmds: ui.Cmds<Msg>) {
+    let .Some(g) = s.gesture else { return }
+    s.gesture = .None
+    if g.selecting { return }
+    // A tap with a passage selected only lets go of the passage.
+    let action = if s.selection.is_some() { TapAction.None } else { tap }
+    clear_selection(mut s)
+    if g.on_word && g.word is .Some(w) {
+        s.pending_tap = .Some(PendingTap { token: g.token, word: w, tap: action })
+        cmds.after(std.time.millis(DOUBLE_TAP_MS), .Page { event: .TapElapsed { token: g.token } })
+        return
+    }
+    run_tap(mut s, action, mut cmds)
+}
+
+priv fn on_page(mut s: State, event: PageEvent, mut cmds: ui.Cmds<Msg>) {
+    match event {
+        .Press { para, at, on_word } => on_press(mut s, para, at, on_word, mut cmds)
+        .PressBlank => on_press(mut s, std.u32.MAX, 0u64, false, mut cmds)
+        .Drag { para, at } => on_drag(mut s, para, at)
+        .Release { tap } => on_release(mut s, tap, mut cmds)
+        .Cancel => s.gesture = .None
+        .Hold { token } => {
+            let .Some(g) = s.gesture else { return }
+            if g.token != token || g.selecting { return }
+            if g.word is .Some(w) { start_selection(mut s, w) }
+        }
+        .TapElapsed { token } => {
+            let .Some(p) = s.pending_tap else { return }
+            if p.token != token { return }
+            s.pending_tap = .None
+            run_tap(mut s, p.tap, mut cmds)
+        }
+        .Adjust { forward, from } => adjust_selection(mut s, forward, from)
+        .Enter => {
+            if s.selection.is_some() {
+                cmds.focus(pill_id(if selection_is_read(s) { "ask" } else { "clear" }))
+            } else {
+                s.chrome_visible = !s.chrome_visible
+            }
+        }
+    }
+}
+
+priv fn apply_setting(mut s: State, setting: Setting) {
+    match setting {
+        .Theme { theme } => s.theme = theme
+        .Family { family } => s.font_family = family
+        .FontPt { pt } => s.font_pt = std.f32.round(clamp_font_pt(pt))
+        .Leading { leading } => s.leading = leading
+        .Measure { measure } => s.measure = measure
+    }
+    s.touch_prefs()
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
-        .PrevChapter => if s.chapter > 0u32 && !s.book.chapters.is_empty() {
-            show_chapter(mut s, s.chapter - 1u32)
+        .TurnNext { from_start, from_end, to } => {
+            turn_next(mut s, from_start, from_end, to)
+            cmds.focus(page_id())
         }
-        .NextChapter => if s.chapter.to_u64() + 1u64 < s.book.chapters.len() {
-            show_chapter(mut s, s.chapter + 1u32)
+        .TurnPrev { to } => {
+            go_to(mut s, to)
+            cmds.focus(page_id())
         }
-        .GoPage { chapter, page, para } => {
-            if chapter.to_u64() < s.book.chapters.len() {
-                show_page(mut s, chapter, page, para)
+        .Jump { to, close_sheet } => {
+            jump(mut s, to)
+            s.go_to = ""
+            s.go_to_failed = false
+            s.screen = .Reader
+            if close_sheet { close_sheets(mut s) }
+            cmds.focus(page_id())
+        }
+        .JumpBack => if s.back.len() > 0u64 {
+            let last = s.back.len() - 1u64
+            let to = s.back[last]
+            s.back.truncate(last)
+            go_to(mut s, to)
+            cmds.focus(page_id())
+        }
+        .PreviewScrub { to, start } => {
+            if start { s.scrub_cancelled = false }
+            if !s.scrub_cancelled { s.scrub_preview = .Some(clamp_pos(s.book, to)) }
+        }
+        .CommitScrub { to } => {
+            let cancelled = s.scrub_cancelled
+            s.scrub_cancelled = false
+            s.scrub_preview = .None
+            if !cancelled { jump(mut s, to) }
+        }
+        .CancelScrub => {
+            s.scrub_cancelled = s.scrub_preview.is_some()
+            s.scrub_preview = .None
+        }
+        .Nudge { to } => {
+            if s.nudging { go_to(mut s, to) } else { jump(mut s, to) }
+            s.nudging = true
+        }
+        .GoToChanged { value } => {
+            s.go_to = value
+            s.go_to_failed = false
+        }
+        .GoToFailed => s.go_to_failed = true
+
+        .MarkPage { start, end } => mark_page(mut s, start, end, mut cmds)
+        .ConfirmSkipped => if s.catch_up is .Some(c) {
+            let end = c.end
+            let same_book = c.book_id == s.book.id
+            s.catch_up = .None
+            if same_book && s.horizon.confirmed.is_before(end) { commit_horizon(mut s, end, mut cmds) }
+            cmds.focus(page_id())
+        }
+        .CancelCatchUp => {
+            s.catch_up = .None
+            cmds.focus(page_id())
+        }
+        .CatchUpGoToHorizon => {
+            s.catch_up = .None
+            jump(mut s, s.horizon.confirmed)
+            cmds.focus(page_id())
+        }
+        .GoToHorizon { close_sheet } => {
+            jump(mut s, s.horizon.confirmed)
+            if close_sheet { close_sheets(mut s) }
+            cmds.focus(page_id())
+        }
+        .UndoConfirm => if s.undo is .Some(u) {
+            let horizon = u.horizon.clone()
+            let farthest = u.farthest
+            s.undo = .None
+            if horizon.book_id == s.book.id {
+                s.horizon = horizon
+                s.farthest_sequential_pos = farthest
+                s.touch_progress()
             }
+            cmds.focus(page_id())
         }
-        .FontSmaller => {
-            s.font_pt = std.num.max(s.font_pt - 2.0, FONT_MIN)
-            s.page_from_para = .Some(s.current_pos.para)
+        .DismissToast { token } => if s.undo is .Some(u) {
+            if u.token == token { s.undo = .None }
         }
-        .FontLarger => {
-            s.font_pt = std.num.min(s.font_pt + 2.0, FONT_MAX)
-            s.page_from_para = .Some(s.current_pos.para)
-        }
-        .ConfirmHere => if s.cursor_para is .Some(p) { confirm_to(mut s, p) }
-        .FinishChapter => {
-            if s.chapter.to_u64() < s.book.chapters.len() {
-                let n = s.book.chapters[s.chapter.to_u64()].paragraphs.len()
-                if n > 0u64 { confirm_to(mut s, (n - 1u64).to_u32()) }
-            }
-        }
-        .TogglePanel => s.panel_open = !s.panel_open
-        .SelectStart { para, at } => {
-            s.cursor_para = .Some(para)
-            s.current_pos = clamp_pos(s.book, core.ReadingPos { chapter: s.chapter, para, byte_offset: at })
-            s.active_progress_dirty = true
-            s.dirty_seq = s.dirty_seq + 1u64
-            s.anchor = word_at(s, para, at)
-            s.selection = if s.anchor is .Some(word) { non_empty(word) } else { .None }
-        }
-        .SelectDrag { para, at } => {
-            let .Some(a) = s.anchor else { return }
-            let .Some(b) = word_at(s, para, at) else { return }
-            if a.para != b.para || a.chapter != b.chapter { return }
-            let start = std.num.min(a.start, b.start)
-            let end = std.num.max(a.end, b.end)
-            s.selection = non_empty(core.TextSelection { start, end, ..a })
-        }
+
+        .FocusReader => if s.screen is .Reader { cmds.focus(page_id()) }
         .ClearSelection => {
-            s.selection = .None
-            s.anchor = .None
+            clear_selection(mut s)
+            cmds.focus(page_id())
         }
-        .Define => if s.selection is .Some(_) {
-            let label = safe_selection_label(s)
-            if label.is_empty() {
-                ask(mut s, "Define the selected passage in context.")
-            } else {
-                ask(mut s, "Define \"$label\" in context.")
-            }
+        .DismissTop { sheet } => dismiss_top(mut s, sheet, mut cmds)
+
+        .AddBookmark { pos, excerpt } => add_bookmark(mut s, pos, move excerpt)
+        .RemoveBookmark { pos } => remove_bookmark(mut s, pos)
+
+        .AskSelection { composer } => {
+            open_companion(mut s)
+            cmds.focus(composer)
         }
-        .WhoIs => if s.selection is .Some(_) {
-            let label = safe_selection_label(s)
-            if label.is_empty() {
-                ask(mut s, "Who or what is the selected passage?")
-            } else {
-                ask(mut s, "Who or what is \"$label\"?")
-            }
-        }
+        .Define => ask_about_selection(mut s, true)
+        .WhoIs => ask_about_selection(mut s, false)
         .Recap => ask(mut s, "Recap the story so far.")
+        .KeyIdeas => ask(mut s, "What are the key ideas so far?")
         .InputChanged { value } => s.input = value
         .Send => {
             let question = s.input.trim().clone()
@@ -175,72 +536,65 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 ask(mut s, move question)
             }
         }
-        .OpenLibrary => {
+
+        .OpenLibrary { close_sheet } => {
+            if close_sheet { close_sheets(mut s) }
             s.sync_active_to_library()
-            s.selection = .None
-            s.anchor = .None
+            s.reset_view()
+            s.settings_open = false
+            s.library_query = ""
+            s.confirm_remove_id = .None
             s.screen = .Library
-        }
-        .OpenChapters => {
-            s.selection = .None
-            s.anchor = .None
-            s.screen = .Chapters
         }
         .BackToReader => {
             s.screen = .Reader
-        }
-        .JumpChapter { index } => {
-            if index.to_u64() < s.book.chapters.len() {
-                if index != s.chapter {
-                    show_chapter(mut s, index)
-                }
-                s.screen = .Reader
-            }
+            cmds.focus(page_id())
         }
         .SelectBook { index } => {
-            if index >= s.library.len() { return }
-            s.sync_active_to_library()
-            // Desktop file-backed books always revalidate against disk so external edits
-            // cannot serve stale content or reuse an obsolete spoiler horizon.
-            let needs_disk_load = s.desktop_mode && !s.library[index].file_path.is_empty()
-            if s.library[index].id == s.book.id && !needs_disk_load {
-                s.screen = .Reader
-                s.status_notice = ""
-                return
-            }
-            if !needs_disk_load && s.library[index].loaded_book is .Some(b) {
-                let book = b.clone()
-                let pos = clamp_pos(book, s.library[index].current_pos)
-                let horizon = validate_horizon(book, s.library[index].horizon)
-                let history = s.library[index].history.clone()
-                s.book = book
-                s.chapter = pos.chapter
-                s.page = 0u32
-                s.page_from_para = if pos.para > 0u32 || pos.byte_offset > 0u64 { .Some(pos.para) } else { .None }
-                s.current_pos = pos
-                s.horizon = horizon
-                s.history = history
-                s.selection = .None
-                s.anchor = .None
-                s.cursor_para = if pos.para > 0u32 || pos.byte_offset > 0u64 { .Some(pos.para) } else { .None }
-                s.input = ""
-                s.pending_load_book_id = .None
-                s.active_progress_dirty = true
-                s.persisted_history_count = s.history.len()
-                s.screen = .Reader
-                s.status_notice = ""
-                s.dirty_seq = s.dirty_seq + 1u64
-            } else {
-                s.pending_load_book_id = .Some(s.library[index].id.clone())
-                s.status_notice = "Loading book..."
-            }
+            select_book(mut s, index)
+            if s.screen is .Reader { cmds.focus(page_id()) }
         }
         .RequestOpenBook => {
             s.pending_open_picker = true
             s.status_notice = ""
         }
-        .DismissNotice => {
-            s.status_notice = ""
+        .LibraryQueryChanged { value } => s.library_query = value
+        .SortLibrary { by } => s.library_sort = by
+        .AskRemoveBook { id } => s.confirm_remove_id = .Some(id)
+        .CancelRemoveBook => s.confirm_remove_id = .None
+        .RemoveBook { id } => {
+            s.confirm_remove_id = .None
+            // The host deletes the stored copy first, so a failure there keeps the book.
+            if s.desktop_mode { s.pending_delete_book_id = .Some(id) } else { s.forget_book(id) }
+        }
+        .DismissNotice => s.status_notice = ""
+
+        .Page { event } => on_page(mut s, event, mut cmds)
+        .ToggleChrome => s.chrome_visible = !s.chrome_visible
+        .Set { setting } => apply_setting(mut s, setting)
+        .SetNav { open, solo } => {
+            s.nav_open = open
+            if solo { s.panel_open = false }
+            if open { s.last_panel = .Nav } else { cmds.focus(page_id()) }
+            s.touch_prefs()
+        }
+        .SetCompanion { open, solo } => {
+            s.panel_open = open
+            if solo { s.nav_open = false }
+            if open { s.last_panel = .Companion } else { cmds.focus(page_id()) }
+            s.touch_prefs()
+        }
+        .ChooseTab { tab } => s.nav_tab = tab
+        .FilterChanged { value } => s.toc_filter = value
+        .ToggleMaskAhead => s.toc_mask_ahead = !s.toc_mask_ahead
+        .SetFold { entry, open } => s.toc_folds.insert(entry, if open { .Open } else { .Closed })
+        .ToggleSettings => {
+            s.settings_open = !s.settings_open
+            if s.settings_open { cmds.focus(settings_id("close")) }
+        }
+        .CloseSettings => {
+            s.settings_open = false
+            cmds.focus(page_id())
         }
     }
 }

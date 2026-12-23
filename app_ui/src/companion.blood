@@ -1,0 +1,129 @@
+namespace app_ui
+
+/// What the companion may use, as shown on its horizon card.
+pub fn shield_label(s: State) -> str {
+    if !has_horizon(s.horizon) { return "Nothing confirmed yet" }
+    let place = place_label(s.horizon.confirmed)
+    "Spoiler horizon · $place"
+}
+
+/// The confirm action for the page on screen, or `.None` when it is already confirmed.
+priv fn mark_msg(s: State, turn: PageTurn) -> Option<Msg> {
+    if turn.count == 0u32 || !s.horizon.confirmed.is_before(turn.end) { return .None }
+    .Some(.MarkPage { start: turn.start, end: turn.end })
+}
+
+/// Whether the horizon is on some other page than the one on screen.
+priv fn horizon_elsewhere(s: State, turn: PageTurn) -> bool {
+    let at = s.horizon.confirmed
+    has_horizon(s.horizon) && (at.is_before(turn.start) || turn.end.is_before(at))
+}
+
+pub fn companion_panel(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, width: f32, um: UiMetrics, look: Look) {
+    let sheet = l.companion is .Sheet
+    let inner = width - 32.0
+    v.col("companion", ui.Box { w: fixed(width), h: .Fill, style: look.panel }) { mut v =>
+        panel_head(mut v, "✦ Companion", "Close companion", look, .SetCompanion { open: false, solo: l.solo })
+        horizon_card(s, mut v, turn, sheet, inner, um, look)
+        v.col(s.book.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("chat_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("log", ui.Box { w: .Fill, gap: 18.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+                    if s.history.is_empty() {
+                        empty_chat(s, mut v, turn, inner, um, look)
+                    }
+                    // Newest first, so a reply is visible without scrolling.
+                    let i = s.history.len()
+                    while i > 0u64 {
+                        i -= 1u64
+                        exchange(mut v, i, s.history[i], inner, um, look)
+                    }
+                }
+            }
+        }
+        rule(mut v, "rule", look)
+        composer(s, mut v, inner, um, look)
+    }
+}
+
+priv fn horizon_card(s: State, mut v: ui.View<Msg>, turn: PageTurn, sheet: bool, inner: f32, um: UiMetrics, look: Look) {
+    v.col("horizon", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        v.col("card", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: look.copper_card }) { mut v =>
+            let label = shield_label(s)
+            one_line(mut v, "place", "◆ $label", inner - 24.0, 18.0, um.strong, look.copper)
+            v.row("actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                let mark_w = inner - 24.0 - (if horizon_elsewhere(s, turn) { 104.0 } else { 0.0 })
+                if horizon_elsewhere(s, turn) {
+                    v.button_box("go", "Go to horizon", fixed(96.0), fixed(34.0), look.button, .GoToHorizon { close_sheet: sheet })
+                }
+                let long = mark_w >= 200.0
+                if mark_msg(s, turn) is .Some(msg) {
+                    v.button_box("mark", if long { "Mark read to end of this page" } else { "Mark page read" }, fixed(mark_w), fixed(34.0), look.confirm, msg.clone())
+                } else {
+                    off_button(mut v, "mark", if long { "✓ This page is confirmed" } else { "✓ Page read" }, mark_w, 34.0, look)
+                }
+            }
+        }
+    }
+}
+
+priv fn empty_chat(s: State, mut v: ui.View<Msg>, turn: PageTurn, inner: f32, um: UiMetrics, look: Look) {
+    v.col("empty", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+        text_lines(mut v, "note", "Ask about what you have read. The companion is only given text before your horizon, and turning pages never moves it.", inner, 21.0, um.prose, look.prose)
+        if has_horizon(s.horizon) {
+            v.button_box("recap", "Recap recent pages", fixed(button_w(um, "Recap recent pages")), fixed(34.0), look.button, .Recap)
+            v.button_box("ideas", "Key ideas so far", fixed(button_w(um, "Key ideas so far")), fixed(34.0), look.button, .KeyIdeas)
+        } else if mark_msg(s, turn) is .Some(msg) {
+            v.button_box("mark", "Mark this page read", fixed(button_w(um, "Mark this page read")), fixed(34.0), look.confirm, msg.clone())
+        }
+    }
+}
+
+priv fn exchange(mut v: ui.View<Msg>, ix: u64, x: Exchange, inner: f32, um: UiMetrics, look: Look) {
+    v.col_ix(ix, ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        let bubble_max = inner * 0.86 - 24.0
+        let asked = core.wrap_paragraph_spans(x.question, bubble_max, |c: u32| -> f32 { um.prose.char_width(c) })
+        let widest: f32 = 0.0
+        for a in asked {
+            let line: view str = x.question[a.start_byte..a.end_byte]
+            widest = std.num.max(widest, um.prose.width(line))
+        }
+        v.row("asked", ui.Box { w: .Fill, justify: .End }) { mut v =>
+            v.col("bubble", ui.Box { w: fixed(widest + 26.0), pad: ui.Insets.xy(12.0, 8.0), style: look.bubble }) { mut v =>
+                text_lines(mut v, "text", x.question, bubble_max, 21.0, um.prose, look.prose)
+            }
+        }
+        text_lines(mut v, "answer", x.answer, inner, 21.0, um.prose, look.prose)
+        if x.chapter != 0u32 || x.para != 0u32 || !x.selection.is_empty() {
+            let place = place_label(core.ReadingPos { chapter: x.chapter, para: x.para })
+            v.text_box("source", place, .Fill, fixed(16.0), look.meta)
+        }
+    }
+}
+
+priv fn composer(s: State, mut v: ui.View<Msg>, inner: f32, um: UiMetrics, look: Look) {
+    v.col("composer", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+        if s.selection.is_some() {
+            v.row("quote", ui.Box { w: .Fill, h: fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: look.quote }) { mut v =>
+                if selection_is_read(s) {
+                    let quote = safe_selection_label(s)
+                    one_line(mut v, "text", "“$quote”", inner - 58.0, 18.0, um.label, look.label)
+                } else {
+                    one_line(mut v, "text", "◆ Selection past horizon — withheld", inner - 58.0, 18.0, um.strong, look.copper)
+                }
+                icon_button(mut v, "clear", "Clear selection", "×", 28.0, 28.0, look.glyph_quiet, look, .ClearSelection)
+            }
+        }
+        v.row("entry", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.stack("ask", ui.Box { w: .Fill, h: fixed(40.0) }) { mut v =>
+                v.field("question", "Ask about the book", s.input, ui.FieldSpec { h: fixed(40.0), style: look.field }, |move value: str| -> Msg { .InputChanged { value } })
+                v.on_key(.Enter, ui.Mods {}, .Send)
+                field_hint(mut v, s.input, "Ask about the book", look)
+            }
+            if s.input.trim().is_empty() {
+                off_button(mut v, "send", "Send", 60.0, 40.0, look)
+            } else {
+                v.button_box("send", "Send", fixed(60.0), fixed(40.0), look.primary, .Send)
+            }
+        }
+    }
+}

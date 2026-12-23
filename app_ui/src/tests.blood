@@ -1,9 +1,11 @@
 namespace app_ui.tests
 
-priv fn open_scene() -> ui.Scene<app_ui.Msg> {
-    let w = ui.Scene.open<app_ui.Msg>(4096u64, 1100.0, 760.0)
-    w.prefer(.Instant)
-    w
+// ---- Helpers ------------------------------------------------------------------------------------
+
+priv fn open_scene(w: f32, h: f32) -> ui.Scene<app_ui.Msg> {
+    let scene = ui.Scene.open<app_ui.Msg>(8192u64, w, h)
+    scene.prefer(.Instant)
+    scene
 }
 
 priv fn render(mut w: ui.Scene<app_ui.Msg>, s: app_ui.State) {
@@ -12,12 +14,13 @@ priv fn render(mut w: ui.Scene<app_ui.Msg>, s: app_ui.State) {
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_ui.draw)
 }
 
-/// Applies `msg` and re-renders, as a shell would.
+/// Applies `msg` and re-renders, without its timers and focus commands.
 priv fn send(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, move msg: app_ui.Msg) {
     app_ui.on(mut s, move msg, mut ui.Cmds.new<app_ui.Msg>())
     render(mut w, s)
 }
 
+/// Feeds one input through hit testing, focus and timers, as a shell would.
 priv fn input(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, move ev: ui.Input) {
     w.input_with(mut s, ev, app_ui.draw, |mut app: app_ui.State, move msg: app_ui.Msg, move cmds: ui.Cmds<app_ui.Msg>| -> ui.Cmds<app_ui.Msg> {
         app_ui.on(mut app, move msg, mut cmds)
@@ -26,287 +29,1128 @@ priv fn input(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, move ev: ui.Inpu
     render(mut w, s)
 }
 
-priv fn column_id(chapter: u64) -> ui.Id {
-    column_id_for("sample-tidewright", chapter)
+priv fn press(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, id: ui.Id) {
+    assert w.control(id).is_some()
+    input(mut w, mut s, .Activate { id })
 }
 
-priv fn column_id_for(book_id: str, chapter: u64) -> ui.Id {
-    ui.key("root").child("body").child("reader").child(book_id).index(chapter).child("reader_scroll").child("page").child("column")
+priv fn key(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, k: ui.KeyIn) { input(mut w, mut s, .Key { key: k }) }
+
+priv fn shift_key(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, k: ui.KeyIn) {
+    input(mut w, mut s, .Key { key: k, mods: ui.Mods { shift: true } })
 }
 
-priv fn line_rect(w: ui.Scene<app_ui.Msg>, para: u64, line: u64) -> ui.Rect {
-    let .Some(r) = w.rect_of(column_id(0u64).child("text").index(para).index(line)) else {
-        assert false
-        return ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+priv fn tick(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, ms: u64) { input(mut w, mut s, .Tick { now_ns: ms * 1000000u64 }) }
+
+priv fn click(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, x: f32, y: f32) {
+    input(mut w, mut s, .Down { x, y })
+    input(mut w, mut s, .Up { x, y })
+}
+
+priv fn drag(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, x0: f32, y0: f32, x1: f32, y1: f32) {
+    input(mut w, mut s, .Down { x: x0, y: y0 })
+    input(mut w, mut s, .Move { x: (x0 + x1) * 0.5, y: (y0 + y1) * 0.5 })
+    input(mut w, mut s, .Move { x: x1, y: y1 })
+    input(mut w, mut s, .Up { x: x1, y: y1 })
+}
+
+priv fn rect(w: ui.Scene<app_ui.Msg>, id: ui.Id) -> ui.Rect {
+    let found = w.rect_of(id)
+    assert found.is_some()
+    found ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+priv fn root(name: str) -> ui.Id { ui.key("root").child(name) }
+
+priv fn line_id(i: u64) -> ui.Id {
+    root("body").child("reader").child("frame").child("plane").child("text").child("column").child("lines").index(i)
+}
+
+/// The rects of every line on the page, to compare two frames.
+priv fn line_rects(w: ui.Scene<app_ui.Msg>) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    let i: u64 = 0u64
+    while w.rect_of(line_id(i)) is .Some(r) {
+        out.push(r)
+        i += 1u64
     }
-    r
+    out
 }
 
-priv fn selected(s: app_ui.State) -> str { app_ui.selection_label(s) }
+/// The point on line `i` of the page `x` points into the text.
+priv fn on_line(w: ui.Scene<app_ui.Msg>, i: u64, x: f32) -> (f32, f32) {
+    let r = rect(w, line_id(i))
+    (r.x + x, r.y + r.h * 0.5)
+}
 
-test "initial draw lays out the reader" {
-    let w = open_scene()
+/// The chapter on screen, laid out as the reader lays it out in a window of this size.
+priv fn pages_at(s: app_ui.State, vw: f32, vh: f32) -> Vec<app_ui.PageSlice> {
+    let v = ui.View.new<app_ui.Msg>(64u64, vw, vh)
+    let m = app_ui.Metrics.of(mut v, ui.Font.sized(s.font_pt, s.font_family.face()))
+    let chapter = app_ui.shown_pos(s).chapter
+    app_ui.paginate_chapter(s.book.chapters[chapter.to_u64()], chapter, app_ui.ReaderLayout.of(s, vw, vh).size, m)
+}
+
+priv fn turn_at(s: app_ui.State, vw: f32, vh: f32) -> app_ui.PageTurn {
+    app_ui.page_turn(s.book, pages_at(s, vw, vh).view_of(), app_ui.shown_pos(s))
+}
+
+priv fn nothing_confirmed(s: app_ui.State) -> bool { s.horizon.confirmed == core.ReadingPos {} }
+
+priv fn text_of(s: app_ui.State, chapter: u64, para: u64) -> str { s.book.chapters[chapter].paragraphs[para].clone() }
+
+priv fn select_range(mut w: ui.Scene<app_ui.Msg>, mut s: app_ui.State, chapter: u32, para: u32, start: u64, end: u64) {
+    s.selection = .Some(core.TextSelection { chapter, para, start, end })
+    render(mut w, s)
+}
+
+priv fn plain_chapter(title: str) -> core.Chapter {
+    let long = "The keeper wrote the hour in the log and trimmed the wick before the tide came back up the stair."
+    core.Chapter { title: title.clone(), paragraphs: [long.clone(), long.clone(), long.clone(), long] }
+}
+
+/// Three chapters in two parts, the first chapter with two sections.
+priv fn nested_book() -> core.Book {
+    core.Book {
+        id: "nested"
+        title: "Nested"
+        author: "Tester"
+        chapters: [plain_chapter("Arrival"), plain_chapter("The Vault"), plain_chapter("Departure")]
+        toc: [
+            core.TocEntry { title: "Part One", chapter: 0u32, para: 0u32, end_chapter: 2u32, end_para: 0u32, depth: 0u8, parent: core.TOC_ROOT, subtree_end: 5u32, kind: .Part }
+            core.TocEntry { title: "Arrival", chapter: 0u32, para: 0u32, end_chapter: 1u32, end_para: 0u32, depth: 1u8, parent: 0u32, subtree_end: 4u32, kind: .Chapter }
+            core.TocEntry { title: "At the gate", chapter: 0u32, para: 1u32, end_chapter: 0u32, end_para: 3u32, depth: 2u8, parent: 1u32, subtree_end: 3u32, kind: .Section }
+            core.TocEntry { title: "In the yard", chapter: 0u32, para: 3u32, end_chapter: 1u32, end_para: 0u32, depth: 2u8, parent: 1u32, subtree_end: 4u32, kind: .Section }
+            core.TocEntry { title: "The Vault", chapter: 1u32, para: 0u32, end_chapter: 2u32, end_para: 0u32, depth: 1u8, parent: 0u32, subtree_end: 5u32, kind: .Chapter }
+            core.TocEntry { title: "Part Two", chapter: 2u32, para: 0u32, end_chapter: 3u32, end_para: 0u32, depth: 0u8, parent: core.TOC_ROOT, subtree_end: 7u32, kind: .Part }
+            core.TocEntry { title: "Departure", chapter: 2u32, para: 0u32, end_chapter: 3u32, end_para: 0u32, depth: 1u8, parent: 5u32, subtree_end: 7u32, kind: .Chapter }
+        ]
+    }
+}
+
+priv fn with_book(move book: core.Book) -> app_ui.State {
+    let s = app_ui.State.default()
+    s.open_loaded_book(move book, "txt", "", core.ReadingPos {}, core.ReadingHorizon {}, [])
+    s
+}
+
+priv fn row_titles(s: app_ui.State, page_end: core.ReadingPos) -> str {
+    let found = app_ui.toc_rows(s, s.book.toc.view_of(), page_end)
+    let names: Vec<str> = []
+    for row in found.rows { names.push(if row.masked { "?" } else { s.book.toc[row.entry.to_u64()].title.clone() }) }
+    std.text.join(names, "|")
+}
+
+// ---- Settings, themes and metrics -----------------------------------------------------------------
+
+test "a fresh start shows the page alone in soft dark serif" {
+    let w = open_scene(1280.0, 800.0)
     let s = app_ui.State.default()
     render(mut w, s)
-    assert w.node_count() > 40u64
-    let first = line_rect(w, 0u64, 0u64)
-    assert first.w > 0.0 && first.w <= 680.0 && first.h > 0.0
-    assert app_ui.shield_label(s) == "Spoiler shield: nothing confirmed"
+    assert s.theme == .Dark && s.font_family == .Serif && s.font_pt == 19.0
+    assert s.leading == .Normal && s.measure == .Medium
+    assert !s.nav_open && !s.panel_open
+    assert w.rect_of(app_ui.nav_id(false)).is_none() && w.rect_of(app_ui.companion_id(false)).is_none()
+    assert line_rects(w).len() > 8u64
+    let first = rect(w, line_id(0u64))
+    assert first.w == 31.0 * 19.0 && first.h > 19.0
+    assert app_ui.shield_label(s) == "Nothing confirmed yet"
+    assert nothing_confirmed(s)
 }
 
-test "chapter and font controls stay in range and re-render" {
-    let w = open_scene()
+test "settings names round trip and unknown ones fall back" {
+    for t in app_ui.THEMES { assert app_ui.Theme.from_str(t.as_str()) == t }
+    for f in app_ui.FAMILIES { assert app_ui.FontFamily.from_str(f.as_str()) == f }
+    for x in app_ui.LEADINGS { assert app_ui.Leading.from_str(x.as_str()) == x }
+    for x in app_ui.MEASURES { assert app_ui.Measure.from_str(x.as_str()) == x }
+    assert app_ui.Theme.from_str("neon") == .Dark
+    assert app_ui.FontFamily.from_str("") == .Serif
+    assert app_ui.Leading.from_str("??") == .Normal
+    assert app_ui.Measure.from_str("huge") == .Medium
+    assert app_ui.clamp_font_pt(2.0) == 13.0 && app_ui.clamp_font_pt(99.0) == 28.0
+    assert app_ui.clamp_font_pt(0.0 / 0.0) == 19.0
+}
+
+test "each face has its own glyph widths and layout fingerprint" {
+    let v = ui.View.new<app_ui.Msg>(64u64, 800.0, 600.0)
+    let serif = app_ui.Metrics.of(mut v, ui.Font.sized(20.0, ui.FACE_USER))
+    let sans = app_ui.Metrics.of(mut v, ui.Font.sized(20.0, ui.FACE_REGULAR))
+    let mono = app_ui.Metrics.of(mut v, ui.Font.sized(20.0, ui.FACE_MONO))
+    assert serif.width("illi") < serif.width("WMWM") && sans.width("illi") < sans.width("WMWM")
+    assert mono.width("illi") == mono.width("WMWM")
+    assert std.f32.abs(mono.char_width(65u32) - 12.0) < 0.01
+    assert serif.fingerprint() != sans.fingerprint() && sans.fingerprint() != mono.fingerprint()
+    let larger = app_ui.Metrics.of(mut v, ui.Font.sized(21.0, ui.FACE_USER))
+    assert larger.fingerprint() != serif.fingerprint()
+    // Accented Latin letters measure as the letter they are drawn on.
+    assert serif.char_width(233u32) == serif.char_width(101u32)
+}
+
+test "the Aa card changes type and theme at once and stops at its limits" {
+    let w = open_scene(1280.0, 800.0)
     let s = app_ui.State.default()
-    send(mut w, mut s, .PrevChapter)
-    assert s.chapter == 0u32
-    for _i in 0..5u64 { send(mut w, mut s, .NextChapter) }
-    assert s.chapter == 2u32
-    for _i in 0..20u64 { send(mut w, mut s, .FontLarger) }
+    render(mut w, s)
+    press(mut w, mut s, app_ui.settings_button_id())
+    assert s.settings_open && s.dirty_seq == 0u64
+    let rows = root("settings").child("place").child("card").child("body").child("rows")
+    for t in app_ui.THEMES {
+        press(mut w, mut s, rows.child("theme").child(t.as_str()).child("hit"))
+        assert s.theme == t && s.settings_open
+    }
+    assert s.prefs_dirty && s.dirty_seq == 4u64
+    press(mut w, mut s, rows.child("face").child("mono"))
+    press(mut w, mut s, rows.child("leading").child("loose"))
+    press(mut w, mut s, rows.child("measure").child("wide"))
+    assert s.font_family == .Mono && s.leading == .Loose && s.measure == .Wide
+    let step = rows.child("size")
+    for _i in 0..9u64 { press(mut w, mut s, step.child("larger")) }
     assert s.font_pt == app_ui.FONT_MAX
-    for _i in 0..20u64 { send(mut w, mut s, .FontSmaller) }
+    assert w.control(step.child("larger")).is_none() && w.control(step.child("smaller")).is_some()
+    for _i in 0..15u64 { press(mut w, mut s, step.child("smaller")) }
     assert s.font_pt == app_ui.FONT_MIN
-    send(mut w, mut s, .TogglePanel)
-    assert !s.panel_open
-    assert (s.horizon.confirmed == core.ReadingPos {})
+    assert w.control(step.child("smaller")).is_none() && w.control(step.child("larger")).is_some()
+    let slider = rect(w, step.child("slider").child("hit"))
+    drag(mut w, mut s, slider.x + 2.0, slider.y + 10.0, slider.x + slider.w, slider.y + 10.0)
+    assert s.font_pt == app_ui.FONT_MAX
+    assert nothing_confirmed(s)
+    // Escape and a click outside both close it, and the click does nothing else.
+    key(mut w, mut s, .Escape)
+    assert !s.settings_open && w.focused() == app_ui.settings_button_id()
+    press(mut w, mut s, app_ui.settings_button_id())
+    let page = s.current_pos
+    click(mut w, mut s, 1100.0, 720.0)
+    assert !s.settings_open && s.current_pos == page
 }
 
-test "tapping selects a word and dragging selects a passage" {
-    let w = open_scene()
+// ---- Pages --------------------------------------------------------------------------------------
+
+test "pages cover every line once and end on exact bytes" {
+    for size in [13.0f32, 19.0, 28.0] {
+        for window in [(1280.0f32, 800.0f32), (420.0f32, 800.0f32), (900.0f32, 420.0f32)] {
+            let s = app_ui.State.default()
+            s.font_pt = size
+            let (vw, vh) = window
+            let l = app_ui.ReaderLayout.of(s, vw, vh)
+            let pages = pages_at(s, vw, vh)
+            let ch = s.book.chapters[0u64]
+            let para: u32 = 0u32
+            let at: u64 = 0u64
+            for i in 0..pages.len() {
+                let page = pages[i]
+                assert !page.lines.is_empty() && page.show_header == (i == 0u64)
+                let tops = app_ui.line_tops(page, l.size)
+                assert tops[tops.len() - 1u64] + l.size.line_h <= l.size.page_h + 0.01
+                for line in page.lines {
+                    if line.is_para_start && line.para > 0u32 {
+                        assert at == ch.paragraphs[para.to_u64()].len()
+                        para += 1u32
+                        at = 0u64
+                    }
+                    assert line.para == para && line.start_byte >= at && line.end_byte > line.start_byte
+                    // Only the space a line broke at may lie between two lines.
+                    assert ch.paragraphs[para.to_u64()][at..line.start_byte].trim().is_empty()
+                    at = line.end_byte
+                }
+                let first = page.lines[0u64]
+                let last = page.lines[page.lines.len() - 1u64]
+                assert page.first_pos == core.ReadingPos { para: first.para, byte_offset: first.start_byte }
+                assert page.last_end_pos == core.ReadingPos { para: last.para, byte_offset: last.end_byte }
+                assert app_ui.page_index_for_pos(pages.view_of(), page.first_pos) == i.to_u32()
+            }
+            assert para.to_u64() + 1u64 == ch.paragraphs.len() && at == ch.paragraphs[para.to_u64()].len()
+            let past = core.ReadingPos { para: std.u32.MAX, byte_offset: std.u64.MAX }
+            assert app_ui.page_index_for_pos(pages.view_of(), past).to_u64() == pages.len() - 1u64
+        }
+    }
+}
+
+test "a paragraph never leaves only its first line behind" {
+    let v = ui.View.new<app_ui.Msg>(64u64, 800.0, 600.0)
+    let m = app_ui.Metrics.of(mut v, ui.Font.sized(10.0, ui.FACE_MONO))
+    // Six points a character: ten to a line.
+    let ch = core.Chapter { title: "T", paragraphs: ["one", "aaaa bbbb cccc dddd"] }
+    let size = app_ui.PageBox { wrap_width: 60.0, page_h: 54.0, line_h: 16.0, opener_h: 0.0 }
+    let pages = app_ui.paginate_chapter(ch, 0u32, size, m)
+    // Line, gap and one more line would fit in 54 points, but the paragraph has two.
+    assert pages.len() == 2u64
+    assert pages[0u64].lines.len() == 1u64 && pages[0u64].last_end_pos == core.ReadingPos { byte_offset: 3u64 }
+    assert pages[1u64].lines.len() == 2u64 && pages[1u64].first_pos == core.ReadingPos { para: 1u32 }
+    let single = core.Chapter { title: "T", paragraphs: ["one", "two"] }
+    assert app_ui.paginate_chapter(single, 0u32, size, m).len() == 1u64
+}
+
+test "the layout cache is reused until something that moves lines changes" {
+    let s = app_ui.State.default()
+    let v = ui.View.new<app_ui.Msg>(64u64, 1280.0, 800.0)
+    let serif = app_ui.Metrics.of(mut v, ui.Font.sized(19.0, ui.FACE_USER))
+    let sans = app_ui.Metrics.of(mut v, ui.Font.sized(19.0, ui.FACE_REGULAR))
+    let size = app_ui.ReaderLayout.of(s, 1280.0, 800.0).size
+    let cache = app_ui.LayoutCache {}
+    let ch = s.book.chapters[0u64]
+    cache.fill(s.book.id, ch, 0u32, size, serif)
+    cache.fill(s.book.id, ch, 0u32, size, serif)
+    assert cache.builds == 1u64 && cache.pages.len() > 1u64
+    cache.fill(s.book.id, ch, 0u32, size, sans)
+    assert cache.builds == 2u64
+    cache.fill(s.book.id, ch, 0u32, app_ui.PageBox { page_h: 300.0, ..size }, sans)
+    assert cache.builds == 3u64
+    cache.fill("another", ch, 0u32, app_ui.PageBox { page_h: 300.0, ..size }, sans)
+    assert cache.builds == 4u64
+    cache.fill("another", s.book.chapters[1u64], 1u32, app_ui.PageBox { page_h: 300.0, ..size }, sans)
+    assert cache.builds == 5u64
+}
+
+test "a missing layout cache still draws the page" {
+    let s = app_ui.State.default()
+    for handle in [0u64, 987654321u64] {
+        let w = open_scene(1280.0, 800.0)
+        s.layout_cache = handle
+        render(mut w, s)
+        render(mut w, s)
+        assert line_rects(w).len() == pages_at(s, 1280.0, 800.0)[0u64].lines.len()
+    }
+}
+
+test "turning back from a chapter's first page opens the last page of the one before" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    s.current_pos = core.ReadingPos { chapter: 1u32 }
+    render(mut w, s)
+    press(mut w, mut s, app_ui.edge_id("prev"))
+    let last = s.book.chapters[0u64].paragraphs.len() - 1u64
+    assert s.current_pos == core.ReadingPos { para: last.to_u32(), byte_offset: text_of(s, 0u64, last).len() }
+    // It is still the last page after the window, and so every line break, has changed.
+    for window in [(1280.0f32, 800.0f32), (420.0f32, 800.0f32), (900.0f32, 500.0f32)] {
+        let (vw, vh) = window
+        let turn = turn_at(s, vw, vh)
+        assert turn.index + 1u32 == turn.count && turn.count > 1u32
+    }
+    press(mut w, mut s, app_ui.edge_id("prev"))
+    let turn = turn_at(s, 1280.0, 800.0)
+    assert turn.index + 2u32 == turn.count && s.current_pos == turn.start
+    press(mut w, mut s, app_ui.edge_id("next"))
+    press(mut w, mut s, app_ui.edge_id("next"))
+    assert s.current_pos == core.ReadingPos { chapter: 1u32 }
+    assert nothing_confirmed(s)
+}
+
+test "the ends of the book have no control for the missing direction" {
+    let w = open_scene(1280.0, 800.0)
     let s = app_ui.State.default()
     render(mut w, s)
-    let first = line_rect(w, 0u64, 0u64)
-    let y = first.y + first.h * 0.5
-    input(mut w, mut s, .Down { x: first.x + 2.0, y })
-    input(mut w, mut s, .Up { x: first.x + 2.0, y })
-    assert selected(s) == "The"
-    assert s.cursor_para == .Some(0u32)
+    assert w.control(app_ui.edge_id("prev")).is_none() && w.control(app_ui.edge_id("next")).is_some()
+    send(mut w, mut s, .Jump { to: core.ReadingPos { chapter: 2u32, para: std.u32.MAX }, close_sheet: false })
+    assert w.control(app_ui.edge_id("prev")).is_some() && w.control(app_ui.edge_id("next")).is_none()
+}
 
-    // Drag from the first word down to the second line.
-    let second = line_rect(w, 0u64, 1u64)
-    input(mut w, mut s, .Down { x: first.x + 2.0, y })
-    input(mut w, mut s, .Move { x: second.x + 60.0, y: second.y + second.h * 0.5 })
-    input(mut w, mut s, .Up { x: second.x + 60.0, y: second.y + second.h * 0.5 })
-    let .Some(sel) = s.selection else { assert false
-        return }
-    assert sel.start == 0u64 && sel.end > 20u64
-    assert core.selected_text(s.book, sel).starts_with("The town of Ansel Quay")
+test "nothing that floats over the page moves a line" {
+    for window in [(1440.0f32, 860.0f32), (1000.0f32, 700.0f32), (400.0f32, 760.0f32)] {
+        let (vw, vh) = window
+        let w = open_scene(vw, vh)
+        let s = app_ui.State.default()
+        render(mut w, s)
+        let before = line_rects(w)
+        assert before.len() > 4u64
+        select_range(mut w, mut s, 0u32, 0u32, 4u64, 8u64)
+        assert w.rect_of(app_ui.pill_id("clear")).is_some() && line_rects(w) == before
+        send(mut w, mut s, .ClearSelection)
+        s.set_notice("Something happened that takes a whole sentence to explain to the reader.")
+        render(mut w, s)
+        assert w.rect_of(root("notice")).is_some() && line_rects(w) == before
+        send(mut w, mut s, .ToggleSettings)
+        assert w.rect_of(root("settings")).is_some() && line_rects(w) == before
+        send(mut w, mut s, .CloseSettings)
+        let turn = turn_at(s, vw, vh)
+        send(mut w, mut s, .MarkPage { start: turn.start, end: turn.end })
+        // The toast, the horizon mark and the "Read" label are all new here.
+        assert !nothing_confirmed(s) && w.rect_of(root("toast")).is_some() && line_rects(w) == before
+        send(mut w, mut s, .ToggleChrome)
+        assert !s.chrome_visible && line_rects(w) == before
+        s.catch_up = .Some(app_ui.CatchUp { book_id: s.book.id.clone(), from: core.ReadingPos {}, end: turn.end })
+        render(mut w, s)
+        assert w.rect_of(app_ui.catch_up_id("mark_all")).is_some() && line_rects(w) == before
+    }
+}
 
-    send(mut w, mut s, .ClearSelection)
+test "the horizon is drawn without taking room" {
+    let s = app_ui.State.default()
+    let page = pages_at(s, 1280.0, 800.0)[0u64].clone()
+    assert app_ui.horizon_mark(s.book, page, s.horizon) == .None
+    // At the end of a paragraph that is followed by another, it is a rule in the gap.
+    let len = text_of(s, 0u64, 0u64).len()
+    let after_first = core.ReadingHorizon.at(s.book, core.ReadingPos { byte_offset: len })
+    let .Rule { below } = app_ui.horizon_mark(s.book, page, after_first) else {
+        assert false
+        return
+    }
+    assert page.lines[below].is_para_end && page.lines[below].para == 0u32
+    // Inside a paragraph, it is a caret on the line that holds the byte.
+    let inside = core.ReadingHorizon.at(s.book, core.ReadingPos { para: 1u32, byte_offset: 80u64 })
+    let .Caret { line } = app_ui.horizon_mark(s.book, page, inside) else {
+        assert false
+        return
+    }
+    assert page.lines[line].para == 1u32 && page.lines[line].start_byte <= 80u64 && page.lines[line].end_byte >= 80u64
+    let elsewhere = core.ReadingHorizon.at(s.book, core.ReadingPos { chapter: 1u32, para: 1u32 })
+    assert app_ui.horizon_mark(s.book, page, elsewhere) == .None
+}
+
+// ---- Panels and layout ----------------------------------------------------------------------------
+
+test "panels dock, share or cover by window width" {
+    let s = app_ui.State.default()
+    s.nav_open = true
+    s.panel_open = true
+    s.last_panel = .Nav
+    let wide = app_ui.ReaderLayout.of(s, 1180.0, 800.0)
+    assert wide.nav is .Docked && wide.companion is .Docked && wide.center_w >= 560.0 && !wide.solo
+    let one = app_ui.ReaderLayout.of(s, 1179.0, 800.0)
+    assert one.nav is .Docked && one.companion is .Closed && one.solo
+    s.last_panel = .Companion
+    let other = app_ui.ReaderLayout.of(s, 900.0, 800.0)
+    assert other.nav is .Closed && other.companion is .Docked
+    let sheet = app_ui.ReaderLayout.of(s, 899.0, 800.0)
+    assert sheet.companion is .Sheet && sheet.nav is .Docked
+    s.nav_open = false
+    assert app_ui.ReaderLayout.of(s, 840.0, 800.0).center_w == 840.0
+    // Below 840 a sheet covers the reader, which keeps the pages it had.
+    let covered = app_ui.ReaderLayout.of(s, 839.0, 800.0)
+    s.panel_open = false
+    let bare = app_ui.ReaderLayout.of(s, 839.0, 800.0)
+    assert covered.companion is .Sheet && covered.compact && covered.footer_h == 82.0
+    assert covered.column == bare.column && covered.size.page_h == bare.size.page_h
+}
+
+test "opening docked panels keeps the place and a wide window keeps its lines" {
+    let w = open_scene(1440.0, 860.0)
+    let s = app_ui.State.default()
+    render(mut w, s)
+    press(mut w, mut s, app_ui.edge_id("next"))
+    let turn = turn_at(s, 1440.0, 860.0)
+    press(mut w, mut s, app_ui.header_id("menu"))
+    press(mut w, mut s, app_ui.header_id("companion"))
+    assert s.nav_open && s.panel_open && s.prefs_dirty
+    assert w.rect_of(app_ui.nav_id(false)).is_some() && w.rect_of(app_ui.companion_id(false)).is_some()
+    let after = turn_at(s, 1440.0, 860.0)
+    assert after.start == turn.start && after.end == turn.end && s.current_pos == turn.start
+    press(mut w, mut s, app_ui.header_id("menu"))
+    assert !s.nav_open && s.panel_open
+}
+
+test "a covered reader confirms the page it would show" {
+    let w = open_scene(420.0, 760.0)
+    let s = app_ui.State.default()
+    render(mut w, s)
+    let turn = turn_at(s, 420.0, 760.0)
+    press(mut w, mut s, app_ui.header_id("companion"))
+    let panel = app_ui.companion_id(true)
+    assert rect(w, panel).w == 420.0
+    assert w.control(app_ui.edge_id("next")).is_none()
+    press(mut w, mut s, panel.child("horizon").child("card").child("actions").child("mark"))
+    assert s.horizon.confirmed == turn.end
+    key(mut w, mut s, .Escape)
+    assert !s.panel_open && w.focused() == app_ui.page_id()
+}
+
+test "calm mode hides the controls but keeps their boxes" {
+    let w = open_scene(1100.0, 760.0)
+    let s = app_ui.State.default()
+    render(mut w, s)
+    let before = line_rects(w)
+    let next = rect(w, app_ui.edge_id("next"))
+    let page = rect(w, app_ui.page_id())
+    // The gap below the last line belongs to no word, so the tap acts at once.
+    click(mut w, mut s, page.x + page.w * 0.5, page.y + page.h - 4.0)
+    assert !s.chrome_visible
+    assert line_rects(w) == before && rect(w, app_ui.edge_id("next")) == next
+    assert w.control(app_ui.header_id("menu")).is_some() && w.rect_of(app_ui.footer_id("mark")).is_none()
+    // Pointing at the header brings the controls back for as long as it is there.
+    input(mut w, mut s, .Move { x: 1000.0, y: 20.0 })
+    assert w.rect_of(app_ui.footer_id("mark")).is_some() && !s.chrome_visible
+    input(mut w, mut s, .Move { x: 500.0, y: 400.0 })
+    assert w.rect_of(app_ui.footer_id("mark")).is_none()
+    input(mut w, mut s, .Focus { id: app_ui.page_id() })
+    key(mut w, mut s, .Enter)
+    assert s.chrome_visible
+    let turn = turn_at(s, 1100.0, 760.0)
+    assert app_ui.place_line(s, turn) == "Ch. 1 · 1 / ${turn.count} · 0%"
+}
+
+test "every screen passes the layout and contrast checks in every theme" {
+    for t in app_ui.THEMES {
+        for window in [(1280.0f32, 800.0f32), (420.0f32, 760.0f32), (900.0f32, 420.0f32)] {
+            let (vw, vh) = window
+            for screen in 0u64..6u64 {
+                let w = open_scene(vw, vh)
+                let s = app_ui.State.default()
+                s.theme = t
+                s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { para: 1u32, byte_offset: 9u64 })
+                if screen == 1u64 { s.nav_open = true }
+                if screen == 2u64 {
+                    s.panel_open = true
+                    s.selection = .Some(core.TextSelection { chapter: 0u32, para: 0u32, start: 4u64, end: 8u64 })
+                }
+                if screen == 3u64 { s.settings_open = true }
+                if screen == 4u64 { s.screen = .Library }
+                if screen == 5u64 { s.catch_up = .Some(app_ui.CatchUp { book_id: s.book.id.clone(), from: core.ReadingPos {}, end: core.ReadingPos { chapter: 1u32 } }) }
+                render(mut w, s)
+                let theme: ui.tokens.Theme = if t.is_light() { .Light } else { .Dark }
+                for f in ui.lint_layout(w, ui.LayoutLintConfig { theme }) {
+                    // The page-turn controls lie over the page on purpose.
+                    if f.rule is .SiblingOverlap && f.rect.w == 44.0 && f.rect.h > 44.0 { continue }
+                    assert "${t.as_str()} $vw $screen ${f.rule.slug()} ${f.detail} ${f.rect.x} ${f.rect.y} ${f.rect.w} ${f.rect.h}" == ""
+                }
+                let faint: Vec<ui.LayoutFinding> = []
+                ui.lint_contrast(w, ui.ContrastConfig { theme }, mut faint)
+                for f in faint {
+                    assert "${t.as_str()} $vw $screen ${f.rule.slug()} ${f.detail} ${f.rect.x} ${f.rect.y} ${f.rect.w} ${f.rect.h} ${f.measured}" == ""
+                }
+            }
+        }
+    }
+}
+
+// ---- Confirming ---------------------------------------------------------------------------------
+
+test "confirming ends at the last byte on the page and no further" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    render(mut w, s)
+    let turn = turn_at(s, 1280.0, 800.0)
+    let split = text_of(s, 0u64, turn.end.para.to_u64())
+    assert turn.end.byte_offset > 0u64 && turn.end.byte_offset < split.len()
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    assert s.horizon.confirmed == turn.end && s.active_progress_dirty
+    let ctx = core.build_spoiler_safe_context(s.book, s.horizon, .None, 100000u64)
+    assert ctx.allowed_excerpt.contains(split[0u64..turn.end.byte_offset])
+    assert !ctx.allowed_excerpt.contains(split[turn.end.byte_offset..])
+    // The page is read now, so there is nothing left to press.
+    assert w.control(app_ui.footer_id("mark")).is_none() && w.control(app_ui.footer_id("read")).is_none()
+    assert w.rect_of(app_ui.footer_id("read")).is_some()
+    assert w.focused() == app_ui.page_id()
+}
+
+test "turning, jumping, scrubbing and restyling never confirm anything" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    render(mut w, s)
+    for _i in 0..4u64 { press(mut w, mut s, app_ui.edge_id("next")) }
+    press(mut w, mut s, app_ui.edge_id("prev"))
+    send(mut w, mut s, .Jump { to: core.ReadingPos { chapter: 2u32, para: 3u32 }, close_sheet: false })
+    send(mut w, mut s, .JumpBack)
+    send(mut w, mut s, .PreviewScrub { to: core.ReadingPos { chapter: 1u32 }, start: true })
+    send(mut w, mut s, .CommitScrub { to: core.ReadingPos { chapter: 1u32 } })
+    send(mut w, mut s, .Set { setting: .FontPt { pt: 26.0 } })
+    send(mut w, mut s, .Set { setting: .Theme { theme: .Light } })
+    send(mut w, mut s, .Set { setting: .Family { family: .Mono } })
+    send(mut w, mut s, .AddBookmark { pos: core.ReadingPos { chapter: 2u32 }, excerpt: "x" })
+    select_range(mut w, mut s, 1u32, 0u32, 4u64, 11u64)
+    send(mut w, mut s, .Define)
+    assert nothing_confirmed(s)
+}
+
+test "pages read in order are confirmed without a question" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    render(mut w, s)
+    // Far enough to cross into the next chapter.
+    for _i in 0..5u64 { press(mut w, mut s, app_ui.edge_id("next")) }
+    assert s.current_pos.chapter == 1u32
+    let turn = turn_at(s, 1280.0, 800.0)
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    assert s.catch_up.is_none() && s.horizon.confirmed == turn.end && s.undo.is_some()
+    // Going back and forth over read pages is no jump either.
+    press(mut w, mut s, app_ui.edge_id("prev"))
+    press(mut w, mut s, app_ui.edge_id("next"))
+    press(mut w, mut s, app_ui.edge_id("next"))
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    assert s.catch_up.is_none() && turn.end.is_before(s.horizon.confirmed)
+}
+
+test "confirming past jumped pages asks first" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    render(mut w, s)
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    let read = s.horizon.confirmed
+    send(mut w, mut s, .DismissToast { token: s.token })
+    send(mut w, mut s, .Jump { to: core.ReadingPos { chapter: 1u32 }, close_sheet: false })
+    // Reading on from where the jump landed does not make up for what was skipped.
+    press(mut w, mut s, app_ui.edge_id("next"))
+    let turn = turn_at(s, 1280.0, 800.0)
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    assert s.horizon.confirmed == read && s.undo.is_none()
+    let .Some(c) = s.catch_up else {
+        assert false
+        return
+    }
+    assert c.from == read && c.end == turn.end
+    assert w.control(app_ui.edge_id("next")).is_none()
+    press(mut w, mut s, app_ui.catch_up_id("cancel"))
+    assert s.catch_up.is_none() && s.horizon.confirmed == read
+
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    key(mut w, mut s, .Escape)
+    assert s.catch_up.is_none() && s.horizon.confirmed == read
+
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    press(mut w, mut s, app_ui.catch_up_id("go"))
+    assert s.catch_up.is_none() && s.current_pos == read && s.horizon.confirmed == read
+    send(mut w, mut s, .JumpBack)
+
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    press(mut w, mut s, app_ui.catch_up_id("mark_all"))
+    assert s.catch_up.is_none() && s.horizon.confirmed == turn.end && s.undo.is_some()
+    // From here on, reading in order is enough again.
+    press(mut w, mut s, app_ui.edge_id("next"))
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    assert s.catch_up.is_none() && turn.end.is_before(s.horizon.confirmed)
+}
+
+test "a confirmation can be undone for six seconds" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    tick(mut w, mut s, 1000u64)
+    render(mut w, s)
+    let toast = root("toast").child("place").child("card").child("undo")
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    let first = s.horizon.confirmed
+    press(mut w, mut s, app_ui.edge_id("next"))
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    assert first.is_before(s.horizon.confirmed)
+    s.active_progress_dirty = false
+    press(mut w, mut s, toast)
+    assert s.horizon.confirmed == first && s.horizon.is_valid(s.book) && s.active_progress_dirty
+    assert s.undo.is_none() && w.rect_of(toast).is_none()
+
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    let again = s.horizon.confirmed
+    // The timer of an earlier toast leaves this one alone.
+    send(mut w, mut s, .DismissToast { token: s.token - 1u64 })
+    assert s.undo.is_some()
+    tick(mut w, mut s, 6900u64)
+    assert w.rect_of(toast).is_some()
+    tick(mut w, mut s, 7100u64)
+    assert s.undo.is_none() && w.rect_of(toast).is_none() && s.horizon.confirmed == again
+}
+
+test "stale confirmations are refused" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    send(mut w, mut s, .MarkPage { start: core.ReadingPos {}, end: core.ReadingPos { chapter: 40u32, para: 2u32 } })
+    assert nothing_confirmed(s)
+    let turn = turn_at(s, 1280.0, 800.0)
+    send(mut w, mut s, .MarkPage { start: turn.start, end: turn.end })
+    let token = s.token
+    send(mut w, mut s, .MarkPage { start: turn.start, end: core.ReadingPos { byte_offset: 5u64 } })
+    assert s.horizon.confirmed == turn.end && s.token == token
+    s.catch_up = .Some(app_ui.CatchUp { book_id: "another-book", from: core.ReadingPos {}, end: core.ReadingPos { chapter: 1u32 } })
+    send(mut w, mut s, .ConfirmSkipped)
+    assert s.horizon.confirmed == turn.end && s.catch_up.is_none()
+}
+
+// ---- Selecting and asking -------------------------------------------------------------------------
+
+test "dragging selects whole words in either direction" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    render(mut w, s)
+    let before = line_rects(w)
+    let (x0, y0) = on_line(w, 0u64, 60.0)
+    let (x1, _y1) = on_line(w, 0u64, 200.0)
+    drag(mut w, mut s, x0, y0, x1, y0)
+    let .Some(sel) = s.selection else {
+        assert false
+        return
+    }
+    let text = core.selected_text(s.book, sel)
+    assert text.starts_with("town of") && !text.ends_with(" ")
+    drag(mut w, mut s, x1, y0, x0, y0)
+    assert s.selection == .Some(sel)
+    assert line_rects(w) == before && s.current_pos == core.ReadingPos {}
+    // Dragging into another paragraph stops at the end of this one.
+    let (x2, y2) = on_line(w, 6u64, 120.0)
+    drag(mut w, mut s, x0, y0, x2, y2)
+    let .Some(long) = s.selection else {
+        assert false
+        return
+    }
+    let whole = text_of(s, 0u64, 0u64)
+    assert long.para == 0u32 && whole[long.end..] == "."
+    key(mut w, mut s, .Escape)
     assert s.selection.is_none()
 }
 
-test "confirming moves the horizon; browsing does not" {
-    let w = open_scene()
+test "a tap on a word waits for a second one, which selects it" {
+    let w = open_scene(1280.0, 800.0)
     let s = app_ui.State.default()
-    send(mut w, mut s, .ConfirmHere)
-    assert (s.horizon.confirmed == core.ReadingPos {})
-    send(mut w, mut s, .SelectStart { para: 3u32, at: 0u64 })
-    send(mut w, mut s, .ConfirmHere)
-    assert s.horizon.confirmed.para == 3u32
-    assert app_ui.shield_label(s) == "Spoiler shield: Ch. 1, Para 4"
-    send(mut w, mut s, .NextChapter)
-    send(mut w, mut s, .NextChapter)
-    assert s.horizon.confirmed.chapter == 0u32 && s.horizon.confirmed.para == 3u32
-    assert app_ui.chapter_status(s).starts_with("Past your confirmed horizon")
-    send(mut w, mut s, .FinishChapter)
-    assert s.horizon.confirmed.chapter == 2u32
+    tick(mut w, mut s, 1000u64)
+    let last = rect(w, line_id(0u64))
+    let (x, y) = (last.x + last.w - 70.0, last.y + last.h * 0.5)
+    // This far right a tap turns the page, once it is known not to be a double click.
+    click(mut w, mut s, x, y)
+    assert s.current_pos == core.ReadingPos {} && s.pending_tap.is_some()
+    tick(mut w, mut s, 1450u64)
+    assert s.pending_tap.is_none()
+    assert turn_at(s, 1280.0, 800.0).index == 1u32
+    key(mut w, mut s, .PageUp)
+    assert s.current_pos == core.ReadingPos {}
+    click(mut w, mut s, x, y)
+    click(mut w, mut s, x, y)
+    let .Some(sel) = s.selection else {
+        assert false
+        return
+    }
+    assert !core.selected_text(s.book, sel).contains(" ")
+    tick(mut w, mut s, 2500u64)
+    assert s.selection == .Some(sel) && s.chrome_visible
+    // A tap with something selected only lets go of it.
+    let page = rect(w, app_ui.page_id())
+    click(mut w, mut s, page.x + 5.0, page.y + page.h - 4.0)
+    assert s.selection.is_none() && s.current_pos == core.ReadingPos {}
+    // Holding selects without a second tap.
+    input(mut w, mut s, .Down { x, y })
+    tick(mut w, mut s, 3000u64)
+    assert s.selection == .Some(sel)
+    input(mut w, mut s, .Up { x, y })
+    assert s.selection == .Some(sel)
 }
 
-test "asking appends a reply bounded by the horizon" {
-    let w = open_scene()
-    let s = app_ui.State.default()
-    send(mut w, mut s, .Send)
-    assert s.history.is_empty()
-    send(mut w, mut s, .InputChanged { value: "Who is Crane?" })
-    send(mut w, mut s, .Send)
-    assert s.history.len() == 1u64 && s.input == ""
-    assert s.history[0].answer.starts_with("Nothing is confirmed")
-
-    send(mut w, mut s, .SelectStart { para: 0u32, at: 4u64 })
-    send(mut w, mut s, .ConfirmHere)
-    send(mut w, mut s, .Define)
-    assert s.history[1].question == "Define \"town\" in context."
-    assert s.history[1].answer.starts_with("You asked about \"town\".")
-    assert s.history[1].answer.contains("characters of spoiler-safe context")
-
-    // A word past the horizon is not echoed back in either the generated question or the answer.
-    send(mut w, mut s, .SelectStart { para: 2u32, at: 0u64 })
-    let unread_word = app_ui.selection_label(s)
-    assert !unread_word.is_empty()
-    send(mut w, mut s, .WhoIs)
-    assert !s.history[2].question.contains(unread_word)
-    assert !s.history[2].answer.contains(unread_word)
-    assert s.history[2].answer.starts_with("Your selection is past your horizon")
-    send(mut w, mut s, .Define)
-    assert !s.history[3].question.contains(unread_word)
-    assert !s.history[3].answer.contains(unread_word)
-}
-
-test "typing in the field and pressing Enter sends" {
-    let w = open_scene()
+test "taps beside the text turn the page at once" {
+    let w = open_scene(1280.0, 800.0)
     let s = app_ui.State.default()
     render(mut w, s)
-    let field = ui.key("root").child("body").child("panel").child("entry").child("question")
-    assert w.rect_of(field).is_some()
+    let page = rect(w, app_ui.page_id())
+    let y = page.y + page.h - 4.0
+    click(mut w, mut s, page.x + page.w * 0.9, y)
+    assert turn_at(s, 1280.0, 800.0).index == 1u32
+    click(mut w, mut s, page.x + page.w * 0.1, y)
+    assert turn_at(s, 1280.0, 800.0).index == 0u32
+    // Pressing and sliding away is not a tap.
+    drag(mut w, mut s, page.x + page.w * 0.9, y, page.x + page.w * 0.7, y)
+    assert turn_at(s, 1280.0, 800.0).index == 0u32 && s.selection.is_none()
+}
+
+test "a selection past the horizon is withheld whole" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { byte_offset: 20u64 })
+    // "town of Ansel Quay" straddles byte 20.
+    select_range(mut w, mut s, 0u32, 0u32, 4u64, 22u64)
+    let crossing = core.selected_text(s.book, core.TextSelection { chapter: 0u32, para: 0u32, start: 4u64, end: 22u64 })
+    assert crossing == "town of Ansel Quay"
+    assert !app_ui.selection_is_read(s) && app_ui.safe_selection_label(s).is_empty()
+    assert w.rect_of(app_ui.pill_id("ask")).is_none() && w.control(app_ui.pill_id("mark")).is_some()
+    send(mut w, mut s, .Define)
+    send(mut w, mut s, .WhoIs)
+    send(mut w, mut s, .InputChanged { value: "What is this?" })
+    send(mut w, mut s, .Send)
+    assert s.history.len() == 3u64 && s.input.is_empty()
+    for ex in s.history {
+        for word in ["Ansel", "Quay", "town of"] {
+            assert !ex.question.contains(word) && !ex.answer.contains(word) && !ex.selection.contains(word)
+        }
+        assert ex.chapter == 0u32 && ex.para == 0u32
+    }
+    assert s.history[0u64].answer.contains("withheld")
+    // One byte short of the horizon it is allowed, and quoted.
+    select_range(mut w, mut s, 0u32, 0u32, 4u64, 17u64)
+    assert app_ui.safe_selection_label(s) == "town of Ansel"
+    assert w.control(app_ui.pill_id("ask")).is_some() && w.rect_of(app_ui.pill_id("mark")).is_none()
+    press(mut w, mut s, app_ui.pill_id("define"))
+    assert s.history[3u64].question.contains("town of Ansel") && s.history[3u64].selection == "town of Ansel"
+}
+
+test "a selection in an unread chapter leaves no trace of where it was" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { para: 2u32, byte_offset: 5u64 })
+    s.current_pos = core.ReadingPos { chapter: 2u32 }
+    select_range(mut w, mut s, 2u32, 1u32, 0u64, 9u64)
+    send(mut w, mut s, .WhoIs)
+    let ex = s.history[0u64].clone()
+    assert ex.chapter == 0u32 && ex.para == 2u32 && ex.selection.is_empty()
+    assert !ex.question.contains("Low") && !ex.answer.contains("Low Water")
+}
+
+test "Ask moves to the question, and Enter sends it" {
+    for window in [(1280.0f32, 800.0f32), (420.0f32, 760.0f32)] {
+        let (vw, vh) = window
+        let w = open_scene(vw, vh)
+        let s = app_ui.State.default()
+        s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { para: 1u32 })
+        select_range(mut w, mut s, 0u32, 0u32, 4u64, 8u64)
+        press(mut w, mut s, app_ui.pill_id("ask"))
+        let field = app_ui.composer_id(vw < 900.0)
+        assert s.panel_open && w.focused() == field
+        let send_id = app_ui.companion_id(vw < 900.0).child("composer").child("entry").child("send")
+        assert w.control(send_id).is_none() && w.rect_of(send_id).is_some()
+        input(mut w, mut s, .Commit { text: "Why the tide?" })
+        assert w.control(send_id).is_some()
+        key(mut w, mut s, .Enter)
+        assert s.history.len() == 1u64 && s.history[0u64].question == "Why the tide?"
+        assert s.input.is_empty()
+    }
+}
+
+// ---- Keyboard -----------------------------------------------------------------------------------
+
+test "keys turn pages only while the page has the focus" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    s.panel_open = true
+    render(mut w, s)
+    let field = app_ui.composer_id(false)
     input(mut w, mut s, .Focus { id: field })
-    input(mut w, mut s, .Commit { text: "Why the lamp?" })
-    assert s.input == "Why the lamp?"
-    input(mut w, mut s, .Key { key: .Enter })
-    assert s.history.len() == 1u64 && s.history[0].question == "Why the lamp?"
-    assert s.input == ""
+    input(mut w, mut s, .Commit { text: "two words" })
+    for k in [ui.KeyIn.Left, ui.KeyIn.Right, ui.KeyIn.PageDown, ui.KeyIn.PageUp, ui.KeyIn.Home, ui.KeyIn.End] { key(mut w, mut s, k) }
+    input(mut w, mut s, .Commit { text: " " })
+    assert s.current_pos == core.ReadingPos {} && s.input == "two words "
+    assert w.focused() == field
+
+    input(mut w, mut s, .Focus { id: app_ui.page_id() })
+    for forward in [ui.KeyIn.Right, ui.KeyIn.PageDown, ui.KeyIn.Space] {
+        key(mut w, mut s, forward)
+        assert turn_at(s, 1280.0, 800.0).index == 1u32 && s.current_pos.chapter == 0u32
+        assert w.focused() == app_ui.page_id()
+        if forward == .Right {
+            key(mut w, mut s, .Left)
+        } else if forward == .PageDown {
+            key(mut w, mut s, .PageUp)
+        } else {
+            shift_key(mut w, mut s, .Space)
+        }
+        assert turn_at(s, 1280.0, 800.0).index == 0u32
+    }
+    assert s.chrome_visible && nothing_confirmed(s) && s.input == "two words "
+    // At either end of the book the keys do nothing, rather than press the page.
+    key(mut w, mut s, .Left)
+    assert s.current_pos == core.ReadingPos {}
+    send(mut w, mut s, .Jump { to: core.ReadingPos { chapter: 2u32, para: std.u32.MAX }, close_sheet: false })
+    let end = s.current_pos
+    input(mut w, mut s, .Focus { id: app_ui.page_id() })
+    key(mut w, mut s, .Space)
+    key(mut w, mut s, .Right)
+    assert s.current_pos == end && s.chrome_visible
 }
 
-test "a narrow window gives the panel the whole body" {
-    let w = ui.Scene.open<app_ui.Msg>(4096u64, 390.0, 800.0)
+test "the keyboard can select, act and let go" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { para: 3u32 })
+    render(mut w, s)
+    input(mut w, mut s, .Focus { id: app_ui.page_id() })
+    shift_key(mut w, mut s, .Right)
+    assert app_ui.safe_selection_label(s) == "The"
+    shift_key(mut w, mut s, .Right)
+    assert app_ui.safe_selection_label(s) == "The town"
+    shift_key(mut w, mut s, .Left)
+    assert app_ui.safe_selection_label(s) == "The"
+    key(mut w, mut s, .Enter)
+    assert w.focused() == app_ui.pill_id("ask")
+    key(mut w, mut s, .Escape)
+    assert s.selection.is_none() && w.focused() == app_ui.page_id()
+    assert s.current_pos == core.ReadingPos {}
+}
+
+test "Escape unwinds one layer at a time" {
+    let w = open_scene(420.0, 760.0)
+    let s = app_ui.State.default()
+    s.panel_open = true
+    s.last_panel = .Companion
+    s.selection = .Some(core.TextSelection { chapter: 0u32, para: 0u32, start: 4u64, end: 8u64 })
+    s.settings_open = true
+    s.catch_up = .Some(app_ui.CatchUp { book_id: s.book.id.clone(), from: core.ReadingPos {}, end: core.ReadingPos { chapter: 1u32 } })
+    render(mut w, s)
+    key(mut w, mut s, .Escape)
+    assert s.catch_up.is_none() && s.settings_open
+    key(mut w, mut s, .Escape)
+    assert !s.settings_open && s.selection.is_some()
+    key(mut w, mut s, .Escape)
+    assert s.selection.is_none() && s.panel_open
+    key(mut w, mut s, .Escape)
+    assert !s.panel_open && nothing_confirmed(s)
+}
+
+// ---- Contents, marks and the rail -----------------------------------------------------------------
+
+test "the contents tree folds, filters and marks the current place" {
+    let s = with_book(nested_book())
+    let far = core.ReadingPos { chapter: 3u32 }
+    // Parts are open to begin with, and so is everything around the current section.
+    assert row_titles(s, far) == "Part One|Arrival|The Vault|Part Two|Departure"
+    s.current_pos = core.ReadingPos { para: 3u32 }
+    assert row_titles(s, far) == "Part One|Arrival|At the gate|In the yard|The Vault|Part Two|Departure"
+    s.current_pos = core.ReadingPos { para: 1u32, byte_offset: 3u64 }
+    let found = app_ui.toc_rows(s, s.book.toc.view_of(), far)
+    for row in found.rows { assert row.active == (row.entry == 2u32) }
+    assert app_ui.breadcrumb(s.book.toc.view_of(), .Some(2u32)) == "Part One › Arrival › At the gate"
+
+    let w = open_scene(1280.0, 800.0)
+    s.nav_open = true
+    render(mut w, s)
+    let list = app_ui.nav_id(false).child("contents").child("nested").child("contents_scroll").child("list")
+    press(mut w, mut s, list.index(1u64).child("line").child("fold").child("hit"))
+    assert row_titles(s, far) == "Part One|Arrival|The Vault|Part Two|Departure"
+    press(mut w, mut s, list.index(1u64).child("line").child("fold").child("hit"))
+    press(mut w, mut s, list.index(5u64).child("line").child("fold").child("hit"))
+    assert row_titles(s, far) == "Part One|Arrival|At the gate|In the yard|The Vault|Part Two"
+    assert s.current_pos.para == 1u32 && nothing_confirmed(s)
+
+    // The filter ignores case, looks inside folds and keeps what is above a match.
+    s.toc_filter = "  DEPART "
+    assert row_titles(s, far) == "Part Two|Departure"
+    let hits = app_ui.toc_rows(s, s.book.toc.view_of(), far)
+    assert hits.rows[0u64].context_only && !hits.rows[1u64].context_only
+    s.toc_filter = "nowhere"
+    assert row_titles(s, far).is_empty()
+}
+
+test "hidden titles ahead cannot be found by searching" {
+    let s = with_book(nested_book())
+    s.toc_mask_ahead = true
+    let page_end = core.ReadingPos { para: 1u32, byte_offset: 10u64 }
+    s.toc_folds.insert(1u32, .Open)
+    assert row_titles(s, page_end) == "Part One|Arrival|At the gate|?|?|Part Two|?"
+    s.toc_filter = "vault"
+    assert row_titles(s, page_end).is_empty()
+    // Confirming further uncovers them, wherever the reader is now.
+    s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { chapter: 1u32, para: 1u32 })
+    assert row_titles(s, page_end) == "Part One|The Vault"
+    s.toc_filter = ""
+    assert row_titles(s, page_end) == "Part One|Arrival|At the gate|In the yard|The Vault|Part Two|?"
+    let rows = app_ui.toc_rows(s, s.book.toc.view_of(), page_end).rows
+    assert rows[1u64].status == .Read && rows[4u64].status == .Horizon && rows[6u64].status == .Ahead
+}
+
+test "a long filter result is cut at its cap" {
+    let book = nested_book()
+    let toc: Vec<core.TocEntry> = []
+    for i in 0..260u64 {
+        toc.push(core.TocEntry { title: "Note $i", chapter: 0u32, para: 0u32, end_chapter: 0u32, end_para: 1u32, depth: 0u8, parent: core.TOC_ROOT, subtree_end: (i + 1u64).to_u32(), kind: .Section })
+    }
+    book.toc = toc
+    let s = with_book(move book)
+    s.toc_filter = "note"
+    let found = app_ui.toc_rows(s, s.book.toc.view_of(), core.ReadingPos {})
+    assert found.truncated && found.rows.len() == app_ui.TOC_MATCHES_MAX
+}
+
+test "a contents entry jumps, can be undone with Back and never confirms" {
+    for window in [(1280.0f32, 800.0f32), (420.0f32, 760.0f32)] {
+        let (vw, vh) = window
+        let sheet = vw < 840.0
+        let w = open_scene(vw, vh)
+        let s = app_ui.State.default()
+        render(mut w, s)
+        press(mut w, mut s, app_ui.edge_id("next"))
+        let from = s.current_pos
+        press(mut w, mut s, app_ui.header_id("menu"))
+        let list = app_ui.nav_id(sheet).child("contents").child("sample-tidewright").child("contents_scroll").child("list")
+        press(mut w, mut s, list.index(2u64).child("go"))
+        assert s.current_pos == core.ReadingPos { chapter: 2u32 } && s.nav_open == !sheet
+        assert nothing_confirmed(s) && w.focused() == app_ui.page_id()
+        press(mut w, mut s, app_ui.footer_id("back"))
+        assert s.current_pos == from && s.back.is_empty()
+        assert w.rect_of(app_ui.footer_id("back")).is_none()
+    }
+}
+
+test "Go to understands pages, percentages and chapters" {
+    let s = app_ui.State.default()
+    let pages = pages_at(s, 1280.0, 800.0)
+    assert app_ui.parse_go_to(s, pages.view_of(), " 2 ") == .Some(pages[1u64].first_pos)
+    assert app_ui.parse_go_to(s, pages.view_of(), "ch 2") == .Some(core.ReadingPos { chapter: 1u32 })
+    assert app_ui.parse_go_to(s, pages.view_of(), "Chapter 3") == .Some(core.ReadingPos { chapter: 2u32 })
+    for p in [0u32, 1u32, 37u32, 50u32, 99u32, 100u32] {
+        let .Some(at) = app_ui.parse_go_to(s, pages.view_of(), "$p%") else {
+            assert false
+            return
+        }
+        assert s.book.percent_of(at) == p
+    }
+    for bad in ["", "0", "99", "101%", "ch 0", "ch 4", "ch", "%", "-1", "four", "9999999999"] { assert app_ui.parse_go_to(s, pages.view_of(), bad).is_none() }
+
+    let w = open_scene(1280.0, 800.0)
+    s.nav_open = true
+    render(mut w, s)
+    let field = app_ui.nav_id(false).child("contents").child("tools").child("go").child("place").child("to")
+    input(mut w, mut s, .Focus { id: field })
+    input(mut w, mut s, .Commit { text: "ch 9" })
+    key(mut w, mut s, .Enter)
+    assert s.go_to_failed && s.current_pos == core.ReadingPos {}
+    send(mut w, mut s, .GoToChanged { value: "ch 3" })
+    input(mut w, mut s, .Focus { id: field })
+    key(mut w, mut s, .Enter)
+    assert s.current_pos == core.ReadingPos { chapter: 2u32 } && s.go_to.is_empty() && s.back.len() == 1u64
+}
+
+test "bookmarks are added, jumped to and removed" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    s.nav_open = true
+    s.nav_tab = .Marks
+    render(mut w, s)
+    let tab = app_ui.nav_id(false).child("marks")
+    let list = tab.child("sample-tidewright").child("marks_scroll").child("list")
+    press(mut w, mut s, app_ui.edge_id("next"))
+    let marked = s.current_pos
+    press(mut w, mut s, tab.child("tools").child("add"))
+    assert s.bookmarks.len() == 1u64 && s.bookmarks[0u64].pos == marked && s.bookmarks[0u64].id == 0i64
+    assert text_of(s, 0u64, marked.para.to_u64()).contains(s.bookmarks[0u64].excerpt[0u64..9u64])
+    // The same page cannot be marked twice.
+    assert w.control(tab.child("tools").child("add")).is_none()
+    press(mut w, mut s, app_ui.edge_id("prev"))
+    press(mut w, mut s, tab.child("tools").child("add"))
+    assert s.bookmarks.len() == 2u64 && s.bookmarks[0u64].pos.is_before(s.bookmarks[1u64].pos)
+    press(mut w, mut s, list.index(1u64).child("go"))
+    assert s.current_pos == marked && s.back.len() == 1u64
+    // Only a stored bookmark needs the host to delete it.
+    s.bookmarks[1u64].id = 42i64
+    press(mut w, mut s, list.index(1u64).child("line").child("remove").child("hit"))
+    press(mut w, mut s, list.index(0u64).child("line").child("remove").child("hit"))
+    assert s.bookmarks.is_empty() && s.pending_remove_bookmark_ids == [42i64]
+    assert nothing_confirmed(s)
+}
+
+test "scrubbing previews without saving and commits once" {
+    let w = open_scene(1280.0, 800.0)
     let s = app_ui.State.default()
     render(mut w, s)
-    assert w.rect_of(column_id(0u64)).is_none()
-    send(mut w, mut s, .TogglePanel)
-    let .Some(column) = w.rect_of(column_id(0u64)) else { assert false
-        return }
-    assert column.w <= 390.0
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    let horizon = s.horizon.confirmed
+    let seq = s.dirty_seq
+    let rail = rect(w, app_ui.scrubber_id())
+    let y = rail.y + rail.h * 0.5
+    input(mut w, mut s, .Down { x: rail.x + 4.0, y })
+    input(mut w, mut s, .Move { x: rail.x + rail.w * 0.5, y })
+    assert s.scrub_preview.is_some() && s.current_pos == core.ReadingPos {} && s.dirty_seq == seq
+    assert app_ui.place_line(s, turn_at(s, 1280.0, 800.0)) == "Ch. 2 · 50%"
+    input(mut w, mut s, .Move { x: rail.x + rail.w * 3.0, y })
+    input(mut w, mut s, .Up { x: rail.x + rail.w * 3.0, y })
+    assert s.scrub_preview.is_none() && s.current_pos.chapter == 2u32 && s.dirty_seq == seq + 1u64
+    assert s.back.len() == 1u64 && s.horizon.confirmed == horizon
+    press(mut w, mut s, app_ui.footer_id("back"))
+    assert s.current_pos == core.ReadingPos {}
+
+    // Escape calls the drag off, and letting go afterwards changes nothing.
+    input(mut w, mut s, .Down { x: rail.x + 4.0, y })
+    input(mut w, mut s, .Move { x: rail.x + rail.w * 0.5, y })
+    key(mut w, mut s, .Escape)
+    assert s.scrub_preview.is_none()
+    input(mut w, mut s, .Move { x: rail.x + rail.w * 0.7, y })
+    input(mut w, mut s, .Up { x: rail.x + rail.w * 0.7, y })
+    assert s.current_pos == core.ReadingPos {} && s.back.is_empty()
+
+    // Keyboard steps leave a single way back.
+    input(mut w, mut s, .Focus { id: app_ui.scrubber_id() })
+    key(mut w, mut s, .Right)
+    key(mut w, mut s, .Right)
+    key(mut w, mut s, .End)
+    assert s.current_pos.chapter == 2u32 && s.back.len() == 1u64 && s.horizon.confirmed == horizon
 }
 
-test "without host font metrics glyph widths stay proportional" {
-    let v = ui.View.new<app_ui.Msg>(64u64, 800.0, 600.0)
-    let m = app_ui.Metrics.of(mut v, ui.Font.sized(17.0, ui.FACE_REGULAR))
-    assert m.width("i") < m.width("W")
-    assert m.width("Wi") == m.width("W") + m.width("i")
-}
+// ---- Library and books ----------------------------------------------------------------------------
 
-test "default state populates library with both sample books" {
+test "the library searches, sorts and opens" {
+    let w = open_scene(1280.0, 800.0)
     let s = app_ui.State.default()
-    let samples = core.sample_library()
-    assert s.screen == .Reader
-    assert !s.desktop_mode
-    assert s.library.len() == samples.len()
-    assert s.library.len() == 2u64
-    assert s.book.id == samples[0].id
-    assert s.library[0].id == samples[0].id
-    assert s.library[1].id == samples[1].id
-    assert s.library[0].format == "sample"
-    assert s.library[1].format == "sample"
-    assert s.library[0].loaded_book.is_some()
-    assert s.library[1].loaded_book.is_some()
-    assert app_ui.entry_progress_badge(s.library[0], false) == "Not started"
-    assert app_ui.entry_progress_badge(s.library[0], true).contains("Not started")
-}
-
-test "library screen renders cleanly at desktop and narrow viewports" {
-    let desktop = open_scene()
-    let s = app_ui.State.default()
-    send(mut desktop, mut s, .OpenLibrary)
+    s.register_library_entry(app_ui.LibraryEntry { id: "z", title: "Ábaco", author: "Zed", format: "epub", file_path: "", chapter_count: 3u32, last_opened: 5i64 })
+    render(mut w, s)
+    press(mut w, mut s, app_ui.header_id("menu"))
+    press(mut w, mut s, app_ui.nav_id(false).child("head").child("library").child("hit"))
     assert s.screen == .Library
-    let col = ui.key("root").child("library_scroll").child("page").child("column")
-    let .Some(dcol) = desktop.rect_of(col) else { assert false
-        return }
-    assert dcol.w <= 760.0 && dcol.w > 0.0
-    assert desktop.rect_of(col.index(0u64)).is_some()
-    assert desktop.rect_of(col.index(1u64)).is_some()
-    let .Some(card0_btn) = desktop.rect_of(col.index(0u64).child("foot").child("select")) else { assert false
-        return }
-    assert card0_btn.x + card0_btn.w <= dcol.x + dcol.w + 1.0
-
-    let narrow = ui.Scene.open<app_ui.Msg>(4096u64, 390.0, 800.0)
-    narrow.prefer(.Instant)
-    render(mut narrow, s)
-    let .Some(ncol) = narrow.rect_of(col) else { assert false
-        return }
-    assert ncol.w <= 390.0 && ncol.w > 0.0
-    let .Some(ncard1_btn) = narrow.rect_of(col.index(1u64).child("foot").child("select")) else { assert false
-        return }
-    assert ncard1_btn.x + ncard1_btn.w <= 390.0
-
-    send(mut desktop, mut s, .BackToReader)
-    assert s.screen == .Reader
-}
-
-test "switching books preserves independent chapter, horizon, and history without spoiler leakage" {
-    let w = open_scene()
-    let s = app_ui.State.default()
-    let book1_id = s.library[0].id.clone()
-    let book2_id = s.library[1].id.clone()
-    let seq0 = s.dirty_seq
-
-    // Advance book 1, confirm horizon in chapter 2, and ask a question.
-    send(mut w, mut s, .NextChapter)
-    assert s.chapter == 1u32
-    assert s.dirty_seq > seq0
-    send(mut w, mut s, .SelectStart { para: 2u32, at: 0u64 })
-    send(mut w, mut s, .ConfirmHere)
-    assert s.horizon.book_id == book1_id
-    assert s.horizon.confirmed.chapter == 1u32 && s.horizon.confirmed.para == 2u32
-    send(mut w, mut s, .Recap)
-    assert s.history.len() == 1u64
-    let book1_horizon = s.horizon.clone()
-
-    // Switch to library and open sample book 2.
-    send(mut w, mut s, .OpenLibrary)
-    assert app_ui.entry_progress_badge(s.library[0], true) == "Horizon: Ch. 2, Para 3"
-    assert app_ui.entry_progress_badge(s.library[1], false) == "Not started"
+    assert app_ui.library_order(s) == [2u64, 0u64, 1u64]
+    s.library_sort = .Title
+    assert app_ui.library_order(s)[1u64] == 1u64 || app_ui.library_order(s)[0u64] == 1u64
+    s.library_sort = .Author
+    assert app_ui.library_order(s)[2u64] == 2u64
+    let page = root("frame").child("library_scroll").child("page").child("column")
+    assert w.rect_of(page.child("hero")).is_some()
+    let field = root("frame").child("bar").child("find").child("find").child("search")
+    input(mut w, mut s, .Focus { id: field })
+    input(mut w, mut s, .Commit { text: "GLASS" })
+    assert app_ui.library_order(s) == [1u64] && w.rect_of(page.child("hero")).is_none()
     send(mut w, mut s, .SelectBook { index: 1u64 })
-    assert s.screen == .Reader
-    assert s.book.id == book2_id
-    assert s.chapter == 0u32
-    assert (s.horizon.confirmed == core.ReadingPos {})
-    assert s.history.is_empty()
-
-    // Confirming book 1's horizon MUST NOT validate against book 2 or leak book 2 text.
-    assert !book1_horizon.is_valid(s.book)
-    let leaked = core.build_spoiler_safe_context(s.book, book1_horizon, .None, app_ui.CONTEXT_BYTES)
-    assert leaked.allowed_excerpt.is_empty()
-
-    // Ask in book 2 before confirming -> nothing confirmed; then confirm para 0 and ask.
-    send(mut w, mut s, .Recap)
-    assert s.history.len() == 1u64
-    assert s.history[0].answer.starts_with("Nothing is confirmed")
-    send(mut w, mut s, .SelectStart { para: 0u32, at: 0u64 })
-    send(mut w, mut s, .ConfirmHere)
-    assert s.horizon.book_id == book2_id
-    assert s.horizon.confirmed.chapter == 0u32 && s.horizon.confirmed.para == 0u32
-
-    // Switch back to book 1 and verify all state was preserved intact.
-    send(mut w, mut s, .OpenLibrary)
-    send(mut w, mut s, .SelectBook { index: 0u64 })
-    assert s.book.id == book1_id
-    assert s.chapter == 1u32
-    assert s.horizon.book_id == book1_id
-    assert s.horizon.confirmed.chapter == 1u32 && s.horizon.confirmed.para == 2u32
-    assert s.history.len() == 1u64
-    assert s.history[0].question == "Recap the story so far."
-    assert s.persisted_history_count == 1u64
+    assert s.screen == .Reader && s.book.id == "sample-observatory"
+    send(mut w, mut s, .OpenLibrary { close_sheet: false })
+    s.library_sort = .Recent
+    // The book opened last comes first.
+    assert app_ui.library_order(s)[0u64] == 1u64 && s.library_query.is_empty()
 }
 
-test "exchange metadata captures chapter, para, and spoiler-safe selection only" {
-    let w = open_scene()
+test "removing a book asks first and leaves the samples alone" {
+    let w = open_scene(1280.0, 800.0)
+    let s = with_book(nested_book())
+    send(mut w, mut s, .OpenLibrary { close_sheet: false })
+    let grid = root("frame").child("library_scroll").child("page").child("column").child("books")
+    assert s.library.len() == 3u64
+    assert w.rect_of(grid.index(0u64).child("foot").child("remove")).is_some()
+    assert w.control(grid.index(0u64).child("foot").child("remove")).is_none()
+    press(mut w, mut s, grid.index(2u64).child("foot").child("remove"))
+    assert s.library.len() == 3u64
+    press(mut w, mut s, grid.index(2u64).child("confirm").child("choice").child("cancel"))
+    press(mut w, mut s, grid.index(2u64).child("foot").child("remove"))
+    // On the desktop the stored copy goes first, so the entry stays until the host says so.
+    s.desktop_mode = true
+    press(mut w, mut s, grid.index(2u64).child("confirm").child("choice").child("remove"))
+    assert s.pending_delete_book_id == .Some("nested") && s.library.len() == 3u64
+    s.desktop_mode = false
+    send(mut w, mut s, .RemoveBook { id: "nested" })
+    assert s.library.len() == 2u64 && s.book.id == "sample-tidewright" && s.screen == .Library
+    for e in s.library { assert e.id != "nested" }
+}
+
+test "covers keep one of eight colors per book" {
+    let colors: Vec<u32> = []
+    for id in ["sample-tidewright", "sample-observatory", "a", "b", "c", "d", "e", "f"] {
+        let c = app_ui.cover_color(id)
+        assert c == app_ui.cover_color(id) && c > 0u32
+        if !colors.contains(c) { colors.push(c) }
+    }
+    assert colors.len() > 2u64
+}
+
+test "the library draws at every width" {
+    for vw in [320.0f32, 519.0, 520.0, 800.0, 1440.0] {
+        let w = open_scene(vw, 800.0)
+        let s = app_ui.State.default()
+        send(mut w, mut s, .OpenLibrary { close_sheet: true })
+        let column = rect(w, root("frame").child("library_scroll").child("page").child("column"))
+        assert column.x >= 0.0 && column.x + column.w <= vw
+        assert w.control(root("frame").child("bar").child("main").child("open")).is_some()
+    }
+}
+
+test "switching books keeps each one's place, horizon, chat and marks" {
+    let w = open_scene(1280.0, 800.0)
     let s = app_ui.State.default()
+    render(mut w, s)
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    let read = s.horizon.confirmed
+    send(mut w, mut s, .Recap)
+    send(mut w, mut s, .AddBookmark { pos: core.ReadingPos { para: 2u32 }, excerpt: "Tonight" })
+    send(mut w, mut s, .Jump { to: core.ReadingPos { chapter: 1u32 }, close_sheet: false })
 
-    // Select a word in paragraph 0 and confirm paragraph 0.
-    send(mut w, mut s, .SelectStart { para: 0u32, at: 4u64 })
-    send(mut w, mut s, .ConfirmHere)
-    send(mut w, mut s, .Define)
-    assert s.history.len() == 1u64
-    assert s.history[0].chapter == 0u32
-    assert s.history[0].para == 0u32
-    assert s.history[0].selection == "town"
-
-    // Select a word past the horizon (paragraph 2) -> Exchange.selection MUST be empty.
-    send(mut w, mut s, .SelectStart { para: 2u32, at: 0u64 })
-    let unread = app_ui.selection_label(s)
-    assert !unread.is_empty()
+    send(mut w, mut s, .SelectBook { index: 1u64 })
+    assert s.book.id == "sample-observatory" && nothing_confirmed(s)
+    assert s.history.is_empty() && s.bookmarks.is_empty() && s.back.is_empty() && s.undo.is_none()
+    let chat = app_ui.companion_id(false)
+    assert w.rect_of(chat.child("sample-observatory").child("chat_scroll")).is_some()
+    assert w.rect_of(chat.child("sample-tidewright").child("chat_scroll")).is_none()
     send(mut w, mut s, .WhoIs)
-    assert s.history.len() == 2u64
-    assert s.history[1].chapter == 0u32
-    assert s.history[1].para == 2u32
-    assert s.history[1].selection == ""
-    assert !s.history[1].question.contains(unread)
-    assert !s.history[1].answer.contains(unread)
+    send(mut w, mut s, .Recap)
+    assert s.history.len() == 1u64 && !s.history[0u64].answer.contains("Maren")
+
+    send(mut w, mut s, .SelectBook { index: 0u64 })
+    assert s.current_pos == core.ReadingPos { chapter: 1u32 } && s.horizon.confirmed == read
+    assert s.history.len() == 1u64 && s.bookmarks.len() == 1u64
 }
 
 test "request open book sets picker flag and import_file_bytes loads books in memory" {
-    let w = open_scene()
+    let w = open_scene(1100.0, 760.0)
     let s = app_ui.State.default()
-    send(mut w, mut s, .OpenLibrary)
+    send(mut w, mut s, .OpenLibrary { close_sheet: false })
     send(mut w, mut s, .RequestOpenBook)
     assert s.pending_open_picker
     assert app_ui.take_file_picker_request(mut s)
@@ -320,115 +1164,88 @@ test "request open book sets picker flag and import_file_bytes loads books in me
     assert s.book.id == before_id
     assert s.status_notice.contains("Milestone 4")
     render(mut w, s)
-    assert w.rect_of(ui.key("root").child("notice").child("dismiss")).is_some()
-    send(mut w, mut s, .DismissNotice)
+    press(mut w, mut s, root("notice").child("place").child("card").child("dismiss"))
     assert s.status_notice.is_empty()
 
     // Importing a valid TXT opens it immediately in the Reader and adds it to the library.
     let txt_bytes = std.bytes.of_str("# Harbor Fog\n\nFirst line.\n\nSecond line.")
-    let txt_ok = app_ui.import_file_bytes(mut s, std.bytes.of_str("harbor.txt").view_of(), txt_bytes.view_of())
-    assert txt_ok
+    assert app_ui.import_file_bytes(mut s, std.bytes.of_str("harbor.txt").view_of(), txt_bytes.view_of())
     assert s.screen == .Reader
     assert s.book.title == "Harbor Fog"
     assert s.library.len() == 3u64
-    send(mut w, mut s, .SelectStart { para: 0u32, at: 0u64 })
-    send(mut w, mut s, .ConfirmHere)
+    render(mut w, s)
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    let read = s.horizon.confirmed
+    assert read == core.ReadingPos { para: 1u32, byte_offset: 12u64 }
     send(mut w, mut s, .Recap)
     assert s.history.len() == 1u64
 
     // Re-importing the exact same bytes preserves the in-memory horizon and chat history.
     assert app_ui.import_file_bytes(mut s, std.bytes.of_str("harbor-copy.txt").view_of(), txt_bytes.view_of())
     assert s.horizon.is_valid(s.book)
-    assert s.horizon.confirmed.para == 0u32
+    assert s.horizon.confirmed == read
     assert s.history.len() == 1u64
 
     let desktop = app_ui.State.for_desktop()
     assert desktop.desktop_mode
     desktop.set_notice("Saved to library.")
+    send(mut w, mut desktop, .OpenLibrary { close_sheet: false })
     assert desktop.status_notice == "Saved to library."
-    send(mut w, mut desktop, .OpenLibrary)
     send(mut w, mut desktop, .RequestOpenBook)
     assert desktop.pending_open_picker
     assert desktop.status_notice.is_empty()
 }
 
 test "unloaded library entry requests host load and open_loaded_book clamps and validates" {
-    let w = open_scene()
+    let w = open_scene(1100.0, 760.0)
     let s = app_ui.State.for_desktop()
     let initial_id = s.book.id.clone()
-    let book1_horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { chapter: 0u32, para: 0u32, byte_offset: 10u64 })
-
-    // Re-registering sample entry without loaded_book preserves its in-memory book.
+    s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { byte_offset: 10u64 })
+    s.active_progress_dirty = true
+    let other = core.sample_book_observatory()
     s.register_library_entry(app_ui.LibraryEntry {
-        id: initial_id.clone()
-        title: s.book.title.clone()
-        author: s.book.author.clone()
-        format: "sample"
-        file_path: ""
-        chapter_count: 3u32
-        chapter: 1u32
-    })
-    assert s.library[0].loaded_book.is_some()
-    assert s.library[0].chapter == 1u32
-
-    // Register a persisted desktop book not yet loaded from disk.
-    s.register_library_entry(app_ui.LibraryEntry {
-        id: "disk-book-1"
-        title: "Harbour Notes"
-        author: ""
+        id: "disk-book"
+        title: "On Disk"
+        author: "Tester"
         format: "txt"
-        file_path: "/tmp/harbour.txt"
-        chapter_count: 1u32
+        file_path: "/tmp/on-disk.txt"
+        chapter_count: 2u32
+        horizon_validated: false
     })
-    let disk_index = s.library.len() - 1u64
-    send(mut w, mut s, .OpenLibrary)
-    send(mut w, mut s, .SelectBook { index: disk_index })
-    assert s.pending_load_book_id == .Some("disk-book-1")
-    assert s.status_notice == "Loading book..."
-    assert s.book.id == initial_id
-    assert s.screen == .Library
+    let ix = s.library.len() - 1u64
+    send(mut w, mut s, .SelectBook { index: ix })
+    assert s.pending_load_book_id == .Some("disk-book")
+    assert s.book.id == initial_id && s.status_notice == "Loading book..."
 
-    // Host loads the book with an out-of-range chapter and wrong-book horizon.
-    let loaded = core.Book {
-        id: "disk-book-1"
-        title: "Harbour Notes"
-        author: ""
-        chapters: [
-            core.Chapter { title: "Part I", paragraphs: ["First paragraph of harbour notes."] },
-        ]
+    let book = core.Book { id: "disk-book", title: "On Disk", author: "Tester", chapters: other.chapters.clone(), toc: other.toc.clone() }
+    let foreign = core.ReadingHorizon { book_id: "someone-else", confirmed: core.ReadingPos { chapter: 1u32 }, parser_version: core.PARSER_VERSION }
+    s.open_loaded_book(move book, "txt", "/tmp/on-disk.txt", core.ReadingPos { chapter: 50u32, para: 9u32 }, move foreign, [])
+    assert s.book.id == "disk-book" && s.pending_load_book_id.is_none() && s.status_notice.is_empty()
+    assert s.current_pos.chapter == 1u32 && nothing_confirmed(s)
+    // The book it replaced kept its own progress.
+    for e in s.library {
+        if e.id == initial_id { assert e.horizon.confirmed.byte_offset == 10u64 && e.dirty_progress }
     }
-    let hist: Vec<app_ui.Exchange> = [app_ui.Exchange { question: "Earlier Q", answer: "Earlier A" }]
-    s.open_loaded_book(move loaded, "txt", "/tmp/harbour.txt", core.ReadingPos { chapter: 99u32 }, move book1_horizon, move hist)
-    render(mut w, s)
-    assert s.screen == .Reader
-    assert s.book.id == "disk-book-1"
-    assert s.chapter == 0u32
-    assert s.horizon.book_id == "disk-book-1"
-    assert (s.horizon.confirmed == core.ReadingPos {})
-    assert s.pending_load_book_id.is_none()
-    assert s.status_notice.is_empty()
-    assert s.history.len() == 1u64
-    assert s.persisted_history_count == 1u64
-    assert s.library[disk_index].loaded_book.is_some()
 }
 
-test "empty book guards prevent chapter indexing traps" {
-    let w = open_scene()
-    let s = app_ui.State.default()
-    let empty_book = core.Book { id: "empty-book", title: "Empty", author: "", chapters: [] }
-    s.open_loaded_book(move empty_book, "txt", "/tmp/empty.txt", core.ReadingPos { chapter: 3u32 }, core.ReadingHorizon {}, [])
-    assert s.chapter == 0u32
-    send(mut w, mut s, .PrevChapter)
-    send(mut w, mut s, .NextChapter)
-    send(mut w, mut s, .SelectStart { para: 0u32, at: 0u64 })
-    send(mut w, mut s, .ConfirmHere)
-    send(mut w, mut s, .FinishChapter)
-    assert s.chapter == 0u32
-    assert (s.horizon.confirmed == core.ReadingPos {})
+test "an empty book shows a page that can do nothing" {
+    let w = open_scene(1100.0, 760.0)
+    let s = with_book(core.Book { id: "empty-book", title: "Empty", author: "", chapters: [] })
+    render(mut w, s)
+    assert w.control(app_ui.edge_id("next")).is_none() && w.control(app_ui.footer_id("mark")).is_none()
+    input(mut w, mut s, .Focus { id: app_ui.page_id() })
+    for k in [ui.KeyIn.Right, ui.KeyIn.Left, ui.KeyIn.Space] { key(mut w, mut s, k) }
+    shift_key(mut w, mut s, .Right)
+    click(mut w, mut s, 500.0, 300.0)
+    send(mut w, mut s, .SetNav { open: true, solo: false })
+    send(mut w, mut s, .SetCompanion { open: true, solo: false })
+    send(mut w, mut s, .MarkPage { start: core.ReadingPos {}, end: core.ReadingPos { byte_offset: 1u64 } })
+    send(mut w, mut s, .Recap)
+    assert s.current_pos == core.ReadingPos {} && nothing_confirmed(s) && s.selection.is_none()
 }
 
 test "unvalidated u32.MAX library progress renders safely without overflow" {
-    let w = open_scene()
+    let w = open_scene(1100.0, 760.0)
     let s = app_ui.State.for_desktop()
     s.register_library_entry(app_ui.LibraryEntry {
         id: "max-int-book"
@@ -447,84 +1264,7 @@ test "unvalidated u32.MAX library progress renders safely without overflow" {
         horizon_validated: false
     })
     let badge = app_ui.entry_progress_badge(s.library[s.library.len() - 1u64], false)
-    assert badge == "Saved · Ch. 4294967296, Para 4294967296"
-    send(mut w, mut s, .OpenLibrary)
+    assert badge == "Saved · Ch. 4294967296, ¶4294967296"
+    send(mut w, mut s, .OpenLibrary { close_sheet: false })
     assert w.node_count() > 20u64
-}
-
-test "reader and chat scroll containers are keyed per book identity" {
-    let w = open_scene()
-    let s = app_ui.State.default()
-    render(mut w, s)
-    assert w.rect_of(column_id_for("sample-tidewright", 0u64)).is_some()
-    assert w.rect_of(column_id_for("sample-observatory", 0u64)).is_none()
-    assert w.rect_of(ui.key("root").child("body").child("panel").child("sample-tidewright").child("chat_scroll")).is_some()
-
-    send(mut w, mut s, .OpenLibrary)
-    send(mut w, mut s, .SelectBook { index: 1u64 })
-    assert w.rect_of(column_id_for("sample-observatory", 0u64)).is_some()
-    assert w.rect_of(column_id_for("sample-tidewright", 0u64)).is_none()
-    assert w.rect_of(ui.key("root").child("body").child("panel").child("sample-observatory").child("chat_scroll")).is_some()
-}
-
-test "chapters table of contents jumps cleanly without moving the spoiler horizon" {
-    let w = open_scene()
-    let s = app_ui.State.default()
-    send(mut w, mut s, .SelectStart { para: 1u32, at: 0u64 })
-    send(mut w, mut s, .ConfirmHere)
-    let saved_horizon = s.horizon.confirmed
-
-    send(mut w, mut s, .OpenChapters)
-    assert s.screen == .Chapters
-    let ch2_btn = ui.key("root").child("sample-tidewright").child("chapters_scroll").child("page").child("list").index(2u64).child("go")
-    assert w.rect_of(ch2_btn).is_some()
-
-    send(mut w, mut s, .JumpChapter { index: 2u32 })
-    assert s.screen == .Reader
-    assert s.chapter == 2u32
-    assert s.horizon.confirmed == saved_horizon
-}
-
-test "pagination splits chapters cleanly and Next/Prev turn pages across chapters" {
-    let w = open_scene()
-    let s = app_ui.State.default()
-    render(mut w, s)
-    // Sample chapter 1 has 15 paragraphs, so at 1100x760 it splits across multiple pages.
-    let v = ui.View.new<app_ui.Msg>(64u64, 1100.0, 760.0)
-    let m = app_ui.Metrics.of(mut v, ui.Font.sized(s.font_pt, ui.FACE_REGULAR))
-    let cp = app_ui.paginate_chapter(s.book.chapters[0], 680.0 * 0.97, 560.0, s.font_pt * 1.6, 86.0, false, 0u32, m)
-    assert cp.pages.len() >= 2u64
-    assert cp.pages[0].show_header
-    assert !cp.pages[0].show_finish
-    assert cp.pages[cp.pages.len() - 1u64].show_finish
-    // Every wrapped line of every paragraph appears on exactly one page.
-    let total_wrapped: u64 = 0u64
-    for pl in cp.para_lines { total_wrapped = total_wrapped + pl.len() }
-    let total_paged: u64 = 0u64
-    for pg in cp.pages { total_paged = total_paged + pg.lines.len() }
-    assert total_paged == total_wrapped
-
-    // Clicking Next advances page 0 -> page 1 within chapter 0 without moving the horizon.
-    let next_id = ui.key("root").child("bar").child("nav").child("next")
-    input(mut w, mut s, .Activate { id: next_id })
-    assert s.chapter == 0u32
-    assert s.page == 1u32
-    assert (s.horizon.confirmed == core.ReadingPos {})
-
-    // Clicking Next on the last page of chapter 0 advances to chapter 1, page 0.
-    let last_pg = (cp.pages.len() - 1u64).to_u32()
-    send(mut w, mut s, .GoPage { chapter: 0u32, page: last_pg, para: cp.pages[last_pg.to_u64()].first_para })
-    input(mut w, mut s, .Activate { id: next_id })
-    assert s.chapter == 1u32
-    assert s.page == 0u32
-
-    // Clicking Prev on chapter 1, page 0 goes back to the last page of chapter 0.
-    let prev_id = ui.key("root").child("bar").child("nav").child("prev")
-    input(mut w, mut s, .Activate { id: prev_id })
-    assert s.chapter == 0u32
-    assert s.page == std.u32.MAX
-    // Clicking Prev once more moves to the second-to-last page of chapter 0.
-    input(mut w, mut s, .Activate { id: prev_id })
-    assert s.chapter == 0u32
-    assert s.page < last_pg
 }

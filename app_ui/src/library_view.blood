@@ -1,0 +1,323 @@
+namespace app_ui
+
+priv const COVER_COLORS: [u32; 8] = [0x6e2c2au32, 0x8a4226u32, 0x7a5a1eu32, 0x53582bu32, 0x2f4a3au32, 0x24484du32, 0x2c3a5au32, 0x52304au32]
+priv const COVER_INK: u32 = 0xf4ecdcu32
+
+/// The bookcloth color of a book, the same every time it is shown.
+pub fn cover_color(book_id: str) -> u32 {
+    let hash: u64 = 14695981039346656037u64
+    for i in 0..book_id.len() { hash = mix(hash, book_id.byte(i).to_u64()) }
+    COVER_COLORS[(hash ^ (hash >> 32u64)) % COVER_COLORS.len()]
+}
+
+priv struct CoverFace {
+    book_id: str
+    title: str = ""
+    author: str = ""
+}
+
+/// The largest size up to `pt` at which no word of `title` has to be broken, but at least 9.
+priv fn cover_title_pt(mut v: ui.View<Msg>, title: str, width: f32, pt: f32) -> f32 {
+    let m = Metrics.of(mut v, ui.Font.sized(pt, ui.FACE_USER + 1u8))
+    let widest: f32 = 1.0
+    for word in title.split(" ") { widest = std.num.max(widest, m.width(word)) }
+    if widest <= width { return pt }
+    std.num.max(std.f32.floor(pt * width / widest), 9.0)
+}
+
+/// A typographic cover. An empty title leaves plain cloth, for sizes too small to read.
+priv fn cover(mut v: ui.View<Msg>, face: CoverFace, w: f32, h: f32, look: Look) {
+    let cloth = ui.Color.from_rgb(cover_color(face.book_id), 1.0)
+    let ink = ui.Color.from_rgb(COVER_INK, 1.0)
+    let large = !face.title.is_empty()
+    let spine_w: f32 = if large { 9.0 } else { 5.0 }
+    let hinge = if w >= 120.0 { 10.0 } else { 7.0 }
+    let text_w = w - spine_w - hinge * 2.0
+    let title_pt = if large { cover_title_pt(mut v, face.title, text_w, if w >= 120.0 { 16.0 } else { 13.0 }) } else { 13.0 }
+    let board = v.style(ui.Style { bg: .Some(cloth), radius: if large { 5.0 } else { 3.0 }, clip_children: true })
+    let spine = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000u32, 0.22)) })
+    let title_st = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(title_pt, ui.FACE_USER + 1u8), skip_text_measure: true })
+    let author_st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(COVER_INK, 0.82)), font: ui.Font.sized(11.0, ui.FACE_USER), skip_text_measure: true })
+    let line_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(COVER_INK, 0.55)) })
+    v.stack("cover", ui.Box { w: fixed(w), h: fixed(h), style: board }) { mut v =>
+        v.decorative()
+        v.rect("spine", ui.Box { w: fixed(spine_w), h: .Fill, style: spine })
+        if large {
+            let title_m = Metrics.of(mut v, ui.Font.sized(title_pt, ui.FACE_USER + 1u8))
+            let author_m = Metrics.of(mut v, ui.Font.sized(11.0, ui.FACE_USER))
+            let max_lines = std.num.max(((h - 58.0) / (title_pt * 1.25)).to_u64(), 1u64)
+            let lines = wrap_capped(title_m, face.title, text_w, max_lines)
+            v.row("face", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.spacer("hinge", fixed(spine_w + hinge), fixed(1.0))
+                v.col("words", ui.Box { w: fixed(text_w), h: .Fill, pad: ui.Insets.xy(0.0, 14.0) }) { mut v =>
+                    for i in 0..lines.len() {
+                        v.stack_ix(i, ui.Box { w: .Fill, h: fixed(title_pt * 1.25) }) { mut v => v.text_box("t", lines[i], fixed(text_w + 8.0), fixed(title_pt * 1.25), title_st) }
+                    }
+                    v.spacer("gap", fixed(1.0), .Fill)
+                    v.rect("line", ui.Box { w: fixed(28.0), h: fixed(1.0), style: line_st })
+                    v.spacer("under", fixed(1.0), fixed(6.0))
+                    one_line(mut v, "author", face.author, text_w, 14.0, author_m, author_st)
+                }
+            }
+        } else {
+            v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.spacer("hinge", fixed(spine_w + 6.0), fixed(1.0))
+                v.rect("line", ui.Box { w: fixed(w - spine_w - 12.0), h: fixed(1.0), style: line_st })
+            }
+        }
+    }
+}
+
+priv fn upper(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+/// Whether `a` sorts before `b`, ignoring case and then falling back to the exact text.
+priv fn sorts_before(a: str, b: str) -> bool {
+    let x = fold_case(a)
+    let y = fold_case(b)
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n {
+        if x.byte(i) != y.byte(i) { return x.byte(i) < y.byte(i) }
+    }
+    x.len() < y.len()
+}
+
+priv fn entry_before(a: LibraryEntry, b: LibraryEntry, by: LibrarySort) -> bool {
+    match by {
+        .Recent => a.last_opened > b.last_opened
+        .Title => sorts_before(a.title, b.title)
+        .Author => sorts_before(a.author, b.author)
+    }
+}
+
+/// The library entries to list, as indexes into `s.library`: those whose title or author
+/// contains the search, in the chosen order. Equal entries keep their order.
+pub fn library_order(s: State) -> Vec<u64> {
+    let needle = fold_case(s.library_query.trim())
+    let out: Vec<u64> = []
+    for i in 0..s.library.len() {
+        let e = s.library[i]
+        if !needle.is_empty() && !matches_folded(e.title, needle) && !matches_folded(e.author, needle) { continue }
+        out.push(i)
+        let at = out.len() - 1u64
+        while at > 0u64 && entry_before(e, s.library[out[at - 1u64]], s.library_sort) {
+            out[at] = out[at - 1u64]
+            at -= 1u64
+        }
+        out[at] = i
+    }
+    out
+}
+
+/// How far the reader is into the book, when its text is at hand to measure.
+priv fn entry_percent(entry: LibraryEntry) -> Option<u32> {
+    let .Some(b) = entry.loaded_book else { return .None }
+    .Some(b.percent_of(clamp_pos(b, entry.current_pos)))
+}
+
+priv fn author_name(author: str) -> str { if author.is_empty() { "Unknown author" } else { author.clone() } }
+
+pub fn library_view(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
+    let look = Look.of(mut v, s.theme, s.font_family, s.font_pt, 36.0)
+    let um = UiMetrics.of(mut v)
+    let narrow = vw < 520.0
+    let side: f32 = if narrow { 16.0 } else { 32.0 }
+    let page_w = std.num.max(std.num.min(vw - side * 2.0, 960.0), 120.0)
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: look.paper }) { mut v =>
+        if s.confirm_remove_id.is_some() {
+            v.key(.Escape, ui.Mods {}, .CancelRemoveBook)
+        } else if !s.status_notice.is_empty() {
+            v.key(.Escape, ui.Mods {}, .DismissNotice)
+        }
+        v.col("frame", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            library_bar(s, mut v, narrow, side, um, look)
+            v.scroll("library_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("page", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(0.0, 20.0) }) { mut v =>
+                    v.col("column", ui.Box { w: fixed(page_w), gap: 20.0 }) { mut v =>
+                        library_page(s, mut v, page_w, narrow, um, look)
+                    }
+                }
+            }
+        }
+        notice(s, mut v, vw, 0.0, vw, um, look)
+    }
+}
+
+priv fn library_bar(s: State, mut v: ui.View<Msg>, narrow: bool, side: f32, um: UiMetrics, look: Look) {
+    v.col("bar", ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets.xy(side, 12.0), style: look.panel }) { mut v =>
+        v.row("main", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("title", "Library", .Fill, fixed(30.0), look.hero)
+            v.button_box("back", "Back to reader", fixed(button_w(um, "Back to reader")), fixed(36.0), look.button, .BackToReader)
+            v.button_box("open", "Open book", fixed(button_w(um, "Open book")), fixed(36.0), look.primary, .RequestOpenBook)
+        }
+        if narrow {
+            v.col("find", ui.Box { w: .Fill, gap: 8.0 }) { mut v => library_tools(s, mut v, um, look) }
+        } else {
+            v.row("find", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v => library_tools(s, mut v, um, look) }
+        }
+    }
+    rule(mut v, "bar_rule", look)
+}
+
+priv fn library_tools(s: State, mut v: ui.View<Msg>, um: UiMetrics, look: Look) {
+    v.stack("find", ui.Box { w: .Fill, h: fixed(36.0) }) { mut v =>
+        v.field("search", "Search title or author", s.library_query, ui.FieldSpec { h: fixed(36.0), style: look.field }, |move value: str| -> Msg { .LibraryQueryChanged { value } })
+        field_hint(mut v, s.library_query, "Search title or author", look)
+    }
+    v.row("sort", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        sort_button(mut v, "recent", "Recent", .Recent, s.library_sort, um, look)
+        sort_button(mut v, "title", "Title", .Title, s.library_sort, um, look)
+        sort_button(mut v, "author", "Author", .Author, s.library_sort, um, look)
+    }
+}
+
+priv fn sort_button(mut v: ui.View<Msg>, key: str, label: str, by: LibrarySort, current: LibrarySort, um: UiMetrics, look: Look) {
+    v.button_box(key, label, fixed(button_w(um, label)), fixed(32.0), if by == current { look.button_on } else { look.ghost }, .SortLibrary { by })
+    if by == current { v.describe(ui.SELECTED, "") }
+}
+
+priv fn library_page(s: State, mut v: ui.View<Msg>, page_w: f32, narrow: bool, um: UiMetrics, look: Look) {
+    let order = library_order(s)
+    if s.library_query.trim().is_empty() { continue_hero(s, mut v, page_w, narrow, um, look) }
+    if order.is_empty() {
+        v.col("none", ui.Box { w: .Fill }) { mut v =>
+            text_lines(mut v, "text", if s.library.is_empty() { "Your library is empty. Open a book to start reading." } else { "No book matches this search." }, page_w, 21.0, um.prose, look.prose)
+        }
+        return
+    }
+    if narrow {
+        v.col("books", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            for ix in order { book_row(s, mut v, ix, page_w, um, look) }
+        }
+        return
+    }
+    let columns: u64 = if page_w >= 860.0 { 4u64 } else if page_w >= 620.0 { 3u64 } else { 2u64 }
+    let gap: f32 = 20.0
+    let card_w = (page_w - gap * (columns - 1u64).to_f32()) / columns.to_f32()
+    let tracks: Vec<ui.GridTrack> = []
+    for _c in 0u64..columns { tracks.push(.Fr { n: 1.0 }) }
+    v.grid("books", ui.Box { w: .Fill, gap }, tracks.view_of()) { mut v =>
+        for ix in order { book_card(s, mut v, ix, card_w, um, look) }
+    }
+}
+
+/// The entry "Continue reading" offers: the open book, which is also the most recent one.
+priv fn hero_index(s: State) -> Option<u64> {
+    for i in 0..s.library.len() {
+        if s.library[i].id == s.book.id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn continue_hero(s: State, mut v: ui.View<Msg>, page_w: f32, narrow: bool, um: UiMetrics, look: Look) {
+    let .Some(ix) = hero_index(s) else { return }
+    let e = s.library[ix]
+    let cover_w: f32 = if narrow { 84.0 } else { 120.0 }
+    let text_w = std.num.max(page_w - cover_w - 56.0, 80.0)
+    let author = author_name(e.author)
+    v.row("hero", ui.Box { w: .Fill, gap: 20.0, align: .Center, pad: ui.Insets.all(16.0), style: look.card }) { mut v =>
+        cover(mut v, CoverFace { book_id: e.id.clone(), title: e.title.clone(), author: author.clone() }, cover_w, cover_w * 1.5, look)
+        v.col("info", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            v.text_box("kicker", "Continue reading", .Fill, fixed(16.0), look.accent)
+            let title_m = Metrics.of(mut v, ui.Font.sized(22.0, ui.FACE_USER))
+            let lines = wrap_capped(title_m, e.title, text_w * 0.92, 2u64)
+            v.col("title", ui.Box { w: .Fill }) { mut v =>
+                for i in 0..lines.len() {
+                    v.stack_ix(i, ui.Box { w: .Fill, h: fixed(28.0) }) { mut v => v.text_box("t", lines[i], fixed(text_w), fixed(28.0), look.hero) }
+                }
+            }
+            one_line(mut v, "author", author, text_w, 16.0, um.meta, look.meta)
+            progress(mut v, e, true, text_w, um, look)
+            v.button_box("continue", "Continue", fixed(button_w(um, "Continue") + 12.0), fixed(36.0), look.primary, .SelectBook { index: ix })
+        }
+    }
+}
+
+/// A progress bar for the place in the book, with the horizon named under it.
+priv fn progress(mut v: ui.View<Msg>, e: LibraryEntry, is_active: bool, width: f32, um: UiMetrics, look: Look) {
+    let badge = entry_progress_badge(e, is_active)
+    let marked = has_horizon(e.horizon)
+    v.col("progress", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        let percent = entry_percent(e)
+        v.stack("bar", ui.Box { w: fixed(width), h: fixed(3.0), style: look.rail }) { mut v =>
+            v.decorative()
+            if percent is .Some(p) {
+                if p > 0u32 { v.rect("fill", ui.Box { w: fixed(width * p.to_f32() / 100.0), h: fixed(3.0), style: look.rail_fill }) }
+            }
+        }
+        let label = if percent is .Some(p) { "$p% · $badge" } else { badge }
+        let shown = if marked { "◆ $label" } else { label }
+        one_line(mut v, "badge", shown, width, 16.0, um.meta, if marked && e.horizon_validated { look.copper } else { look.meta })
+    }
+}
+
+priv fn book_card(s: State, mut v: ui.View<Msg>, ix: u64, card_w: f32, um: UiMetrics, look: Look) {
+    let e = s.library[ix]
+    let inner = card_w - 24.0
+    let author = author_name(e.author)
+    v.col_ix(ix, ui.Box { w: fixed(card_w), gap: 8.0, pad: ui.Insets.all(12.0), style: look.card }) { mut v =>
+        v.stack("open", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.button_box("hit", "Open ${e.title}", .Fill, .Fill, look.hit, .SelectBook { index: ix })
+            v.col("face", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                cover(mut v, CoverFace { book_id: e.id.clone(), title: e.title.clone(), author: author.clone() }, inner, inner * 1.5, look)
+                one_line(mut v, "title", e.title, inner, 18.0, um.strong, look.label_strong)
+                one_line(mut v, "author", author, inner, 16.0, um.meta, look.meta)
+                progress(mut v, e, e.id == s.book.id, inner, um, look)
+            }
+        }
+        remove_controls(s, mut v, e, inner, um, look)
+    }
+}
+
+priv fn book_row(s: State, mut v: ui.View<Msg>, ix: u64, row_w: f32, um: UiMetrics, look: Look) {
+    let e = s.library[ix]
+    let text_w = std.num.max(row_w - 24.0 - 56.0 - 14.0, 60.0)
+    let author = author_name(e.author)
+    v.col_ix(ix, ui.Box { w: fixed(row_w), gap: 8.0, pad: ui.Insets.all(12.0), style: look.card }) { mut v =>
+        v.stack("open", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.button_box("hit", "Open ${e.title}", .Fill, .Fill, look.hit, .SelectBook { index: ix })
+            v.row("face", ui.Box { w: .Fill, gap: 14.0, align: .Center }) { mut v =>
+                cover(mut v, CoverFace { book_id: e.id.clone() }, 56.0, 84.0, look)
+                v.col("info", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    one_line(mut v, "title", e.title, text_w, 18.0, um.strong, look.label_strong)
+                    one_line(mut v, "author", author, text_w, 16.0, um.meta, look.meta)
+                    progress(mut v, e, e.id == s.book.id, text_w, um, look)
+                }
+            }
+        }
+        remove_controls(s, mut v, e, row_w - 24.0, um, look)
+    }
+}
+
+/// The card's last line: its format, and Remove, which asks again in place before it acts.
+priv fn remove_controls(s: State, mut v: ui.View<Msg>, e: LibraryEntry, width: f32, um: UiMetrics, look: Look) {
+    if s.confirm_remove_id == .Some(e.id.clone()) {
+        v.col("confirm", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            text_lines(mut v, "ask", "Remove book & history?", width, 18.0, um.label, look.label)
+            v.row("choice", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                let half = (width - 8.0) * 0.5
+                v.button_box("cancel", "Cancel", fixed(half), fixed(34.0), look.button, .CancelRemoveBook)
+                v.button_box("remove", "Remove", fixed(half), fixed(34.0), look.danger, .RemoveBook { id: e.id.clone() })
+            }
+        }
+        return
+    }
+    let chapters = e.chapter_count
+    let format = upper(if e.format.is_empty() { "book" } else { e.format })
+    let meta = if chapters == 0u32 { format } else if chapters == 1u32 { "$format · 1 chapter" } else { "$format · $chapters ch." }
+    v.row("foot", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        one_line(mut v, "meta", meta, std.num.max(width - 84.0, 40.0), 16.0, um.meta, look.meta)
+        v.spacer("gap", .Fill, fixed(1.0))
+        if e.format == "sample" {
+            off_button(mut v, "remove", "Built in", 72.0, 30.0, look)
+        } else {
+            v.button_box("remove", "Remove", fixed(72.0), fixed(30.0), look.ghost, .AskRemoveBook { id: e.id.clone() })
+        }
+    }
+}

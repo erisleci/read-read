@@ -1,0 +1,96 @@
+namespace app_ui
+
+/// Measurers for the interface fonts, one per size and weight the panels use.
+pub struct UiMetrics {
+    label: Metrics
+    strong: Metrics
+    prose: Metrics
+    meta: Metrics
+    title: Metrics
+}
+
+pub fn UiMetrics.of(mut v: ui.View<Msg>) -> UiMetrics {
+    UiMetrics {
+        label: Metrics.of(mut v, ui.Font.sized(13.0, ui.FACE_REGULAR))
+        strong: Metrics.of(mut v, ui.Font.sized(13.0, ui.FACE_SEMIBOLD))
+        prose: Metrics.of(mut v, ui.Font.sized(14.0, ui.FACE_REGULAR))
+        meta: Metrics.of(mut v, ui.Font.sized(12.0, ui.FACE_REGULAR))
+        title: Metrics.of(mut v, ui.Font.sized(16.0, ui.FACE_USER))
+    }
+}
+
+priv fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
+
+/// A width that holds `label` in a button. It is set explicitly because hosts without font
+/// metrics cannot be asked for one.
+priv fn button_w(um: UiMetrics, label: str) -> f32 { std.f32.ceil(um.strong.width(label) * 1.04 + 24.0) }
+
+/// A control that cannot be used: no route, no tab stop, and announced as unavailable.
+priv fn off_button(mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f32, look: Look) {
+    v.row(key, ui.Box { w: fixed(w), h: fixed(h), align: .Center, style: look.off }) { mut v =>
+        v.describe(ui.DISABLED, "")
+        v.text_box("label", label, .Fill, fixed(18.0), look.glyph_quiet)
+    }
+}
+
+/// A button drawn as a single glyph. `name` is what assistive technology reads.
+priv fn icon_button(mut v: ui.View<Msg>, key: str, name: str, glyph: str, w: f32, h: f32, ink: ui.StyleId, look: Look, move msg: Msg) {
+    v.stack(key, ui.Box { w: fixed(w), h: fixed(h) }) { mut v =>
+        v.button_box("hit", name, .Fill, .Fill, look.hit, move msg)
+        v.text_box("glyph", glyph, fixed(w), fixed(h), ink)
+        v.decorative()
+    }
+}
+
+/// One line of text, cut with an ellipsis where it runs out of room.
+priv fn one_line(mut v: ui.View<Msg>, key: str, text: str, width: f32, height: f32, m: Metrics, style: ui.StyleId) {
+    v.text_box(key, ellipsize(m, text, width), fixed(width), fixed(height), style)
+}
+
+/// What a text field is for, shown inside it while it is empty. Call it right after the field,
+/// in the same stack.
+priv fn field_hint(mut v: ui.View<Msg>, value: str, hint: str, look: Look) {
+    if !value.is_empty() { return }
+    v.row("hint", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(11.0, 0.0) }) { mut v =>
+        v.decorative()
+        v.text_box("text", hint, .Fill, fixed(20.0), look.hint)
+    }
+}
+
+/// Wrapped text, one node per line.
+priv fn text_lines(mut v: ui.View<Msg>, key: str, text: str, width: f32, line_h: f32, m: Metrics, style: ui.StyleId) {
+    // Wrapped a little early and drawn in a wider box, because a browser may draw the interface
+    // font wider than the table it was measured with.
+    let spans = core.wrap_paragraph_spans(text, width * 0.94, |c: u32| -> f32 { m.char_width(c) })
+    v.col(key, ui.Box { w: fixed(width) }) { mut v =>
+        for i in 0..spans.len() {
+            v.stack_ix(i, ui.Box { w: .Fill, h: fixed(line_h) }) { mut v =>
+                let line: view str = text[spans[i].start_byte..spans[i].end_byte]
+                v.text_box("t", line, fixed(width * 1.06), fixed(line_h), style)
+            }
+        }
+    }
+}
+
+/// A one-point line across the container.
+priv fn rule(mut v: ui.View<Msg>, key: str, look: Look) {
+    v.rect(key, ui.Box { w: .Fill, h: fixed(1.0), style: look.rule })
+}
+
+/// A title bar with a close button, shared by both side panels.
+priv fn panel_head(mut v: ui.View<Msg>, title: str, close_name: str, look: Look, move close: Msg) {
+    v.row("head", ui.Box { w: .Fill, h: fixed(HEADER_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.text_box("title", title, .Fill, fixed(20.0), look.heading)
+        icon_button(mut v, "close", close_name, "×", 36.0, 36.0, look.glyph, look, move close)
+    }
+}
+
+/// Simple case folding, for searching. It keeps one character for each.
+priv fn fold_case(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() { out.push_scalar(std.text.fold_char(c)) }
+    out.into_str_lossy()
+}
+
+/// Whether `needle`, already folded, occurs in `text` in any case.
+priv fn matches_folded(text: str, needle: str) -> bool { fold_case(text).contains(needle) }

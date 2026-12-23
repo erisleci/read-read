@@ -2,6 +2,10 @@ namespace app_ui
 
 priv const ASCII: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
 
+/// Book punctuation outside ASCII, measured on its own because prose is full of it.
+priv const PUNCT: [str; 7] = ["—", "–", "‘", "’", "“", "”", "…"]
+priv const PUNCT_CODES: [u32; 7] = [8212u32, 8211u32, 8216u32, 8217u32, 8220u32, 8221u32, 8230u32]
+
 /// Typical sans-serif advances for `ASCII`, in thousandths of an em.
 priv const SANS_EM: [f32; 95] = [
     278.0, 278.0, 355.0, 556.0, 556.0, 889.0, 667.0, 191.0, 333.0, 333.0, 389.0, 584.0,
@@ -14,33 +18,165 @@ priv const SANS_EM: [f32; 95] = [
     278.0, 556.0, 500.0, 722.0, 500.0, 500.0, 500.0, 334.0, 260.0, 334.0, 584.0
 ]
 
+/// Georgia's regular advances for `ASCII`, in thousandths of an em.
+priv const SERIF_EM: [f32; 95] = [
+    241.0, 331.0, 412.0, 643.0, 610.0, 817.0, 710.0, 215.0, 375.0, 375.0, 472.0, 643.0,
+    270.0, 374.0, 270.0, 469.0, 614.0, 430.0, 559.0, 552.0, 565.0, 528.0, 566.0, 502.0,
+    596.0, 566.0, 312.0, 312.0, 643.0, 643.0, 643.0, 479.0, 929.0, 671.0, 654.0, 642.0,
+    749.0, 653.0, 599.0, 725.0, 815.0, 390.0, 518.0, 694.0, 604.0, 927.0, 767.0, 744.0,
+    610.0, 744.0, 702.0, 561.0, 619.0, 756.0, 666.0, 976.0, 710.0, 615.0, 602.0, 375.0,
+    469.0, 375.0, 643.0, 643.0, 500.0, 504.0, 560.0, 454.0, 574.0, 483.0, 325.0, 509.0,
+    582.0, 293.0, 292.0, 536.0, 286.0, 881.0, 591.0, 539.0, 571.0, 560.0, 410.0, 432.0,
+    345.0, 575.0, 497.0, 737.0, 505.0, 492.0, 444.0, 430.0, 375.0, 430.0, 643.0
+]
+
+/// Advances for `PUNCT` in the same units.
+priv const SANS_PUNCT_EM: [f32; 7] = [1000.0, 556.0, 222.0, 222.0, 333.0, 333.0, 1000.0]
+priv const SERIF_PUNCT_EM: [f32; 7] = [857.0, 643.0, 227.0, 227.0, 410.0, 410.0, 807.0]
+
+/// How much wider the semibold cut of a face runs than the regular one its table holds.
+priv const SEMIBOLD_EM: f32 = 1.10
+
+/// Every advance of a monospaced face, as a fraction of its size.
+priv const MONO_EM: f32 = 0.60
+
 /// Glyph advances for one font. Summing them keeps the host's measure cache
-/// small and lets wrapping and hit testing share one pure measurer.
+/// small and lets wrapping, highlights and hit testing share one pure measurer.
 pub struct Metrics {
     ascii: Vec<f32>
+    punct: Vec<f32>
     other: f32
 }
 
+priv fn is_mono(face: u8) -> bool { face == ui.FACE_MONO || face == ui.FACE_TABULAR_MONO }
+
 /// Measures each glyph with the host. A host with no font metrics (the browser
 /// surface, headless tests) gives every character the same width, which would
-/// put highlights and taps far from the drawn text, so a proportional table
+/// put highlights and taps far from the drawn text, so a table for the face
 /// stands in for it.
 pub fn Metrics.of(mut v: ui.View<Msg>, font: ui.Font) -> Metrics {
     let bytes = std.bytes.of_str(ASCII)
     let size = font.effective_pt()
-    let uniform = v.measure_text("i", font) == v.measure_text("W", font)
+    let mono = is_mono(font.face)
+    let serif = font.face >= ui.FACE_USER
+    // Mono glyphs are all alike, so only a sans face tells whether the host measures at all.
+    let probe = ui.Font.sized(size, if mono { ui.FACE_REGULAR } else { font.face })
+    let uniform = v.measure_text("i", probe) == v.measure_text("W", probe)
+    let em = if font.face == ui.FACE_USER + 1u8 || font.face == ui.FACE_SEMIBOLD || font.face == ui.FACE_BOLD { size * SEMIBOLD_EM } else { size }
     let ascii = Vec.with_capacity<f32>(bytes.len())
     for i in 0..bytes.len() {
         let w: f32 = if uniform { 0.0 } else { v.measure_bytes(bytes[i..i + 1u64], font) }
-        ascii.push(if w > 0.0 { w } else { size * SANS_EM[i] / 1000.0 })
+        let table: f32 = if mono {
+            MONO_EM
+        } else if serif {
+            SERIF_EM[i] / 1000.0
+        } else {
+            SANS_EM[i] / 1000.0
+        }
+        ascii.push(if w > 0.0 { w } else { em * table })
     }
-    Metrics { ascii, other: size * 0.6 }
+    let punct = Vec.with_capacity<f32>(PUNCT.len())
+    for i in 0..PUNCT.len() {
+        let w: f32 = if uniform { 0.0 } else { v.measure_text(PUNCT[i], font) }
+        let table: f32 = if mono {
+            MONO_EM
+        } else if serif {
+            SERIF_PUNCT_EM[i] / 1000.0
+        } else {
+            SANS_PUNCT_EM[i] / 1000.0
+        }
+        punct.push(if w > 0.0 { w } else { em * table })
+    }
+    Metrics { ascii, punct, other: size * MONO_EM }
+}
+
+/// The unaccented letter a Latin-1 letter is drawn on, or `c` itself.
+priv fn base_letter(c: u32) -> u32 {
+    if c < 192u32 || c > 255u32 { return c }
+    let upper = c < 224u32
+    let k = if upper { c - 192u32 } else { c - 224u32 }
+    let base: u32 = if k <= 5u32 {
+        65u32
+    } else if k == 7u32 {
+        67u32
+    } else if k >= 8u32 && k <= 11u32 {
+        69u32
+    } else if k >= 12u32 && k <= 15u32 {
+        73u32
+    } else if k == 17u32 {
+        78u32
+    } else if (k >= 18u32 && k <= 22u32) || k == 24u32 {
+        79u32
+    } else if k >= 25u32 && k <= 28u32 {
+        85u32
+    } else if k == 29u32 || c == 255u32 {
+        89u32
+    } else {
+        return c
+    }
+    if upper { base } else { base + 32u32 }
+}
+
+/// The advance of one character.
+pub fn Metrics.char_width(m: Metrics, c: u32) -> f32 {
+    let b = base_letter(c)
+    if b >= 32u32 && b < 127u32 { return m.ascii[(b - 32u32).to_u64()] }
+    if b == 160u32 { return m.ascii[0u64] }
+    for i in 0..PUNCT_CODES.len() {
+        if PUNCT_CODES[i] == b { return m.punct[i] }
+    }
+    m.other
 }
 
 pub fn Metrics.width(m: Metrics, text: str) -> f32 {
     let w: f32 = 0.0
-    for c in text.chars() {
-        w = w + (if c >= 32u32 && c < 127u32 { m.ascii[(c - 32u32).to_u64()] } else { m.other })
-    }
+    for c in text.chars() { w += m.char_width(c) }
     w
+}
+
+/// Tells one font's metrics from another's, so cached line breaks are only
+/// reused while the glyph widths they were made with still hold.
+pub fn Metrics.fingerprint(m: Metrics) -> u64 {
+    let hash: u64 = 14695981039346656037u64
+    for w in [m.char_width(32u32), m.char_width(105u32), m.char_width(110u32), m.char_width(87u32), m.char_width(8212u32), m.other] {
+        hash = mix(hash, std.f32.to_bits(w).to_u64())
+    }
+    hash
+}
+
+/// One FNV-1a round over a whole word.
+priv fn mix(hash: u64, word: u64) -> u64 { (hash ^ word).wrapping_mul(1099511628211u64) }
+
+/// `text`, cut to `width` points with an ellipsis when it is longer.
+pub fn ellipsize(m: Metrics, text: str, width: f32) -> str {
+    let room = width - m.char_width(8230u32)
+    let w: f32 = 0.0
+    let keep: u64 = 0u64
+    let at: u64 = 0u64
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        w += m.char_width(d.c)
+        if w > width {
+            let head: view str = text[0u64..keep]
+            let trimmed = head.trim_end()
+            return "$trimmed…"
+        }
+        at += d.len
+        if w <= room { keep = at }
+    }
+    text.clone()
+}
+
+/// At most `max_lines` lines of `text`, the last one ending in an ellipsis if text is left over.
+pub fn wrap_capped(m: Metrics, text: str, width: f32, max_lines: u64) -> Vec<str> {
+    let spans = core.wrap_paragraph_spans(text, width, |c: u32| -> f32 { m.char_width(c) })
+    let out: Vec<str> = []
+    for i in 0..spans.len() {
+        if i + 1u64 == max_lines && spans.len() > max_lines {
+            out.push(ellipsize(m, text[spans[i].start_byte..].clone(), width))
+            break
+        }
+        out.push(text[spans[i].start_byte..spans[i].end_byte].clone())
+    }
+    out
 }

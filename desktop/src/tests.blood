@@ -50,6 +50,27 @@ priv fn make_minimal_epub_bytes(title: str, author: str, chapter_title: str, p1:
     arch.to_bytes()
 }
 
+priv fn send(mut state: app_ui.State, move msg: app_ui.Msg) { app_ui.on(mut state, move msg, mut ui.Cmds.new<app_ui.Msg>()) }
+
+/// The byte just past the last character of a paragraph.
+priv fn para_end(state: app_ui.State, chapter: u32, para: u32) -> core.ReadingPos {
+    let text = state.book.chapters[chapter.to_u64()].paragraphs[para.to_u64()]
+    core.ReadingPos { chapter, para, byte_offset: text.len() }
+}
+
+/// Confirms the first chapter from its start through `para`, as `Mark read` does for a page.
+priv fn mark_read_through(mut state: app_ui.State, para: u32) {
+    let end = para_end(state, 0u32, para)
+    send(mut state, .MarkPage { start: core.ReadingPos {}, end })
+}
+
+priv fn library_index(state: app_ui.State, book_id: str) -> Option<u64> {
+    for i in 0..state.library.len() {
+        if state.library[i].id == book_id { return .Some(i) }
+    }
+    .None
+}
+
 test "parse_cli_args handles db flag, help, and book paths" {
     let a = try desktop.parse_cli_args(["--db", "/tmp/lib.db", "book1.epub", "book2.txt"])
     assert a.is_ok()
@@ -94,15 +115,14 @@ test "desktop imports TXT, persists progress and chat, and restores on restart" 
             assert state.book.title == "Starlight Harbor"
             assert state.screen == .Reader
 
-            app_ui.on(mut state, .SelectStart { para: 0u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .InputChanged { value: "What happened?" }, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .Send, mut ui.Cmds.new<app_ui.Msg>())
+            mark_read_through(mut state, 0u32)
+            send(mut state, .InputChanged { value: "What happened?" })
+            send(mut state, .Send)
             assert state.history.len() == 1u64
 
             // Browse to chapter 1 paragraph 1 (must NOT move horizon) and flush to SQLite.
-            app_ui.on(mut state, .NextChapter, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .SelectStart { para: 1u32, at: 3u64 }, mut ui.Cmds.new<app_ui.Msg>())
+            let there = core.ReadingPos { chapter: 1u32, para: 1u32, byte_offset: 3u64 }
+            send(mut state, .Jump { to: there, close_sheet: false })
             let _ = session.step_effects(mut store, mut state)
             let _ = session.flush_dirty(mut store, mut state)
         }
@@ -115,13 +135,8 @@ test "desktop imports TXT, persists progress and chat, and restores on restart" 
             let state = session.hydrate(mut store, [])
             assert state.book.id == expected_id
             assert state.book.title == "Starlight Harbor"
-            assert state.chapter == 1u32
-            assert state.current_pos.chapter == 1u32
-            assert state.current_pos.para == 1u32
-            assert state.current_pos.byte_offset == 3u64
-            assert state.cursor_para == .Some(1u32)
-            assert state.horizon.confirmed.chapter == 0u32
-            assert state.horizon.confirmed.para == 0u32
+            assert (state.current_pos == core.ReadingPos { chapter: 1u32, para: 1u32, byte_offset: 3u64 })
+            assert (state.horizon.confirmed == para_end(state, 0u32, 0u32))
             assert state.horizon.is_valid(state.book)
             assert state.history.len() == 1u64
             assert state.history[0].question == "What happened?"
@@ -151,8 +166,8 @@ test "desktop file picker imports EPUB and handles unsupported platform cleanly"
         let state = session.hydrate(mut store, [])
 
         ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([epub_path.clone()]))
-        app_ui.on(mut state, .OpenLibrary, mut ui.Cmds.new<app_ui.Msg>())
-        app_ui.on(mut state, .RequestOpenBook, mut ui.Cmds.new<app_ui.Msg>())
+        send(mut state, .OpenLibrary { close_sheet: false })
+        send(mut state, .RequestOpenBook)
         assert state.pending_open_picker
         let changed = session.step_effects(mut store, mut state)
         assert changed
@@ -162,7 +177,7 @@ test "desktop file picker imports EPUB and handles unsupported platform cleanly"
         assert state.screen == .Reader
 
         ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Unsupported))
-        app_ui.on(mut state, .RequestOpenBook, mut ui.Cmds.new<app_ui.Msg>())
+        send(mut state, .RequestOpenBook)
         let changed2 = session.step_effects(mut store, mut state)
         assert changed2
         assert state.status_notice.contains("not supported")
@@ -192,14 +207,12 @@ test "desktop rejects PDFs and handles disk edits without wiping another book's 
 
         assert session.import_file(mut store, mut state, path_b).is_ok()
         let id_b = state.book.id.clone()
-        app_ui.on(mut state, .SelectStart { para: 1u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
-        app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
+        mark_read_through(mut state, 1u32)
         let _ = session.flush_dirty(mut store, mut state)
 
         assert session.import_file(mut store, mut state, path_a).is_ok()
         let id_a = state.book.id.clone()
-        app_ui.on(mut state, .SelectStart { para: 0u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
-        app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
+        mark_read_through(mut state, 0u32)
         let _ = session.flush_dirty(mut store, mut state)
 
         // Overwrite path_a with text_b's content!
@@ -222,13 +235,9 @@ test "desktop rejects PDFs and handles disk edits without wiping another book's 
         // Also test switching to a previously cached file-backed book after disk modification (M1).
         let fresh_text = "Brand new third revision.\n\nThird rev para 2."
         let _ = try std.sys.Fs.write(path_a, std.bytes.of_str(fresh_text))
-        app_ui.on(mut state2, .OpenLibrary, mut ui.Cmds.new<app_ui.Msg>())
-        let b_ix: Option<u64> = .None
-        for i in 0..state2.library.len() {
-            if state2.library[i].id == id_b { b_ix = .Some(i) }
-        }
-        let .Some(ix) = b_ix else { assert false; return }
-        app_ui.on(mut state2, .SelectBook { index: ix }, mut ui.Cmds.new<app_ui.Msg>())
+        send(mut state2, .OpenLibrary { close_sheet: false })
+        let .Some(ix) = library_index(state2, id_b) else { assert false; return }
+        send(mut state2, .SelectBook { index: ix })
         assert state2.pending_load_book_id == .Some(id_b.clone())
         assert session2.step_effects(mut store, mut state2)
         assert state2.book.id != id_b
@@ -251,9 +260,8 @@ test "desktop preserves first sample progress when another book is most recent (
             let session = desktop.HostSession.new()
             let state = session.hydrate(mut store, [])
             assert state.book.id == "sample-tidewright"
-            app_ui.on(mut state, .SelectStart { para: 2u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .Recap, mut ui.Cmds.new<app_ui.Msg>())
+            mark_read_through(mut state, 2u32)
+            send(mut state, .Recap)
             let _ = session.step_effects(mut store, mut state)
 
             assert session.import_file(mut store, mut state, txt_path).is_ok()
@@ -268,13 +276,9 @@ test "desktop preserves first sample progress when another book is most recent (
             let state = session.hydrate(mut store, [])
             assert state.book.title == "Newer Book"
 
-            app_ui.on(mut state, .OpenLibrary, mut ui.Cmds.new<app_ui.Msg>())
-            let sample_ix: Option<u64> = .None
-            for i in 0..state.library.len() {
-                if state.library[i].id == "sample-tidewright" { sample_ix = .Some(i) }
-            }
-            let .Some(ix) = sample_ix else { assert false; return }
-            app_ui.on(mut state, .SelectBook { index: ix }, mut ui.Cmds.new<app_ui.Msg>())
+            send(mut state, .OpenLibrary { close_sheet: false })
+            let .Some(ix) = library_index(state, "sample-tidewright") else { assert false; return }
+            send(mut state, .SelectBook { index: ix })
             assert state.book.id == "sample-tidewright"
             assert state.horizon.confirmed.para == 2u32
             assert state.history.len() == 1u64
@@ -294,10 +298,9 @@ test "desktop flushes outgoing progress when confirming and switching cached boo
             let session = desktop.HostSession.new()
             let state = session.hydrate(mut store, [])
             // Single UI turn: confirm in sample 0, open library, switch to cached sample 1.
-            app_ui.on(mut state, .SelectStart { para: 4u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .OpenLibrary, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .SelectBook { index: 1u64 }, mut ui.Cmds.new<app_ui.Msg>())
+            mark_read_through(mut state, 4u32)
+            send(mut state, .OpenLibrary { close_sheet: false })
+            send(mut state, .SelectBook { index: 1u64 })
             assert state.book.id == "sample-observatory"
 
             // Single host step must persist BOTH sample-tidewright's confirmation AND sample-observatory!
@@ -345,16 +348,14 @@ test "desktop lazy-loads saved library books on switch and deterministically res
             let session = desktop.HostSession.new()
             let state = session.hydrate(mut store, [])
             assert session.import_file(mut store, mut state, txt_path).is_ok()
-            app_ui.on(mut state, .SelectStart { para: 0u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .Recap, mut ui.Cmds.new<app_ui.Msg>())
+            mark_read_through(mut state, 0u32)
+            send(mut state, .Recap)
             let _ = session.step_effects(mut store, mut state)
 
             assert session.import_file(mut store, mut state, epub_path).is_ok()
-            app_ui.on(mut state, .SelectStart { para: 1u32, at: 0u64 }, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .ConfirmHere, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .InputChanged { value: "About Beta?" }, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .Send, mut ui.Cmds.new<app_ui.Msg>())
+            mark_read_through(mut state, 1u32)
+            send(mut state, .InputChanged { value: "About Beta?" })
+            send(mut state, .Send)
             let _ = session.step_effects(mut store, mut state)
             let _ = session.flush_dirty(mut store, mut state)
         }
@@ -366,18 +367,12 @@ test "desktop lazy-loads saved library books on switch and deterministically res
             let state = session.hydrate(mut store, [])
             // Beta was opened last, so it MUST restore deterministically.
             assert state.book.id == beta_id
-            let alpha_ix: Option<u64> = .None
-            for i in 0..state.library.len() {
-                if state.library[i].id == alpha_id {
-                    assert state.library[i].loaded_book.is_none()
-                    assert !state.library[i].horizon_validated
-                    alpha_ix = .Some(i)
-                }
-            }
-            let .Some(ix) = alpha_ix else { assert false; return }
+            let .Some(ix) = library_index(state, alpha_id) else { assert false; return }
+            assert state.library[ix].loaded_book.is_none()
+            assert !state.library[ix].horizon_validated
 
-            app_ui.on(mut state, .OpenLibrary, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .SelectBook { index: ix }, mut ui.Cmds.new<app_ui.Msg>())
+            send(mut state, .OpenLibrary { close_sheet: false })
+            send(mut state, .SelectBook { index: ix })
             assert state.pending_load_book_id == .Some(alpha_id.clone())
             assert session.step_effects(mut store, mut state)
             assert state.book.id == alpha_id
@@ -399,8 +394,8 @@ test "desktop persists chat-only activity on fresh DB without prior navigation" 
             defer storage.Store.close(move store)
             let session = desktop.HostSession.new()
             let state = session.hydrate(mut store, [])
-            app_ui.on(mut state, .InputChanged { value: "First question?" }, mut ui.Cmds.new<app_ui.Msg>())
-            app_ui.on(mut state, .Send, mut ui.Cmds.new<app_ui.Msg>())
+            send(mut state, .InputChanged { value: "First question?" })
+            send(mut state, .Send)
             let out = session.flush_dirty(mut store, mut state)
             assert !out.had_error
         }
@@ -424,7 +419,7 @@ test "desktop reports blocked writes as errors and does not busy-loop on step_ef
         let session = desktop.HostSession.new()
         let state = session.hydrate(mut store, [])
         let _ = session.blocked_progress_books.insert("sample-tidewright")
-        app_ui.on(mut state, .NextChapter, mut ui.Cmds.new<app_ui.Msg>())
+        send(mut state, .Jump { to: core.ReadingPos { chapter: 1u32 }, close_sheet: false })
 
         // First step_effects fails and requests one redraw to display the error notice.
         assert session.step_effects(mut store, mut state)
@@ -434,5 +429,481 @@ test "desktop reports blocked writes as errors and does not busy-loop on step_ef
         // Final shutdown flush must still report had_error so main exits nonzero.
         let shutdown = session.flush_dirty(mut store, mut state)
         assert shutdown.had_error
+    }
+}
+
+/// Runs one statement on the database file, as damage or an older version would leave it.
+priv fn raw_sql(db_path: str, sql: str) -> bool needs { std.sys.Fs } {
+    let db = match (try bsqlite.Database.open_rw(db_path)) {
+        .Ok(d) => d
+        .Err(_) => return false
+    }
+    let ok = (try db.exec(sql)).is_ok()
+    bsqlite.Database.close(move db)
+    ok
+}
+
+/// Whether the database holds no trace of a book.
+priv fn nothing_stored(mut store: storage.Store, book_id: str) -> bool needs { std.sys.Fs } {
+    let book = match (try store.get_book(book_id)) { .Ok(rec) => rec.is_none(), .Err(_) => false }
+    let progress = match (try store.load_progress(book_id)) { .Ok(rec) => rec.is_none(), .Err(_) => false }
+    let chat = match (try store.list_chat_messages(book_id)) { .Ok(rows) => rows.is_empty(), .Err(_) => false }
+    let marks = match (try store.list_bookmarks(book_id)) { .Ok(rows) => rows.is_empty(), .Err(_) => false }
+    book && progress && chat && marks
+}
+
+/// Settles the host the way the window loop does, and checks that it comes to rest.
+priv fn settle(
+    mut session: desktop.HostSession,
+    mut store: storage.Store,
+    mut state: app_ui.State,
+) needs { std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    let turns: u64 = 0u64
+    while turns < 4u64 && session.step_effects(mut store, mut state) { turns += 1u64 }
+    assert turns < 4u64
+    assert !session.step_effects(mut store, mut state)
+}
+
+test "desktop keeps reading preferences across a restart" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("preferences")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.theme == .Dark
+            assert state.font_family == .Serif
+            assert state.font_pt == 19.0
+            assert !state.nav_open && !state.panel_open
+
+            send(mut state, .Set { setting: .Theme { theme: .Sepia } })
+            send(mut state, .Set { setting: .Family { family: .Mono } })
+            send(mut state, .Set { setting: .FontPt { pt: 23.0 } })
+            send(mut state, .Set { setting: .Leading { leading: .Loose } })
+            send(mut state, .Set { setting: .Measure { measure: .Wide } })
+            send(mut state, .SetNav { open: true, solo: false })
+            send(mut state, .SetCompanion { open: true, solo: false })
+            send(mut state, .SetNav { open: false, solo: false })
+            assert state.prefs_dirty
+            settle(mut session, mut store, mut state)
+            assert !state.prefs_dirty
+            assert state.status_notice == ""
+
+            // Appearance is not reading: no book was touched.
+            assert state.horizon.confirmed == core.ReadingPos {}
+            if (try store.list_books()) is .Ok(books) { assert books.is_empty() } else { assert false }
+        }
+
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.theme == .Sepia
+            assert state.font_family == .Mono
+            assert state.font_pt == 23.0
+            assert state.leading == .Loose
+            assert state.measure == .Wide
+            assert !state.nav_open
+            assert state.panel_open
+            assert state.last_panel == .Companion
+            assert !state.prefs_dirty
+            assert state.status_notice == ""
+        }
+    }
+}
+
+test "desktop clamps the saved type size and falls back from unknown names" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let store = try { storage.Store.open_memory()? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let sizes: Vec<(f32, f32)> = [(4.0, 13.0), (13.0, 13.0), (28.0, 28.0), (400.0, 28.0)]
+        for (saved, shown) in sizes {
+            assert (try store.save_preferences(storage.PreferencesRecord {
+                theme: "neon"
+                font_family: "comic"
+                font_pt: saved
+                leading: "airy"
+                measure: "endless"
+                nav_open: false
+                panel_open: false
+                updated_at: 1i64
+            })).is_ok()
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.font_pt == shown
+            assert state.theme == .Dark
+            assert state.font_family == .Serif
+            assert state.leading == .Normal
+            assert state.measure == .Medium
+        }
+    }
+}
+
+test "desktop never overwrites preferences it could not read" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("corrupt_preferences")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            send(mut state, .Set { setting: .Theme { theme: .Light } })
+            settle(mut session, mut store, mut state)
+        }
+        assert raw_sql(db_path, "UPDATE preferences SET font_pt = -1.0")
+
+        let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+        assert state.status_notice.contains("reading settings could not be read")
+        assert state.theme == .Dark
+
+        // Settings still work for this session, but the damaged row is left as it was.
+        send(mut state, .Set { setting: .Theme { theme: .Black } })
+        settle(mut session, mut store, mut state)
+        assert state.theme == .Black
+        assert (try store.load_preferences()).is_err()
+
+        // Everything else is still saved, and closing the window reports no error.
+        mark_read_through(mut state, 0u32)
+        settle(mut session, mut store, mut state)
+        assert !session.flush_dirty(mut store, mut state).had_error
+        let saved = try store.load_progress(state.book.id)
+        if saved is .Ok(.Some(rec)) {
+            assert (rec.horizon.confirmed == para_end(state, 0u32, 0u32))
+        } else {
+            assert false
+        }
+        assert (try store.load_preferences()).is_err()
+    }
+}
+
+test "desktop retries preferences after a failed save" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("preferences_retry")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+        let session = desktop.HostSession.new()
+        let state = app_ui.State.for_desktop()
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            state = session.hydrate(mut store, [])
+            assert raw_sql(db_path, "DROP TABLE preferences")
+            send(mut state, .Set { setting: .Theme { theme: .Light } })
+            assert session.step_effects(mut store, mut state)
+            assert state.status_notice.contains("Could not save your changes")
+            assert state.prefs_dirty
+            // No new edit, so no busy loop, but closing must report the failure.
+            assert !session.step_effects(mut store, mut state)
+            assert session.flush_dirty(mut store, mut state).had_error
+        }
+
+        // Opening the store puts the table back, and the kept change goes through.
+        let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        assert !session.flush_dirty(mut store, mut state).had_error
+        assert !state.prefs_dirty
+        if (try store.load_preferences()) is .Ok(.Some(rec)) {
+            assert rec.theme == "light"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "desktop stores, restores and removes bookmarks" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("bookmarks")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+        let txt_path = "$dir/marked.txt"
+        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("# Marked\n\nFirst para.\n\nSecond para.\n\nThird para."))
+        let later = core.ReadingPos { para: 2u32 }
+        let earlier = core.ReadingPos { para: 1u32, byte_offset: 7u64 }
+        let sample_pos = core.ReadingPos { chapter: 1u32, para: 0u32 }
+        let marked_id = ""
+        let kept_id: i64 = 0i64
+
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            // A sample that was never saved gets its book row together with the mark.
+            assert state.book.id == "sample-tidewright"
+            send(mut state, .AddBookmark { pos: sample_pos, excerpt: "In the sample" })
+            settle(mut session, mut store, mut state)
+
+            assert session.import_file(mut store, mut state, txt_path).is_ok()
+            marked_id = state.book.id.clone()
+            let recency = match (try store.get_book(marked_id)) {
+                .Ok(.Some(rec)) => rec.updated_at
+                .Ok(.None) => { assert false; return }
+                .Err(_) => { assert false; return }
+            }
+            send(mut state, .AddBookmark { pos: later, excerpt: "Third" })
+            send(mut state, .AddBookmark { pos: earlier, excerpt: "Second" })
+            // Taken back before it was ever stored.
+            send(mut state, .AddBookmark { pos: core.ReadingPos {}, excerpt: "First" })
+            send(mut state, .RemoveBookmark { pos: core.ReadingPos {} })
+            settle(mut session, mut store, mut state)
+
+            // The rows' ids came back, in both places that hold the marks.
+            assert state.bookmarks.len() == 2u64
+            assert (state.bookmarks[0].pos == earlier && state.bookmarks[1].pos == later)
+            assert state.bookmarks[0].id != 0i64 && state.bookmarks[1].id != 0i64
+            assert state.bookmarks[0].id != state.bookmarks[1].id
+            kept_id = state.bookmarks[0].id
+            let .Some(ix) = library_index(state, marked_id) else { assert false; return }
+            assert state.library[ix].bookmarks[0].id == kept_id
+
+            // Marking a page neither confirms it nor reorders the library.
+            assert state.horizon.confirmed == core.ReadingPos {}
+            if (try store.get_book(marked_id)) is .Ok(.Some(rec)) { assert rec.updated_at == recency }
+
+            send(mut state, .RemoveBookmark { pos: later })
+            assert state.pending_remove_bookmark_ids.len() == 1u64
+            settle(mut session, mut store, mut state)
+            assert state.pending_remove_bookmark_ids.is_empty()
+        }
+
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.book.id == marked_id
+            assert state.bookmarks.len() == 1u64
+            assert state.bookmarks[0].id == kept_id
+            assert (state.bookmarks[0].pos == earlier)
+            assert state.bookmarks[0].excerpt == "Second"
+
+            // Each book keeps its own marks through switching there and back.
+            let .Some(sample) = library_index(state, "sample-tidewright") else { assert false; return }
+            send(mut state, .SelectBook { index: sample })
+            settle(mut session, mut store, mut state)
+            assert state.book.id == "sample-tidewright"
+            assert state.bookmarks.len() == 1u64
+            assert (state.bookmarks[0].pos == sample_pos)
+            let .Some(marked) = library_index(state, marked_id) else { assert false; return }
+            send(mut state, .SelectBook { index: marked })
+            settle(mut session, mut store, mut state)
+            assert state.book.id == marked_id
+            assert state.bookmarks.len() == 1u64
+            assert state.bookmarks[0].id == kept_id
+        }
+    }
+}
+
+test "desktop leaves bookmarks it could not read alone" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("corrupt_bookmarks")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            send(mut state, .AddBookmark { pos: core.ReadingPos {}, excerpt: "Damaged later" })
+            settle(mut session, mut store, mut state)
+        }
+        assert raw_sql(db_path, "UPDATE bookmarks SET chapter = -1")
+
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.status_notice.contains("could not be loaded")
+            assert state.bookmarks.is_empty()
+
+            send(mut state, .AddBookmark { pos: core.ReadingPos { para: 1u32 }, excerpt: "New" })
+            assert session.step_effects(mut store, mut state)
+            assert state.status_notice.contains("Refused to change unreadable saved bookmarks")
+            assert !session.step_effects(mut store, mut state)
+            assert session.flush_dirty(mut store, mut state).had_error
+            // The mark stays on screen, still waiting for a row.
+            assert state.bookmarks.len() == 1u64
+            assert state.bookmarks[0].id == 0i64
+        }
+
+        // Only the damaged row is there. Repairing it brings the old mark back.
+        assert raw_sql(db_path, "UPDATE bookmarks SET chapter = 0")
+        let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        if (try store.list_bookmarks("sample-tidewright")) is .Ok(rows) {
+            assert rows.len() == 1u64
+            assert rows[0].excerpt == "Damaged later"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "desktop removes a book for good, open or not" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("remove_book")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+        let keep_path = "$dir/keep.txt"
+        let drop_path = "$dir/drop.txt"
+        let other_path = "$dir/other.txt"
+        let _ = try std.sys.Fs.write(keep_path, std.bytes.of_str("# Keep\n\nKeep one.\n\nKeep two."))
+        let _ = try std.sys.Fs.write(drop_path, std.bytes.of_str("# Drop\n\nDrop one.\n\nDrop two."))
+        let _ = try std.sys.Fs.write(other_path, std.bytes.of_str("# Other\n\nOther one."))
+
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert session.import_file(mut store, mut state, other_path).is_ok()
+            let other_id = state.book.id.clone()
+            assert session.import_file(mut store, mut state, keep_path).is_ok()
+            let keep_id = state.book.id.clone()
+            mark_read_through(mut state, 1u32)
+            assert session.import_file(mut store, mut state, drop_path).is_ok()
+            let drop_id = state.book.id.clone()
+            mark_read_through(mut state, 1u32)
+            send(mut state, .Recap)
+            send(mut state, .AddBookmark { pos: core.ReadingPos { para: 1u32 }, excerpt: "Drop two" })
+            settle(mut session, mut store, mut state)
+
+            // Remove the open book, with changes to it that were never saved.
+            send(mut state, .OpenLibrary { close_sheet: false })
+            send(mut state, .RemoveBookmark { pos: core.ReadingPos { para: 1u32 } })
+            send(mut state, .AddBookmark { pos: core.ReadingPos {}, excerpt: "Drop one" })
+            send(mut state, .RemoveBook { id: drop_id.clone() })
+            assert state.pending_delete_book_id == .Some(drop_id.clone())
+            settle(mut session, mut store, mut state)
+            assert state.pending_delete_book_id.is_none()
+            assert library_index(state, drop_id).is_none()
+            assert nothing_stored(mut store, drop_id)
+            // The most recent remaining book is behind the library, with its own state.
+            assert state.screen == .Library
+            assert state.book.id == keep_id
+            assert (state.horizon.confirmed == para_end(state, 0u32, 1u32))
+            assert state.history.is_empty() && state.bookmarks.is_empty()
+
+            // Removing a book that is not open leaves the open one as it is.
+            send(mut state, .RemoveBook { id: other_id.clone() })
+            settle(mut session, mut store, mut state)
+            assert library_index(state, other_id).is_none()
+            assert nothing_stored(mut store, other_id)
+            assert state.book.id == keep_id
+            assert (state.horizon.confirmed == para_end(state, 0u32, 1u32))
+
+            // The files themselves stay on disk, and a book added again starts afresh.
+            assert (try std.sys.Fs.stat(drop_path)).is_ok()
+            assert session.import_file(mut store, mut state, drop_path).is_ok()
+            assert state.book.id == drop_id
+            assert state.horizon.confirmed == core.ReadingPos {}
+            assert state.history.is_empty() && state.bookmarks.is_empty()
+            send(mut state, .RemoveBook { id: drop_id.clone() })
+            settle(mut session, mut store, mut state)
+        }
+
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.book.title == "Keep"
+            assert (state.horizon.confirmed == para_end(state, 0u32, 1u32))
+            for e in state.library { assert e.title != "Drop" && e.title != "Other" }
+        }
+    }
+}
+
+test "desktop keeps a book whose removal failed" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("remove_failed")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+        let txt_path = "$dir/stays.txt"
+        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("# Stays\n\nOne.\n\nTwo."))
+        let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [txt_path])
+        let id = state.book.id.clone()
+        assert raw_sql(db_path, "DROP TABLE bookmarks")
+
+        send(mut state, .OpenLibrary { close_sheet: false })
+        send(mut state, .RemoveBook { id: id.clone() })
+        settle(mut session, mut store, mut state)
+        assert state.status_notice.contains("Could not remove the book")
+        assert library_index(state, id).is_some()
+        assert state.book.id == id
+        if (try store.get_book(id)) is .Ok(rec) { assert rec.is_some() } else { assert false }
+    }
+}
+
+test "removing the book that could not be saved lets everything else be saved" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("remove_blocked")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let txt_path = "$dir/blocked.txt"
+        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("# Blocked\n\nOne.\n\nTwo."))
+        let store = try { storage.Store.open_memory()? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+        assert session.import_file(mut store, mut state, txt_path).is_ok()
+        let blocked = state.book.id.clone()
+        let _ = session.blocked_progress_books.insert(blocked.clone())
+        mark_read_through(mut state, 0u32)
+        assert session.step_effects(mut store, mut state)
+        assert state.status_notice.contains("Refused to overwrite")
+        assert session.flush_dirty(mut store, mut state).had_error
+
+        // Trying to open another book says why it stays put.
+        send(mut state, .RequestOpenBook)
+        assert session.step_effects(mut store, mut state)
+        assert state.status_notice.contains("Refused to overwrite")
+
+        send(mut state, .RemoveBook { id: blocked.clone() })
+        settle(mut session, mut store, mut state)
+        assert state.status_notice == ""
+        assert library_index(state, blocked).is_none()
+        mark_read_through(mut state, 0u32)
+        assert !session.flush_dirty(mut store, mut state).had_error
+    }
+}
+
+test "removing one unsaved book still reports the other" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("two_blocked")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let txt_path = "$dir/blocked.txt"
+        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("# Blocked\n\nOne.\n\nTwo."))
+        let store = try { storage.Store.open_memory()? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+        let sample_title = state.book.title.clone()
+        let _ = session.blocked_progress_books.insert(state.book.id.clone())
+        mark_read_through(mut state, 0u32)
+        assert session.import_file(mut store, mut state, txt_path).is_ok()
+        let imported = state.book.id.clone()
+        let _ = session.blocked_progress_books.insert(imported.clone())
+        mark_read_through(mut state, 0u32)
+        settle(mut session, mut store, mut state)
+
+        send(mut state, .RemoveBook { id: imported })
+        settle(mut session, mut store, mut state)
+        assert state.status_notice.contains("Refused to overwrite")
+        assert state.status_notice.contains(sample_title)
+        assert session.flush_dirty(mut store, mut state).had_error
     }
 }

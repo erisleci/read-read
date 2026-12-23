@@ -1,10 +1,15 @@
 namespace app_ui
 
-/// One wrapped line placed onto a reader page.
-@derive(Copy)
+/// Space between two paragraphs. The horizon rule is drawn inside it.
+pub const PARA_GAP: f32 = 22.0
+
+/// One wrapped line placed onto a reader page, as a byte range of its paragraph.
+@derive(Copy, Eq)
 pub struct PageLine {
     para: u32
     line_ix: u64
+    start_byte: u64
+    end_byte: u64
     is_para_start: bool
     is_para_end: bool
 }
@@ -12,107 +17,157 @@ pub struct PageLine {
 /// One viewport-sized page within a chapter.
 pub struct PageSlice {
     lines: Vec<PageLine>
-    first_para: u32
-    last_para: u32
+    /// Where the first line starts.
+    first_pos: core.ReadingPos
+    /// Exclusive end of the last line, even when it stops inside a paragraph.
+    last_end_pos: core.ReadingPos
     show_header: bool
-    show_finish: bool
 }
 
-/// All wrapped paragraphs of a chapter together with its computed pages.
-pub struct ChapterPages {
-    para_lines: Vec<Vec<core.WrappedLine>>
-    pages: Vec<PageSlice>
+/// Everything that decides where the lines of a chapter break.
+pub struct LayoutKey {
+    book_id: str
+    chapter: u32
+    chapter_bytes: u64
+    wrap_width: u32
+    page_h: u32
+    line_h: u32
+    opener_h: u32
+    metrics: u64
 }
 
-priv const PARA_GAP: f32 = 14.0
-priv const HORIZON_MARK_H: f32 = 26.0
-priv const FINISH_BTN_H: f32 = 44.0
+/// The sizes pages are cut to, in points.
+@derive(Copy)
+pub struct PageBox {
+    wrap_width: f32
+    page_h: f32
+    line_h: f32
+    /// Reserved above the first line of the first page only.
+    opener_h: f32
+}
 
-/// Wraps every paragraph of `ch` and slices the lines into viewport-sized pages
-/// so clicking Next/Prev turns one page at a time without clipping lines.
-pub fn paginate_chapter(
-    ch: core.Chapter,
-    wrap_width: f32,
-    page_height: f32,
-    line_height: f32,
-    header_height: f32,
-    has_horizon: bool,
-    horizon_para: u32,
-    m: Metrics,
-) -> ChapterPages {
-    let para_lines = Vec.with_capacity<Vec<core.WrappedLine>>(ch.paragraphs.len())
+/// The most recent layout, kept behind a `std.hot` handle in `State.layout_cache`.
+pub struct LayoutCache {
+    key: Option<LayoutKey> = Option.None
+    pages: Vec<PageSlice> = []
+    /// How many times pages were laid out through this cache.
+    builds: u64 = 0u64
+}
+
+/// Wraps every paragraph of chapter `chapter` and slices the lines into pages. A paragraph
+/// never leaves just its first line at the bottom of a page.
+pub fn paginate_chapter(ch: core.Chapter, chapter: u32, size: PageBox, m: Metrics) -> Vec<PageSlice> {
+    let budget = std.num.max(size.page_h, size.line_h)
+    let pages: Vec<PageSlice> = []
+    let lines: Vec<PageLine> = []
+    let y = size.opener_h
     for p in 0..ch.paragraphs.len() {
-        let lines = core.wrap_paragraph(ch.paragraphs[p], p.to_u32(), wrap_width, |t: str| -> f32 { m.width(t) })
-        para_lines.push(lines)
-    }
-
-    let budget = std.num.max(page_height, line_height * 3.0)
-    let pages = Vec.new<PageSlice>()
-    let cur_lines = Vec.new<PageLine>()
-    let cur_first: u32 = 0u32
-    let cur_last: u32 = 0u32
-    let y: f32 = header_height
-
-    for p in 0..para_lines.len() {
-        let p_u32 = p.to_u32()
-        let n = para_lines[p].len()
+        let spans = core.wrap_paragraph_spans(ch.paragraphs[p], size.wrap_width, |c: u32| -> f32 { m.char_width(c) })
+        let n = spans.len()
         for i in 0..n {
-            let is_start = i == 0u64
-            let is_end = i + 1u64 == n
-            let gap: f32 = if is_start && !cur_lines.is_empty() { PARA_GAP } else { 0.0 }
-            let extra: f32 = if is_end && has_horizon && p_u32 == horizon_para { HORIZON_MARK_H } else { 0.0 }
-            if !cur_lines.is_empty() && y + gap + line_height + extra > budget {
-                pages.push(PageSlice {
-                    lines: move cur_lines
-                    first_para: cur_first
-                    last_para: cur_last
-                    show_header: pages.is_empty()
-                    show_finish: false
-                })
-                cur_lines = Vec.new<PageLine>()
+            let gap: f32 = if i == 0u64 && !lines.is_empty() { PARA_GAP } else { 0.0 }
+            let need = if i == 0u64 && n > 1u64 { size.line_h * 2.0 } else { size.line_h }
+            if !lines.is_empty() && y + gap + need > budget {
+                pages.push(page_of(move lines, chapter, pages.is_empty()))
+                lines = []
                 y = 0.0
                 gap = 0.0
             }
-            if cur_lines.is_empty() {
-                cur_first = p_u32
-            }
-            cur_last = p_u32
-            cur_lines.push(PageLine {
-                para: p_u32
+            lines.push(PageLine {
+                para: p.to_u32()
                 line_ix: i
-                is_para_start: is_start
-                is_para_end: is_end
+                start_byte: spans[i].start_byte
+                end_byte: spans[i].end_byte
+                is_para_start: i == 0u64
+                is_para_end: i + 1u64 == n
             })
-            y = y + gap + line_height + extra
+            y += gap + size.line_h
         }
     }
-
-    if !cur_lines.is_empty() || pages.is_empty() {
-        // If the finish button wouldn't fit on the final non-empty page, still keep it
-        // cleanly at the bottom of the last page (the scroll wrapper ensures access on tiny screens).
-        let _ = FINISH_BTN_H
-        pages.push(PageSlice {
-            lines: move cur_lines
-            first_para: cur_first
-            last_para: cur_last
-            show_header: pages.is_empty()
-            show_finish: true
-        })
-    } else {
-        let last_ix = pages.len() - 1u64
-        pages[last_ix].show_finish = true
+    if !lines.is_empty() || pages.is_empty() {
+        pages.push(page_of(move lines, chapter, pages.is_empty()))
     }
-
-    ChapterPages { para_lines, pages }
+    pages
 }
 
-/// Finds the page index that contains `para`, or `0` if none matches.
-pub fn page_index_for_para(pages: [PageSlice], para: u32) -> u32 {
-    for i in 0..pages.len() {
-        let pg = pages[i]
-        if !pg.lines.is_empty() && para >= pg.first_para && para <= pg.last_para {
-            return i.to_u32()
-        }
+priv fn page_of(move lines: Vec<PageLine>, chapter: u32, show_header: bool) -> PageSlice {
+    let first_pos = core.ReadingPos { chapter }
+    let last_end_pos = core.ReadingPos { chapter }
+    if !lines.is_empty() {
+        let first = lines[0u64]
+        let last = lines[lines.len() - 1u64]
+        first_pos = core.ReadingPos { chapter, para: first.para, byte_offset: first.start_byte }
+        last_end_pos = core.ReadingPos { chapter, para: last.para, byte_offset: last.end_byte }
     }
-    if pages.is_empty() { 0u32 } else { (pages.len() - 1u64).to_u32() }
+    PageSlice { lines, first_pos, last_end_pos, show_header }
+}
+
+/// The last page that starts at or before `pos`, so a position in the space a line broke at
+/// stays on the page before the break and one past the chapter's end gives its last page.
+pub fn page_index_for_pos(pages: [PageSlice], pos: core.ReadingPos) -> u32 {
+    let found: u32 = 0u32
+    for i in 0..pages.len() {
+        if pos.is_before(pages[i].first_pos) { break }
+        found = i.to_u32()
+    }
+    found
+}
+
+/// How far below the top of the page each line starts.
+pub fn line_tops(page: PageSlice, size: PageBox) -> Vec<f32> {
+    let tops = Vec.with_capacity<f32>(page.lines.len())
+    let y: f32 = if page.show_header { size.opener_h } else { 0.0 }
+    for i in 0..page.lines.len() {
+        if i > 0u64 && page.lines[i].is_para_start { y += PARA_GAP }
+        tops.push(y)
+        y += size.line_h
+    }
+    tops
+}
+
+priv fn layout_key(book_id: str, ch: core.Chapter, chapter: u32, size: PageBox, m: Metrics) -> LayoutKey {
+    LayoutKey {
+        book_id: book_id.clone()
+        chapter
+        chapter_bytes: ch.byte_len()
+        wrap_width: std.f32.to_bits(size.wrap_width)
+        page_h: std.f32.to_bits(size.page_h)
+        line_h: std.f32.to_bits(size.line_h)
+        opener_h: std.f32.to_bits(size.opener_h)
+        metrics: m.fingerprint()
+    }
+}
+
+priv fn same_layout(a: LayoutKey, b: LayoutKey) -> bool {
+    a.chapter == b.chapter && a.chapter_bytes == b.chapter_bytes && a.wrap_width == b.wrap_width && a.page_h == b.page_h && a.line_h == b.line_h && a.opener_h == b.opener_h && a.metrics == b.metrics && a.book_id == b.book_id
+}
+
+/// Lays the chapter out into `cache` unless it already holds exactly this layout.
+pub fn LayoutCache.fill(mut cache: LayoutCache, book_id: str, ch: core.Chapter, chapter: u32, size: PageBox, m: Metrics) {
+    let key = layout_key(book_id, ch, chapter, size, m)
+    if cache.key is .Some(old) {
+        if same_layout(old, key) { return }
+    }
+    cache.pages = paginate_chapter(ch, chapter, size, m)
+    cache.key = .Some(key)
+    cache.builds += 1u64
+}
+
+/// Reserves a cache and gives its handle, or `0` when none is available. `0` only means
+/// that every frame lays its chapter out again.
+priv fn new_layout_cache() -> u64 {
+    match std.hot.try_box_new<LayoutCache>(LayoutCache {}) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+/// Takes the cache out of its handle, or an empty one when the handle has nothing to give.
+priv fn take_layout_cache(handle: u64) -> LayoutCache {
+    if std.hot.try_box_take<LayoutCache>(handle) is .Some(cache) { cache } else { LayoutCache {} }
+}
+
+/// Puts the cache back. One that has no handle to return to is dropped.
+priv fn put_layout_cache(handle: u64, move cache: LayoutCache) {
+    let _orphan = std.hot.try_box_put<LayoutCache>(handle, move cache)
 }

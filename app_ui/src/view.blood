@@ -1,564 +1,839 @@
 namespace app_ui
 
-priv const COLUMN_MAX: f32 = 680.0
-priv const LIBRARY_MAX: f32 = 760.0
-priv const PANEL_W: f32 = 360.0
-/// Below this width the open panel takes the reader's place.
-priv const NARROW: f32 = 700.0
+/// Touch and pointer slack around a line of prose.
+priv const DRAG_START: f32 = 5.0
+priv const RAIL_PAD: f32 = 24.0
+priv const EDGE_W: f32 = 44.0
 
-/// Wrapped text in a UI font, one node per line.
-priv fn wrapped_block(mut v: ui.View<Msg>, ix: u64, text: str, width: f32, line_h: f32, m: Metrics, style: ui.StyleId) {
-    let lines = core.wrap_paragraph(text, 0u32, width, |t: str| -> f32 { m.width(t) })
-    v.col_ix(ix, ui.Box { w: .Fill }) { mut v =>
-        for i in 0..lines.len() {
-            v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed(line_h) }) { mut v =>
-                v.text_box("t", lines[i].text, .Fixed(width), .Fixed(line_h), style)
+// ---- Ids other files and tests focus or look up ------------------------------------------------
+
+priv fn reader_id() -> ui.Id { ui.key("root").child("body").child("reader") }
+
+/// The page itself, which owns the keyboard while reading.
+pub fn page_id() -> ui.Id { reader_id().child("frame").child("plane").child("page") }
+
+/// The `prev` or `next` page-turn control.
+pub fn edge_id(name: str) -> ui.Id { reader_id().child("edges").child(name).child("hit") }
+
+/// `menu`, `settings` or `companion` in the header.
+pub fn header_id(name: str) -> ui.Id { reader_id().child("frame").child("header").child("controls").child(name).child("hit") }
+
+pub fn settings_button_id() -> ui.Id { header_id("settings") }
+
+/// `back`, `mark` or `read` in the bottom bar.
+pub fn footer_id(name: str) -> ui.Id { reader_id().child("frame").child("footer").child("bar").child(name) }
+
+pub fn scrubber_id() -> ui.Id { reader_id().child("frame").child("footer").child("rail").child("track").child("hit") }
+
+/// An action of the selection pill: `ask`, `define`, `who`, `mark` or `clear`.
+pub fn pill_id(name: str) -> ui.Id {
+    let id = ui.key("root").child("pill").child("place").child("card").child(name)
+    if name == "clear" { id.child("hit") } else { id }
+}
+
+pub fn settings_id(name: str) -> ui.Id {
+    let head = ui.key("root").child("settings").child("place").child("card").child("head")
+    if name == "close" { head.child("close").child("hit") } else { head.child(name) }
+}
+
+/// `go`, `cancel` or `mark_all` in the catch-up dialog.
+pub fn catch_up_id(name: str) -> ui.Id { ui.key("root").child("catch_up").child("center").child("middle").child("card").child("actions").child(name) }
+
+pub fn companion_id(sheet: bool) -> ui.Id {
+    if sheet { ui.key("root").child("companion_sheet").child("companion") } else { ui.key("root").child("body").child("companion") }
+}
+
+pub fn nav_id(sheet: bool) -> ui.Id {
+    if sheet { ui.key("root").child("nav_sheet").child("nav") } else { ui.key("root").child("body").child("nav") }
+}
+
+pub fn composer_id(sheet: bool) -> ui.Id { companion_id(sheet).child("composer").child("entry").child("ask").child("question") }
+
+// ---- Page state ---------------------------------------------------------------------------------
+
+/// The page on screen, and where turning it leads.
+pub struct PageTurn {
+    index: u32
+    /// Pages in this chapter, or `0` when the book has no chapters.
+    count: u32
+    start: core.ReadingPos
+    /// Exclusive end of the last line shown.
+    end: core.ReadingPos
+    prev: Option<core.ReadingPos>
+    next: Option<core.ReadingPos>
+}
+
+pub fn page_turn(book: core.Book, pages: [PageSlice], pos: core.ReadingPos) -> PageTurn {
+    let index = page_index_for_pos(pages, pos)
+    let at = index.to_u64()
+    let chapter = pos.chapter
+    let prev: Option<core.ReadingPos> = if at > 0u64 {
+        .Some(pages[at - 1u64].first_pos)
+    } else if chapter > 0u32 {
+        // Clamped to the end of that chapter, so it opens on its last page at any size.
+        .Some(core.ReadingPos { chapter: chapter - 1u32, para: std.u32.MAX, byte_offset: std.u64.MAX })
+    } else {
+        .None
+    }
+    let next: Option<core.ReadingPos> = if at + 1u64 < pages.len() {
+        .Some(pages[at + 1u64].first_pos)
+    } else if chapter.to_u64() + 1u64 < book.chapters.len() {
+        .Some(core.ReadingPos { chapter: chapter + 1u32 })
+    } else {
+        .None
+    }
+    PageTurn {
+        index
+        count: if book.chapters.is_empty() { 0u32 } else { pages.len().to_u32() }
+        start: pages[at].first_pos
+        end: pages[at].last_end_pos
+        prev
+        next
+    }
+}
+
+priv fn prev_msg(turn: PageTurn) -> Option<Msg> { if turn.prev is .Some(to) { .Some(.TurnPrev { to }) } else { .None } }
+
+priv fn next_msg(turn: PageTurn) -> Option<Msg> {
+    if turn.next is .Some(to) { .Some(.TurnNext { from_start: turn.start, from_end: turn.end, to }) } else { .None }
+}
+
+// ---- Pointer input on the page ------------------------------------------------------------------
+
+/// Everything the page plane needs to turn a point into a place in the text.
+priv struct PageHit {
+    page: PageSlice
+    tops: Vec<f32>
+    turn: PageTurn
+}
+
+/// The line under `y`, counted from the top of the text, or the nearest one when `near`.
+priv fn line_under(hit: PageHit, y: f32, line_h: f32, near: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..hit.tops.len() {
+        if y >= hit.tops[i] && y < hit.tops[i] + line_h { return .Some(i) }
+        if near && (y >= hit.tops[i] || i == 0u64) { best = .Some(i) }
+    }
+    best
+}
+
+/// The character boundary of `text[from..to]` nearest to `x` points from its left edge.
+priv fn byte_at_x(m: Metrics, text: str, from: u64, to: u64, x: f32) -> u64 {
+    let left: f32 = 0.0
+    let at = from
+    while at < to {
+        let d = std.text.decode_char(text, at)
+        let w = m.char_width(d.c)
+        if x < left + w * 0.5 { return at }
+        left += w
+        at += d.len
+    }
+    to
+}
+
+/// The width of `text[from..to]`, without copying it.
+priv fn span_width(m: Metrics, text: str, from: u64, to: u64) -> f32 {
+    let w: f32 = 0.0
+    let at = from
+    while at < to {
+        let d = std.text.decode_char(text, at)
+        w += m.char_width(d.c)
+        at += d.len
+    }
+    w
+}
+
+priv fn press_event(s: State, l: ReaderLayout, hit: PageHit, m: Metrics, x: f32, y: f32) -> PageEvent {
+    let .Some(i) = line_under(hit, y, l.size.line_h, false) else { return .PressBlank }
+    let line = hit.page.lines[i]
+    let text: view str = s.book.chapters[hit.turn.start.chapter.to_u64()].paragraphs[line.para.to_u64()]
+    let at = byte_at_x(m, text, line.start_byte, line.end_byte, x)
+    let (start, end) = core.word_bounds_at(text, at)
+    let from = std.num.max(start, line.start_byte)
+    let to = std.num.min(end, line.end_byte)
+    let on_word = from < to && x >= span_width(m, text, line.start_byte, from) && x <= span_width(m, text, line.start_byte, to)
+    .Press { para: line.para, at, on_word }
+}
+
+/// Where a drag has reached, kept inside the paragraph it started in.
+priv fn drag_event(s: State, l: ReaderLayout, hit: PageHit, m: Metrics, x: f32, y: f32) -> Option<PageEvent> {
+    let .Some(g) = s.gesture else { return .None }
+    let .Some(word) = g.word else { return .None }
+    let .Some(i) = line_under(hit, y, l.size.line_h, true) else { return .None }
+    let line = hit.page.lines[i]
+    if line.para < word.para { return .Some(.Drag { para: word.para, at: 0u64 }) }
+    let shown_end: u64 = 0u64
+    for other in hit.page.lines { if other.para == word.para { shown_end = other.end_byte } }
+    if line.para > word.para { return .Some(.Drag { para: word.para, at: shown_end }) }
+    let text: view str = s.book.chapters[hit.turn.start.chapter.to_u64()].paragraphs[line.para.to_u64()]
+    .Some(.Drag { para: line.para, at: byte_at_x(m, text, line.start_byte, line.end_byte, x) })
+}
+
+/// Left and right 37 % turn the page, and the middle shows or hides the controls.
+priv fn tap_action(turn: PageTurn, ratio: f32) -> TapAction {
+    if ratio < 0.37 {
+        return if turn.prev is .Some(to) { .Prev { to } } else { .None }
+    }
+    if ratio > 0.63 {
+        return if turn.next is .Some(to) { .Next { from_start: turn.start, from_end: turn.end, to } } else { .None }
+    }
+    .ToggleChrome
+}
+
+priv fn page_event(s: State, l: ReaderLayout, hit: PageHit, m: Metrics, ev: ui.DragEvent) -> Option<PageEvent> {
+    let x = ev.x - ev.rect.x - (l.center_w - l.column) * 0.5
+    let y = ev.y - ev.rect.y - l.pad_y
+    match ev.kind {
+        .Start => .Some(press_event(s, l, hit, m, x, y))
+        .Move => {
+            let selecting = s.gesture is .Some(g) && g.selecting
+            if !selecting && ev.dx * ev.dx + ev.dy * ev.dy < DRAG_START * DRAG_START { return .None }
+            drag_event(s, l, hit, m, x, y)
+        }
+        .End => {
+            // A press dragged off its spot without selecting anything is not a tap.
+            let moved = ev.dx * ev.dx + ev.dy * ev.dy >= DRAG_START * DRAG_START
+            let ratio = (ev.start_x - ev.rect.x) / std.num.max(ev.rect.w, 1.0)
+            .Some(.Release { tap: if moved { TapAction.None } else { tap_action(hit.turn, ratio) } })
+        }
+        .Cancel => .Some(.Cancel)
+    }
+}
+
+// ---- Prose --------------------------------------------------------------------------------------
+
+/// Where the horizon is drawn on this page.
+@derive(Copy, Eq)
+pub enum HorizonMark {
+    None
+    /// A rule in the gap below this line, which ends a paragraph.
+    Rule { below: u64 }
+    /// A caret inside or at the end of this line.
+    Caret { line: u64 }
+}
+
+/// Finds the horizon on a page. Neither form takes any room of its own.
+pub fn horizon_mark(book: core.Book, page: PageSlice, horizon: core.ReadingHorizon) -> HorizonMark {
+    let at = horizon.confirmed
+    if !has_horizon(horizon) || at.chapter != page.first_pos.chapter { return .None }
+    for i in 0..page.lines.len() {
+        let line = page.lines[i]
+        if line.para != at.para || at.byte_offset < line.start_byte { continue }
+        if at.byte_offset > line.end_byte && !line.is_para_end { continue }
+        let followed = i + 1u64 < page.lines.len()
+        if line.is_para_end && at.byte_offset >= line.end_byte && followed { return .Rule { below: i } }
+        return .Caret { line: i }
+    }
+    .None
+}
+
+priv fn horizon_rule(mut v: ui.View<Msg>, look: Look) {
+    v.row("horizon", ui.Box { w: .Fill, h: fixed(PARA_GAP), gap: 10.0, align: .Center }) { mut v =>
+        v.decorative()
+        v.rect("left", ui.Box { w: .Fill, h: fixed(1.0), style: look.copper_rule })
+        v.text_box("label", "◆ Spoiler horizon", fixed(112.0), fixed(16.0), look.copper_center)
+        v.rect("right", ui.Box { w: .Fill, h: fixed(1.0), style: look.copper_rule })
+    }
+}
+
+priv fn prose_line(s: State, mut v: ui.View<Msg>, l: ReaderLayout, line: PageLine, chapter: u32, caret: bool, ix: u64, m: Metrics, look: Look) {
+    let h = l.size.line_h
+    let text: view str = s.book.chapters[chapter.to_u64()].paragraphs[line.para.to_u64()]
+    v.stack_ix(ix, ui.Box { w: fixed(l.column), h: fixed(h) }) { mut v =>
+        if s.selection is .Some(sel) {
+            if sel.chapter == chapter && sel.para == line.para {
+                let from = std.num.max(sel.start, line.start_byte)
+                let to = std.num.min(sel.end, line.end_byte)
+                if from < to {
+                    let left = span_width(m, text, line.start_byte, from)
+                    v.row("mark", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.spacer("lead", fixed(left), fixed(h))
+                        v.rect("band", ui.Box { w: fixed(span_width(m, text, from, to)), h: fixed(h), style: look.mark })
+                    }
+                }
+            }
+        }
+        let shown: view str = text[line.start_byte..line.end_byte]
+        // Room past the column, so a face drawn wider than it measured is not cut off.
+        v.text_box("t", shown, fixed(l.column + std.num.min(l.column * 0.1, (l.center_w - l.column) * 0.5)), fixed(h), look.body)
+        if caret {
+            let off = std.num.min(s.horizon.confirmed.byte_offset, line.end_byte)
+            let left = span_width(m, text, line.start_byte, off)
+            v.row("caret", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.decorative()
+                v.spacer("lead", fixed(left), fixed(h))
+                v.rect("bar", ui.Box { w: fixed(2.0), h: fixed(h), style: look.copper_rule })
+                v.text_box("diamond", "◆", fixed(12.0), fixed(12.0), look.diamond)
             }
         }
     }
 }
 
-/// Wrapped text in the UI font, one node per line.
-priv fn paragraph_block(mut v: ui.View<Msg>, ix: u64, text: str, width: f32, m: Metrics, style: ui.StyleId) {
-    wrapped_block(mut v, ix, text, width, 19.0, m, style)
-}
+priv fn two_digits(n: u64) -> str { if n < 10u64 { "0$n" } else { "$n" } }
 
-priv fn format_label(format: str) -> str {
-    if format.is_empty() { return "BOOK" }
-    let bytes = std.bytes.of_str(format)
-    let out = std.bytes.Bytes.with_capacity(bytes.len())
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        if b >= 97u8 && b <= 122u8 {
-            out.push_byte(b - 32u8)
-        } else {
-            out.push_byte(b)
+priv fn opener(mut v: ui.View<Msg>, l: ReaderLayout, chapter: u32, title: [str], look: Look) {
+    let no = two_digits(chapter.to_u64() + 1u64)
+    let line_h = title_line_h(l.title_pt)
+    v.col("opener", ui.Box { w: fixed(l.column), h: fixed(l.size.opener_h), justify: .Center }) { mut v =>
+        v.row("number", ui.Box { w: .Fill, h: fixed(20.0), gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+            v.rect("left", ui.Box { w: fixed(32.0), h: fixed(1.0), style: look.rule })
+            v.text_box("label", "CHAPTER $no", fixed(84.0), fixed(16.0), look.chapter_no)
+            v.rect("right", ui.Box { w: fixed(32.0), h: fixed(1.0), style: look.rule })
         }
-    }
-    out.to_str() catch { std.Malformed { .. } => format.clone() }
-}
-
-priv fn notice_bar(s: State, mut v: ui.View<Msg>, vw: f32, look: Look) {
-    let text_w = std.num.max(vw - 136.0, 120.0)
-    let m = Metrics.of(mut v, ui.Font.sized(13.0, ui.FACE_REGULAR))
-    v.row("notice", ui.Box { w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 8.0), style: look.notice }) { mut v =>
-        v.col("msg", ui.Box { w: .Fill }) { mut v =>
-            paragraph_block(mut v, 0u64, s.status_notice, text_w, m, look.ui_text)
+        v.spacer("gap", fixed(1.0), fixed(6.0))
+        for i in 0..title.len() {
+            v.stack_ix(i, ui.Box { w: .Fill, h: fixed(line_h) }) { mut v => v.text_box("t", title[i], fixed(l.column), fixed(line_h), look.chapter_title) }
         }
-        v.button_styled("dismiss", "Dismiss", look.button, .DismissNotice)
+        v.spacer("after", fixed(1.0), fixed(l.size.opener_h * 0.12))
     }
 }
 
-priv struct PageNav {
-    cur_page: u32
-    page_count: u32
-    prev_msg: Option<Msg>
-    next_msg: Option<Msg>
-}
-
-priv fn compute_page_nav(s: State, pages: [PageSlice]) -> PageNav {
-    let ch_count = s.book.chapters.len()
-    let pg_count: u32 = if pages.is_empty() { 1u32 } else { pages.len().to_u32() }
-    let cur: u32 = if s.page_from_para is .Some(p) {
-        page_index_for_para(pages, p)
-    } else if s.page >= pg_count {
-        pg_count - 1u32
-    } else {
-        s.page
-    }
-    let prev_msg: Option<Msg> = if cur > 0u32 {
-        let prev_ix = (cur - 1u32).to_u64()
-        let first_p = if prev_ix < pages.len() { pages[prev_ix].first_para } else { 0u32 }
-        .Some(.GoPage { chapter: s.chapter, page: cur - 1u32, para: first_p })
-    } else if s.chapter > 0u32 && ch_count > 0u64 {
-        .Some(.GoPage { chapter: s.chapter - 1u32, page: std.u32.MAX, para: 0u32 })
-    } else {
-        .None
-    }
-    let next_msg: Option<Msg> = if cur + 1u32 < pg_count {
-        let next_ix = (cur + 1u32).to_u64()
-        let first_p = if next_ix < pages.len() { pages[next_ix].first_para } else { 0u32 }
-        .Some(.GoPage { chapter: s.chapter, page: cur + 1u32, para: first_p })
-    } else if s.chapter.to_u64() + 1u64 < ch_count {
-        .Some(.GoPage { chapter: s.chapter + 1u32, page: 0u32, para: 0u32 })
-    } else {
-        .None
-    }
-    PageNav { cur_page: cur, page_count: pg_count, prev_msg, next_msg }
-}
-
-priv fn nav_button(mut v: ui.View<Msg>, key: str, label: str, msg: Option<Msg>, look: Look) {
-    if msg is .Some(m) {
-        v.button_styled(key, label, look.button, m.clone())
-    } else {
-        v.button_styled(key, label, look.button_off, .DismissNotice)
-    }
-}
-
-priv fn top_bar(s: State, mut v: ui.View<Msg>, nav: PageNav, look: Look) {
-    let count = s.book.chapters.len()
-    let pos_label = if count == 0u64 {
-        "No chapters"
-    } else {
-        let ch_no = s.chapter.to_u64() + 1u64
-        let pg_no = nav.cur_page.to_u64() + 1u64
-        let pg_total = nav.page_count.to_u64()
-        "Ch. $ch_no/$count · Page $pg_no of $pg_total"
-    }
-    v.col("bar", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 10.0), style: look.bar }) { mut v =>
-        v.row("main", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            v.button_styled("library", "Library", look.button, .OpenLibrary)
-            v.button_styled("chapters", "Chapters", look.button, .OpenChapters)
-            v.text("title", s.book.title, look.title)
-            v.spacer("gap", .Fill, .Fixed(1.0))
-            v.button_styled("smaller", "A-", look.button, .FontSmaller)
-            v.button_styled("larger", "A+", look.button, .FontLarger)
-            v.button_styled("panel", "AI Panel", if s.panel_open { look.accent_button } else { look.button }, .TogglePanel)
-        }
-        v.row("nav", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            nav_button(mut v, "prev", "Prev", nav.prev_msg, look)
-            v.text("chapter", pos_label, look.muted)
-            nav_button(mut v, "next", "Next", nav.next_msg, look)
-            v.spacer("gap", .Fill, .Fixed(1.0))
-            if s.cursor_para is .Some(p) {
-                let para_no = p.to_u64() + 1u64
-                let label = "Confirm horizon here (¶$para_no)"
-                v.button_styled("confirm", label, look.accent_button, .ConfirmHere)
-            } else {
-                v.button_styled("confirm", "Confirm horizon here", look.button_off, .ConfirmHere)
-            }
-        }
-    }
-}
-
-/// How the chapter on screen stands against the confirmed horizon.
-pub fn chapter_status(s: State) -> str {
-    let at = s.horizon.confirmed
-    if (at == core.ReadingPos {}) {
-        return "Nothing confirmed yet. Tap the last paragraph you read, then confirm."
-    }
-    if s.chapter < at.chapter { return "You have read this chapter." }
-    if s.chapter > at.chapter { return "Past your confirmed horizon. Browsing does not move it." }
-    "Your spoiler horizon is in this chapter."
-}
-
-/// One wrapped line with its highlight and pointer handling. `lines` is the
-/// whole paragraph, so a drag can travel between its lines.
-priv fn reader_line(
-    mut v: ui.View<Msg>,
-    lines: Vec<core.WrappedLine>,
-    ix: u64,
-    width: f32,
-    height: f32,
-    sel: Option<core.TextSelection>,
-    m: Metrics,
-    look: Look,
-) {
-    let line = lines[ix]
-    v.stack_ix(ix, ui.Box { w: .Fill, h: .Fixed(height) }) { mut v =>
+/// The page: an invisible control that owns pointer and keyboard, with the prose drawn over it.
+priv fn plane(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: PageHit, title: [str], m: Metrics, look: Look) {
+    let turn = hit.turn
+    v.stack("plane", ui.Box { w: .Fill, h: fixed(l.plane_h()) }) { mut v =>
+        v.button_box("page", "Page", .Fill, .Fill, look.page_hit, .Page { event: .Enter })
         v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
-            if ev.kind is .End | .Cancel { return .None }
-            let at_line = ix
-            let dy = ev.y - ev.rect.y
-            while dy < 0.0 && at_line > 0u64 {
-                at_line = at_line - 1u64
-                dy = dy + height
-            }
-            while dy >= height && at_line + 1u64 < lines.len() {
-                at_line = at_line + 1u64
-                dy = dy - height
-            }
-            let target = lines[at_line]
-            let at = target.start_byte + core.hit_test_line_x(target.text, ev.x - ev.rect.x, |t: str| -> f32 { m.width(t) })
-            if ev.kind is .Start {
-                .Some(.SelectStart { para: target.para_idx, at })
-            } else {
-                .Some(.SelectDrag { para: target.para_idx, at })
-            }
+            if page_event(s, l, hit, m, ev) is .Some(event) { .Some(.Page { event }) } else { .None }
         })
-        if sel is .Some(range) {
-            let from = std.num.max(range.start, line.start_byte)
-            let to = std.num.min(range.end, line.end_byte)
-            if from < to {
-                let left = m.width(line.text[0u64..from - line.start_byte].clone())
-                let right = m.width(line.text[0u64..to - line.start_byte].clone())
-                let span = std.num.max(right - left, 0.0)
-                v.row("mark", ui.Box { w: .Fill, h: .Fixed(height) }) { mut v =>
-                    v.spacer("lead", .Fixed(left), .Fixed(height))
-                    v.rect("band", ui.Box { w: .Fixed(span), h: .Fixed(height), style: look.mark })
-                }
-            }
+        if next_msg(turn) is .Some(msg) {
+            v.on_key(.Right, ui.Mods {}, msg.clone())
+            v.on_key(.PageDown, ui.Mods {}, msg.clone())
+            v.on_key(.Space, ui.Mods {}, msg.clone())
+        } else {
+            // Space would otherwise press the page and hide the controls on the last page.
+            v.on_key(.Space, ui.Mods {}, .FocusReader)
         }
-        v.text_box("t", line.text, .Fixed(width), .Fixed(height), look.body)
-    }
-}
-
-priv fn page_body(
-    s: State,
-    mut v: ui.View<Msg>,
-    column: f32,
-    cp: ChapterPages,
-    cur_page: u32,
-    m: Metrics,
-    ui_m: Metrics,
-    look: Look,
-) {
-    let width = column * 0.97
-    if s.chapter.to_u64() >= s.book.chapters.len() {
-        v.col("empty", ui.Box { w: .Fill }) { mut v =>
-            paragraph_block(mut v, 0u64, "This book has no chapters to display.", width, ui_m, look.muted)
+        if prev_msg(turn) is .Some(msg) {
+            v.on_key(.Left, ui.Mods {}, msg.clone())
+            v.on_key(.PageUp, ui.Mods {}, msg.clone())
+            v.on_key(.Space, ui.Mods { shift: true }, msg.clone())
         }
-        return
-    }
-    let ch = s.book.chapters[s.chapter.to_u64()]
-    let height = s.font_pt * 1.6
-    let at = s.horizon.confirmed
-    let confirmed = (at != core.ReadingPos {})
-    let pg_ix = cur_page.to_u64()
-    if pg_ix >= cp.pages.len() { return }
-    let pg = cp.pages[pg_ix]
-
-    if pg.show_header {
-        v.text("heading", ch.title, look.heading)
-        // Separate containers keep the indexed ids of status and paragraphs apart.
-        v.col("status", ui.Box { w: .Fill }) { mut v =>
-            paragraph_block(mut v, 0u64, chapter_status(s), width, ui_m, look.accent)
-        }
-    }
-
-    // Group contiguous lines by paragraph index so each paragraph keeps its stable
-    // `col_ix(p)` container and exact `reader_line(..., i, ...)` index IDs.
-    v.col("text", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
-        let idx: u64 = 0u64
-        while idx < pg.lines.len() {
-            let p = pg.lines[idx].para
-            let p_u64 = p.to_u64()
-            let end_idx = idx + 1u64
-            while end_idx < pg.lines.len() && pg.lines[end_idx].para == p {
-                end_idx = end_idx + 1u64
-            }
-            let sel: Option<core.TextSelection> = Option.None
-            if s.selection is .Some(r) {
-                if r.chapter == s.chapter && r.para == p { sel = .Some(r) }
-            }
-            let lines = cp.para_lines[p_u64]
-            let para_ended = pg.lines[end_idx - 1u64].is_para_end
-            v.col_ix(p_u64, ui.Box { w: .Fill }) { mut v =>
-                for k in idx..end_idx {
-                    reader_line(mut v, lines, pg.lines[k].line_ix, column, height, sel, m, look)
-                }
-                if para_ended && confirmed && at.chapter == s.chapter && at.para == p {
-                    v.text("horizon", "——  spoiler horizon: read up to here  ——", look.accent)
-                }
-            }
-            idx = end_idx
-        }
-    }
-    if pg.show_finish {
-        v.button_styled("finish", "I've finished this chapter", look.button, .FinishChapter)
-    }
-    v.spacer("end", .Fill, .Fixed(16.0))
-}
-
-priv fn page_footer(s: State, mut v: ui.View<Msg>, nav: PageNav, look: Look) {
-    let ch_title = if s.chapter.to_u64() < s.book.chapters.len() {
-        s.book.chapters[s.chapter.to_u64()].title.clone()
-    } else {
-        ""
-    }
-    let pg_no = nav.cur_page.to_u64() + 1u64
-    let pg_total = nav.page_count.to_u64()
-    v.row("page_footer", ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 8.0), style: look.bar }) { mut v =>
-        nav_button(mut v, "prev_page", "← Prev", nav.prev_msg, look)
-        v.spacer("l", .Fill, .Fixed(1.0))
-        v.text("foot_meta", "$ch_title · Page $pg_no of $pg_total", look.muted)
-        v.spacer("r", .Fill, .Fixed(1.0))
-        nav_button(mut v, "next_page", "Next →", nav.next_msg, look)
-    }
-}
-
-priv fn selection_bar(s: State, mut v: ui.View<Msg>, look: Look) {
-    let label = selection_label(s)
-    let quoted = "Ask AI about \"$label\""
-    v.col("ask", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(16.0, 10.0), style: look.card }) { mut v =>
-        v.text("what", quoted, look.ui_text)
-        v.row("actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-            v.button_styled("define", "Define in context", look.accent_button, .Define)
-            v.button_styled("who", "Who/what is this?", look.button, .WhoIs)
-            v.button_styled("clear", "Clear", look.button, .ClearSelection)
-        }
-    }
-}
-
-priv fn reader_view(
-    s: State,
-    mut v: ui.View<Msg>,
-    column: f32,
-    cp: ChapterPages,
-    nav: PageNav,
-    m: Metrics,
-    ui_m: Metrics,
-    look: Look,
-) {
-    v.col("reader", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        // Keyed by book identity and chapter so scroll positions never bleed across books.
-        v.col(s.book.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.col_ix(s.chapter.to_u64(), ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    v.col("page", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 20.0) }) { mut v =>
-                        v.col("column", ui.Box { w: .Fixed(column), gap: 14.0 }) { mut v =>
-                            page_body(s, mut v, column, cp, nav.cur_page, m, ui_m, look)
-                        }
-                    }
-                }
-            }
-        }
-        if s.selection is .Some(_) { selection_bar(s, mut v, look) }
-        page_footer(s, mut v, nav, look)
-    }
-}
-
-/// The panel's account of what the assistant may see.
-pub fn shield_label(s: State) -> str {
-    let at = s.horizon.confirmed
-    if (at == core.ReadingPos {}) { return "Spoiler shield: nothing confirmed" }
-    let chapter_no = at.chapter.to_u64() + 1u64
-    let para_no = at.para.to_u64() + 1u64
-    "Spoiler shield: Ch. $chapter_no, Para $para_no"
-}
-
-priv fn side_panel(s: State, mut v: ui.View<Msg>, width: f32, look: Look) {
-    let inner = std.num.max(width - 52.0, 120.0)
-    let m = Metrics.of(mut v, ui.Font.sized(13.0, ui.FACE_REGULAR))
-    v.col("panel", ui.Box { w: .Fixed(width), h: .Fill, gap: 10.0, pad: ui.Insets.all(16.0), style: look.panel }) { mut v =>
-        v.text("name", "AI companion", look.title)
-        v.text("shield", shield_label(s), look.accent)
-        if s.selection is .Some(_) {
-            let label = selection_label(s)
-            v.col("chip", ui.Box { w: .Fill, pad: ui.Insets.all(10.0), style: look.card }) { mut v =>
-                paragraph_block(mut v, 0u64, "Selected: \"$label\"", inner - 20.0, m, look.ui_text)
-            }
-        }
-        v.col(s.book.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.scroll("chat_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                v.col("log", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
-                    if s.history.is_empty() {
-                        paragraph_block(mut v, 0u64, "Select a word or passage, or ask a question. Only text you have confirmed reading is shared.", inner, m, look.muted)
-                    }
-                    // Newest first, so a reply is visible without scrolling.
-                    let i = s.history.len()
-                    while i > 0u64 {
-                        i = i - 1u64
-                        v.col_ix(i, ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(10.0), style: look.card }) { mut v =>
-                            paragraph_block(mut v, 0u64, s.history[i].question, inner - 20.0, m, look.accent)
-                            paragraph_block(mut v, 1u64, s.history[i].answer, inner - 20.0, m, look.ui_text)
-                        }
-                    }
-                }
-            }
-        }
-        v.row("chips", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-            v.button_styled("recap", "Recap so far", look.button, .Recap)
-            if s.selection is .Some(_) {
-                v.button_styled("define", "Define", look.button, .Define)
-                v.button_styled("who", "Who/what?", look.button, .WhoIs)
-            }
-        }
-        v.row("entry", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            v.field("question", "Ask about the book", s.input, ui.FieldSpec {}, |move value: str| -> Msg { .InputChanged { value } })
-            v.on_key(.Enter, ui.Mods {}, .Send)
-            v.button_styled("send", "Send", look.accent_button, .Send)
-        }
-    }
-}
-
-priv fn library_card(
-    s: State,
-    mut v: ui.View<Msg>,
-    ix: u64,
-    inner: f32,
-    title_m: Metrics,
-    ui_m: Metrics,
-    accent_m: Metrics,
-    look: Look,
-) {
-    let entry = s.library[ix]
-    let is_active = entry.id == s.book.id
-    let confirmed = (entry.horizon.confirmed != core.ReadingPos {})
-    let author = if entry.author.is_empty() { "Unknown author" } else { entry.author.clone() }
-    let fmt = format_label(entry.format)
-    let count = entry.chapter_count
-    let meta = if count == 0u32 && entry.loaded_book.is_none() {
-        "$author · $fmt"
-    } else {
-        let chapters_label = if count == 1u32 { "1 chapter" } else { "$count chapters" }
-        "$author · $fmt · $chapters_label"
-    }
-    let progress = entry_progress_badge(entry, is_active)
-    let progress_style = if confirmed && entry.horizon_validated { look.accent } else { look.muted }
-    let progress_m = if confirmed && entry.horizon_validated { accent_m } else { ui_m }
-    let action_label = if is_active || confirmed { "Continue" } else { "Open" }
-    let action_style = if is_active { look.accent_button } else { look.button }
-    let title_w = if is_active { std.num.max(inner - 84.0, 100.0) } else { inner }
-    let progress_w = std.num.max(inner - 112.0, 100.0)
-
-    v.col_ix(ix, ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.all(16.0), style: look.card }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            v.col("title_box", ui.Box { w: .Fill }) { mut v =>
-                wrapped_block(mut v, 0u64, entry.title, title_w, 24.0, title_m, look.title)
-            }
-            if is_active {
-                v.row("badge", ui.Box { pad: ui.Insets.xy(8.0, 3.0), style: look.badge }) { mut v =>
-                    v.text("label", "Reading", look.accent)
-                }
-            }
-        }
-        v.col("meta", ui.Box { w: .Fill }) { mut v =>
-            wrapped_block(mut v, 0u64, meta, inner, 18.0, ui_m, look.muted)
-        }
-        v.row("foot", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
-            v.col("progress", ui.Box { w: .Fill }) { mut v =>
-                wrapped_block(mut v, 0u64, progress, progress_w, 18.0, progress_m, progress_style)
-            }
-            v.button_styled("select", action_label, action_style, .SelectBook { index: ix })
-        }
-    }
-}
-
-priv fn library_view(s: State, mut v: ui.View<Msg>, vw: f32, look: Look) {
-    let col_w = std.num.max(std.num.min(vw - 32.0, LIBRARY_MAX), 120.0)
-    let card_inner = std.num.max(col_w - 32.0, 100.0)
-    let title_m = Metrics.of(mut v, ui.Font.sized(17.0, ui.FACE_SEMIBOLD))
-    let ui_m = Metrics.of(mut v, ui.Font.sized(12.0, ui.FACE_REGULAR))
-    let accent_m = Metrics.of(mut v, ui.Font.sized(12.0, ui.FACE_SEMIBOLD))
-    v.col("root", ui.Box { w: .Fill, h: .Fill, style: look.page }) { mut v =>
-        v.row("library_bar", ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0), style: look.bar }) { mut v =>
-            v.text("title", "Library", look.title)
-            v.spacer("gap", .Fill, .Fixed(1.0))
-            v.button_styled("back", "Back to reader", look.button, .BackToReader)
-            v.button_styled("open", "Open book", look.accent_button, .RequestOpenBook)
-        }
-        if !s.status_notice.is_empty() {
-            notice_bar(s, mut v, vw, look)
-        }
-        v.scroll("library_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.col("page", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 20.0) }) { mut v =>
-                v.col("column", ui.Box { w: .Fixed(col_w), gap: 12.0 }) { mut v =>
-                    if s.library.is_empty() {
-                        v.col("empty", ui.Box { w: .Fill, pad: ui.Insets.all(16.0), style: look.card }) { mut v =>
-                            paragraph_block(mut v, 0u64, "Your library is empty. Open a local book to start reading.", card_inner, ui_m, look.muted)
-                        }
-                    }
-                    for i in 0..s.library.len() {
-                        library_card(s, mut v, i, card_inner, title_m, ui_m, accent_m, look)
-                    }
-                    v.spacer("end", .Fill, .Fixed(32.0))
-                }
-            }
-        }
-    }
-}
-
-priv fn chapters_view(s: State, mut v: ui.View<Msg>, vw: f32, look: Look) {
-    let column = std.num.max(std.num.min(vw - 32.0, LIBRARY_MAX), 240.0)
-    let inner = std.num.max(column - 32.0, 180.0)
-    let title_m = Metrics.of(mut v, ui.Font.sized(15.0, ui.FACE_SEMIBOLD))
-    let ui_m = Metrics.of(mut v, ui.Font.sized(12.0, ui.FACE_REGULAR))
-    let at = s.horizon.confirmed
-    let has_horizon = (at != core.ReadingPos {})
-    v.col("root", ui.Box { w: .Fill, h: .Fill, style: look.page }) { mut v =>
-        v.col("chapters_bar", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 12.0), style: look.bar }) { mut v =>
-            v.row("main", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                v.button_styled("back", "Back to reader", look.button, .BackToReader)
-                v.text("title", "Chapters", look.title)
-                v.spacer("gap", .Fill, .Fixed(1.0))
-                let total = s.book.chapters.len()
-                v.text("count", "$total chapters", look.muted)
-            }
-        }
-        if !s.status_notice.is_empty() { notice_bar(s, mut v, vw, look) }
-        v.col(s.book.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.scroll("chapters_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                v.col("page", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 20.0) }) { mut v =>
-                    v.col("list", ui.Box { w: .Fixed(column), gap: 10.0 }) { mut v =>
-                        for i in 0..s.book.chapters.len() {
-                            let ch = s.book.chapters[i]
-                            let num = i + 1u64
-                            let p_count = ch.paragraphs.len()
-                            let p_label = if p_count == 1u64 { "1 paragraph" } else { "$p_count paragraphs" }
-                            let is_cur = i == s.chapter.to_u64()
-                            let status = if !has_horizon {
-                                if is_cur { "Current" } else { "" }
-                            } else if i < at.chapter.to_u64() {
-                                "Read"
-                            } else if i == at.chapter.to_u64() {
-                                "Spoiler horizon here"
-                            } else {
-                                "Past horizon"
-                            }
-                            let meta = if status.is_empty() { p_label } else { "$p_label · $status" }
-                            let label = "$num. ${ch.title}"
-                            let btn_style = if is_cur { look.accent_button } else { look.button }
-                            let btn_text = if is_cur { "Current" } else { "Open" }
-                            let text_w = std.num.max(inner - 96.0, 100.0)
-                            v.row_ix(i, ui.Box { w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 12.0), style: look.card }) { mut v =>
-                                v.col("info", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                                    wrapped_block(mut v, 0u64, label, text_w, 20.0, title_m, look.ui_text)
-                                    wrapped_block(mut v, 1u64, meta, text_w, 16.0, ui_m, if is_cur { look.accent } else { look.muted })
+        v.on_key(.Right, ui.Mods { shift: true }, .Page { event: .Adjust { forward: true, from: turn.start } })
+        v.on_key(.Left, ui.Mods { shift: true }, .Page { event: .Adjust { forward: false, from: turn.start } })
+        v.on_key(.Escape, ui.Mods {}, .DismissTop { sheet: false })
+        v.row("text", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets.xy(0.0, l.pad_y) }) { mut v =>
+            v.col("column", ui.Box { w: fixed(l.column), h: .Fill }) { mut v =>
+                if turn.count == 0u32 {
+                    v.text_box("empty", "This book has no chapters to display.", .Fill, fixed(24.0), look.prose)
+                } else {
+                    if hit.page.show_header && l.size.opener_h > 0.0 { opener(mut v, l, turn.start.chapter, title, look) }
+                    let mark = horizon_mark(s.book, hit.page, s.horizon)
+                    v.col("lines", ui.Box { w: .Fill }) { mut v =>
+                        for i in 0..hit.page.lines.len() {
+                            let line = hit.page.lines[i]
+                            if i > 0u64 && line.is_para_start {
+                                v.stack_at("gap", i, ui.Box { w: .Fill, h: fixed(PARA_GAP) }) { mut v =>
+                                    if mark == (HorizonMark.Rule { below: i - 1u64 }) { horizon_rule(mut v, look) }
                                 }
-                                v.button_styled("go", btn_text, btn_style, .JumpChapter { index: i.to_u32() })
                             }
+                            prose_line(s, mut v, l, line, turn.start.chapter, mark == (HorizonMark.Caret { line: i }), i, m, look)
                         }
-                        v.spacer("end", .Fill, .Fixed(32.0))
+                    }
+                }
+            }
+        }
+        // The page holds the keyboard whenever nothing else does. Like a document, it wears no
+        // focus ring for that, so the ring is hung on an empty box.
+        v.rect("focus", ui.Box { w: fixed(0.0), h: fixed(0.0), style: look.page_focus })
+        v.decorative()
+    }
+}
+
+// ---- Header, margins and footer -----------------------------------------------------------------
+
+priv fn header(s: State, mut v: ui.View<Msg>, l: ReaderLayout, shown: bool, um: UiMetrics, look: Look) {
+    let ask_w: f32 = if l.center_w < 420.0 { 44.0 } else { 76.0 }
+    let side = 8.0 + 44.0 + 4.0 + ask_w + 12.0
+    v.stack("header", ui.Box { w: .Fill, h: fixed(HEADER_H) }) { mut v =>
+        if shown {
+            v.row("name", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                one_line(mut v, "title", s.book.title, std.num.max(l.center_w - side * 2.0, 40.0), 24.0, um.title, look.reader_title)
+            }
+        }
+        // The controls keep their places while hidden, so pointing at one brings them back.
+        v.row("controls", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            let nav_open = l.nav != PaneMode.Closed
+            let companion_open = l.companion != PaneMode.Closed
+            icon_button(mut v, "menu", "Contents and marks", if shown { "☰" } else { "" }, 44.0, 40.0, look.glyph, look, .SetNav { open: !nav_open, solo: l.solo })
+            v.spacer("gap", .Fill, fixed(1.0))
+            icon_button(mut v, "settings", "Reading settings", if shown { "Aa" } else { "" }, 44.0, 40.0, look.glyph, look, .ToggleSettings)
+            let ask = if !shown { "" } else if ask_w > 60.0 { "✦ Ask" } else { "✦" }
+            icon_button(mut v, "companion", "Companion", ask, ask_w, 40.0, look.glyph, look, .SetCompanion { open: !companion_open, solo: l.solo })
+        }
+    }
+}
+
+/// The page-turn controls, beside the text or in the footer corners on narrow windows. A
+/// direction that leads nowhere has no control.
+priv fn edges(mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, shown: bool, look: Look) {
+    let h: f32 = if l.corner_edges { l.footer_h - 34.0 } else { std.num.min(l.plane_h() - 24.0, 120.0) }
+    v.row("edges", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: if l.corner_edges { .End } else { .Center }
+        pad: ui.Insets { left: 4.0, top: HEADER_H, right: 4.0, bottom: if l.corner_edges { 4.0 } else { l.footer_h } }
+    }) { mut v =>
+        if prev_msg(turn) is .Some(msg) {
+            icon_button(mut v, "prev", "Previous page", if shown { "‹" } else { "" }, EDGE_W, h, look.glyph_edge, look, msg.clone())
+        }
+        v.spacer("gap", .Fill, fixed(1.0))
+        if next_msg(turn) is .Some(msg) {
+            icon_button(mut v, "next", "Next page", if shown { "›" } else { "" }, EDGE_W, h, look.glyph_edge, look, msg.clone())
+        }
+    }
+}
+
+/// The book-wide byte offset as a share of the book, `0` for an empty one.
+priv fn book_ratio(book: core.Book, pos: core.ReadingPos, total: u64) -> f32 {
+    if total == 0u64 { return 0.0 }
+    (book.offset_of(pos).to_f64() / total.to_f64()).to_f32()
+}
+
+/// The place `ratio` of the way through the book.
+priv fn pos_at_ratio(book: core.Book, ratio: f32, total: u64) -> core.ReadingPos {
+    let r = std.num.max(std.num.min(ratio, 1.0), 0.0).to_f64()
+    // Rounded up, so that half way does not read as 49 %.
+    book.locate(std.f64.ceil(total.to_f64() * r).to_u64())
+}
+
+/// A marker centered on `ratio` of a rail `w` points long, `top` points down.
+priv fn rail_mark(mut v: ui.View<Msg>, key: str, x: f32, top: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        v.spacer("down", fixed(1.0), fixed(top))
+        v.row("across", ui.Box { w: .Fill }) { mut v =>
+            v.spacer("lead", fixed(std.num.max(x, 0.0)), fixed(1.0))
+            body(mut v)
+        }
+    }
+}
+
+/// The whole-book rail: a circle for the place on screen or under the drag, and a copper
+/// diamond for the horizon, which only confirming moves.
+priv fn scrubber(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, shown: bool, look: Look) {
+    let w = std.num.max(l.center_w - RAIL_PAD * 2.0, 1.0)
+    let total = s.book.byte_len()
+    v.row("rail", ui.Box { w: .Fill, h: fixed(28.0), justify: .Center }) { mut v =>
+        v.stack("track", ui.Box { w: fixed(w), h: .Fill }) { mut v =>
+            if total == 0u64 {
+                v.describe(ui.DISABLED, "")
+                return
+            }
+            let here = s.scrub_preview ?? turn.start
+            let percent = s.book.percent_of(here)
+            v.button_box("hit", "Position in book", .Fill, .Fill, look.page_hit, .CancelScrub)
+            v.describe(0u8, "$percent%")
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                let to = pos_at_ratio(s.book, ev.ratio_x(), total)
+                match ev.kind {
+                    .Start => .Some(.PreviewScrub { to, start: true })
+                    .Move => .Some(.PreviewScrub { to, start: false })
+                    .End => .Some(.CommitScrub { to })
+                    .Cancel => .Some(.CancelScrub)
+                }
+            })
+            let step = std.num.max(total / 100u64, 1u64)
+            let at = s.book.offset_of(turn.start)
+            v.on_key(.Right, ui.Mods {}, .Nudge { to: s.book.locate(std.num.min(at + step, total)) })
+            v.on_key(.Left, ui.Mods {}, .Nudge { to: s.book.locate(if at > step { at - step } else { 0u64 }) })
+            v.on_key(.Home, ui.Mods {}, .Nudge { to: core.ReadingPos {} })
+            v.on_key(.End, ui.Mods {}, .Nudge { to: s.book.locate(total) })
+            v.on_key(.Escape, ui.Mods {}, if s.scrub_preview.is_some() { .CancelScrub } else { .DismissTop { sheet: false } })
+            if !shown && s.scrub_preview.is_none() { return }
+            let x = book_ratio(s.book, here, total) * w
+            rail_mark(mut v, "line", 0.0, 9.0) { mut v => v.rect("bar", ui.Box { w: fixed(w), h: fixed(3.0), style: look.rail }) }
+            chapter_ticks(s.book, mut v, w, total, look)
+            if x > 0.0 { rail_mark(mut v, "passed", 0.0, 9.0) { mut v => v.rect("bar", ui.Box { w: fixed(x), h: fixed(3.0), style: look.rail_fill }) } }
+            if has_horizon(s.horizon) {
+                let hx = book_ratio(s.book, s.horizon.confirmed, total) * w
+                rail_mark(mut v, "horizon", hx - 7.0, 14.0) { mut v => v.text_box("diamond", "◆", fixed(14.0), fixed(14.0), look.diamond) }
+            }
+            rail_mark(mut v, "place", std.num.min(std.num.max(x - 7.5, 0.0), w - 15.0), 3.0) { mut v => v.rect("knob", ui.Box { w: fixed(15.0), h: fixed(15.0), style: look.knob }) }
+        }
+    }
+}
+
+/// A tick where each chapter starts, skipping any that would crowd the one before.
+priv fn chapter_ticks(book: core.Book, mut v: ui.View<Msg>, w: f32, total: u64, look: Look) {
+    v.stack("ticks", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        let at: u64 = 0u64
+        let last: f32 = 0.0
+        for i in 0..book.chapters.len() {
+            let x = (at.to_f64() / total.to_f64()).to_f32() * w
+            at += book.chapters[i].byte_len() + 1u64
+            if i == 0u64 || x - last < 5.0 || x > w - 2.0 { continue }
+            last = x
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.spacer("down", fixed(1.0), fixed(7.0))
+                v.row("across", ui.Box { w: .Fill }) { mut v =>
+                    v.spacer("lead", fixed(x), fixed(1.0))
+                    v.rect("tick", ui.Box { w: fixed(2.0), h: fixed(7.0), style: look.tick })
+                }
+            }
+        }
+    }
+}
+
+/// "Ch. 3 · 2 / 9 · 37%", or the place under the drag while scrubbing.
+pub fn place_line(s: State, turn: PageTurn) -> str {
+    if turn.count == 0u32 { return "No chapters" }
+    if s.scrub_preview is .Some(to) {
+        let chapter_no = to.chapter.to_u64() + 1u64
+        let percent = s.book.percent_of(to)
+        return "Ch. $chapter_no · $percent%"
+    }
+    let chapter_no = turn.start.chapter.to_u64() + 1u64
+    let page_no = turn.index.to_u64() + 1u64
+    let percent = s.book.percent_of(turn.start)
+    "Ch. $chapter_no · $page_no / ${turn.count} · $percent%"
+}
+
+priv fn footer(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, shown: bool, look: Look) {
+    let side: f32 = if l.corner_edges { EDGE_W + 8.0 } else { RAIL_PAD }
+    v.col("footer", ui.Box { w: .Fill, h: fixed(l.footer_h) }) { mut v =>
+        scrubber(s, mut v, l, turn, shown, look)
+        v.row("bar", ui.Box { w: .Fill, h: fixed(l.footer_h - 28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(side, 0.0) }) { mut v =>
+            let small = l.center_w < 420.0
+            if shown && !s.back.is_empty() {
+                v.button_box("back", if small { "←" } else { "← Back" }, fixed(if small { 36.0 } else { 66.0 }), fixed(30.0), look.link, .JumpBack)
+            }
+            v.text_box("place", place_line(s, turn), .Fill, fixed(18.0), look.meta)
+            if shown {
+                let w: f32 = 104.0
+                if mark_msg(s, turn) is .Some(msg) {
+                    v.button_box("mark", "✓ Mark read", fixed(w), fixed(if l.compact { 40.0 } else { 32.0 }), look.confirm, msg.clone())
+                } else {
+                    off_button(mut v, "read", "✓ Read", w, if l.compact { 40.0 } else { 32.0 }, look)
+                }
+            }
+        }
+    }
+}
+
+priv fn reader(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: PageHit, title: [str], m: Metrics, um: UiMetrics, look: Look) {
+    let turn = hit.turn
+    v.stack("reader", ui.Box { w: fixed(l.center_w), h: .Fill }) { mut v =>
+        let here = v.scope_id()
+        let frame = here.child("frame")
+        // Hidden controls come back while the pointer is on any of them.
+        let shown = s.chrome_visible || v.hover_within(frame.child("header")) || v.hover_within(frame.child("footer")) || v.hover_within(here.child("edges"))
+        v.col("frame", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            header(s, mut v, l, shown, um, look)
+            plane(s, mut v, l, hit, title, m, look)
+            footer(s, mut v, l, turn, shown, look)
+        }
+        edges(mut v, l, turn, shown, look)
+        v.row("sides", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.decorative()
+            if l.nav is .Docked { v.rect("left", ui.Box { w: fixed(1.0), h: .Fill, style: look.rule }) }
+            v.spacer("gap", .Fill, fixed(1.0))
+            if l.companion is .Docked { v.rect("right", ui.Box { w: fixed(1.0), h: .Fill, style: look.rule }) }
+        }
+    }
+}
+
+// ---- Floating layers ----------------------------------------------------------------------------
+
+/// The actions for a selection, just above it, or below when there is no room.
+priv fn selection_pill(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: PageHit, um: UiMetrics, look: Look) {
+    let .Some(sel) = s.selection else { return }
+    let read = selection_is_read(s)
+    let mark = mark_msg(s, hit.turn)
+    let jumped = skipped_before(s, hit.turn.start)
+    let mark_label = if jumped { "Catch up…" } else { "Mark page read" }
+    let withheld = "◆ Past horizon (withheld)"
+    let narrow = l.center_w < 420.0
+    let text_w: f32 = if narrow { 100.0 } else { 160.0 }
+    let w: f32 = if read {
+        12.0 + 64.0 + 68.0 + 88.0 + 36.0 + 12.0
+    } else if mark.is_some() {
+        12.0 + 6.0 + text_w + 118.0 + 36.0 + 12.0
+    } else {
+        12.0 + 6.0 + text_w + 36.0 + 8.0
+    }
+    let h: f32 = 48.0
+    let top: Option<f32> = .None
+    let bottom: f32 = 0.0
+    for i in 0..hit.page.lines.len() {
+        let line = hit.page.lines[i]
+        if line.para != sel.para || line.end_byte <= sel.start || line.start_byte >= sel.end || hit.turn.start.chapter != sel.chapter { continue }
+        if top.is_none() { top = .Some(hit.tops[i]) }
+        bottom = hit.tops[i] + l.size.line_h
+    }
+    let floor = l.vh - l.footer_h - h - 4.0
+    let above = l.page_top() + (top ?? 0.0) - h - 8.0
+    let y = if top.is_some() && above >= 4.0 { above } else { std.num.min(l.page_top() + bottom + 8.0, floor) }
+    let x = l.center_x + (l.center_w - w) * 0.5
+    v.col("pill", ui.Box { w: .Fill, h: .Fill, style: look.layer }) { mut v =>
+        v.spacer("down", fixed(1.0), fixed(y))
+        v.row("place", ui.Box { w: .Fill }) { mut v =>
+            v.spacer("lead", fixed(x), fixed(1.0))
+            v.row("card", ui.Box { w: fixed(w), h: fixed(h), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: look.pill }) { mut v =>
+                if read {
+                    v.button_box("ask", "Ask ✦", fixed(64.0), fixed(36.0), look.primary, .AskSelection { composer: composer_id(l.vw < 900.0) })
+                    v.button_box("define", "Define", fixed(68.0), fixed(36.0), look.ghost, .Define)
+                    v.button_box("who", "Who is it?", fixed(88.0), fixed(36.0), look.ghost, .WhoIs)
+                } else {
+                    v.spacer("lead", fixed(2.0), fixed(1.0))
+                    v.text_box("withheld", if narrow { "◆ Withheld" } else { withheld }, fixed(text_w), fixed(18.0), look.copper)
+                    if mark is .Some(msg) {
+                        v.button_box("mark", mark_label, fixed(118.0), fixed(36.0), look.confirm, msg.clone())
+                    }
+                }
+                icon_button(mut v, "clear", "Clear selection", "×", 36.0, 36.0, look.glyph_quiet, look, .ClearSelection)
+            }
+        }
+    }
+}
+
+/// A message from the app, over the top of the page.
+priv fn notice(s: State, mut v: ui.View<Msg>, vw: f32, center_x: f32, center_w: f32, um: UiMetrics, look: Look) {
+    if s.status_notice.is_empty() { return }
+    let w = std.num.min(center_w - 24.0, 520.0)
+    let x = std.num.min(center_x + (center_w - w) * 0.5, vw - w)
+    v.col("notice", ui.Box { w: .Fill, h: .Fill, style: look.layer }) { mut v =>
+        v.spacer("down", fixed(1.0), fixed(HEADER_H + 8.0))
+        v.row("place", ui.Box { w: .Fill }) { mut v =>
+            v.spacer("lead", fixed(x), fixed(1.0))
+            v.row("card", ui.Box { w: fixed(w), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 8.0), style: look.pill }) { mut v =>
+                text_lines(mut v, "msg", s.status_notice, w - 28.0 - 84.0, 19.0, um.label, look.label)
+                v.spacer("gap", .Fill, fixed(1.0))
+                v.button_box("dismiss", "Dismiss", fixed(76.0), fixed(32.0), look.button, .DismissNotice)
+            }
+        }
+    }
+}
+
+/// Says what was just confirmed, and takes it back for as long as it shows.
+priv fn undo_toast(s: State, mut v: ui.View<Msg>, l: ReaderLayout, um: UiMetrics, look: Look) {
+    if s.undo.is_none() { return }
+    let place = place_label(s.horizon.confirmed)
+    let label = "Marked read to $place"
+    let text_w = um.label.width(label) * 1.04 + 8.0
+    let w = text_w + 24.0 + 12.0 + 68.0
+    let x = l.center_x + (l.center_w - w) * 0.5
+    v.col("toast", ui.Box { w: .Fill, h: .Fill, style: look.layer }) { mut v =>
+        v.spacer("down", fixed(1.0), fixed(l.vh - l.footer_h - 56.0))
+        v.row("place", ui.Box { w: .Fill }) { mut v =>
+            v.spacer("lead", fixed(x), fixed(1.0))
+            v.row("card", ui.Box { w: fixed(w), h: fixed(46.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: look.pill }) { mut v =>
+                v.text_box("label", label, fixed(text_w), fixed(18.0), look.label)
+                v.spacer("gap", .Fill, fixed(1.0))
+                v.button_box("undo", "Undo", fixed(64.0), fixed(34.0), look.link, .UndoConfirm)
+            }
+        }
+    }
+}
+
+/// Asks before confirming text that was jumped over.
+priv fn catch_up_dialog(s: State, mut v: ui.View<Msg>, l: ReaderLayout, um: UiMetrics, look: Look) {
+    let .Some(c) = s.catch_up else { return }
+    let w = std.num.min(l.vw - 32.0, 460.0)
+    let inner = w - 40.0
+    let from = place_label(c.from)
+    let to = place_label(c.end)
+    v.stack("catch_up", ui.Box { w: .Fill, h: .Fill, style: look.scrim }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CancelCatchUp)
+        v.col("center", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            v.row("middle", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                v.col("card", ui.Box { w: fixed(w), gap: 14.0, pad: ui.Insets.all(20.0), style: look.floating }) { mut v =>
+                    v.describe_dialog()
+                    v.text_box("title", "◆ Skipped pages", .Fill, fixed(20.0), look.heading)
+                    text_lines(mut v, "text", "You jumped ahead past unread pages. Marking this page read will also let the companion use everything from $from up to $to.", inner, 21.0, um.prose, look.prose)
+                    v.row("actions", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+                        v.button_box("go", "Go to horizon", fixed(112.0), fixed(38.0), look.button, .CatchUpGoToHorizon)
+                        v.button_box("cancel", "Cancel", fixed(72.0), fixed(38.0), look.button, .CancelCatchUp)
+                        v.button_box("mark_all", "Mark all as read", fixed(std.num.min(136.0, inner - 200.0)), fixed(38.0), look.danger, .ConfirmSkipped)
                     }
                 }
             }
         }
     }
+}
+
+// ---- Reading settings ---------------------------------------------------------------------------
+
+priv fn setting_label(mut v: ui.View<Msg>, key: str, text: str, look: Look) { v.text_box(key, text, .Fill, fixed(16.0), look.meta) }
+
+priv fn choice(mut v: ui.View<Msg>, key: str, label: str, w: f32, on: bool, look: Look, setting: Setting) {
+    v.button_box(key, label, fixed(w), fixed(34.0), if on { look.button_on } else { look.button }, .Set { setting })
+    if on { v.describe(ui.SELECTED, "") }
+}
+
+priv fn theme_swatch(mut v: ui.View<Msg>, theme: Theme, w: f32, on: bool, look: Look) {
+    let pal = theme.palette()
+    let card = v.style(ui.Style {
+        bg: .Some(rgb(pal.paper))
+        border: .Some(rgb(if on { look.pal.accent } else { look.pal.rule }))
+        border_w: if on { 2.0 } else { 1.0 }
+        radius: 10.0
+        squircle: true
+    })
+    let sample = v.style(ui.Style { color: .Some(rgb(pal.ink)), font: ui.Font.aligned(18.0, ui.FACE_USER, .Center), skip_text_measure: true })
+    let label = if on { "✓ ${theme.label()}" } else { theme.label() }
+    v.stack(theme.as_str(), ui.Box { w: fixed(w), h: fixed(64.0) }) { mut v =>
+        v.button_box("hit", theme.label(), .Fill, .Fill, look.hit, .Set { setting: .Theme { theme } })
+        if on { v.describe(ui.SELECTED, "") }
+        v.col("face", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
+            v.decorative()
+            v.row("card", ui.Box { w: .Fill, h: fixed(42.0), align: .Center, style: card }) { mut v =>
+                v.text_box("sample", "Aa", .Fill, fixed(24.0), sample)
+            }
+            v.text_box("name", label, .Fill, fixed(15.0), if on { look.name_on } else { look.meta_center })
+        }
+    }
+}
+
+priv fn size_row(s: State, mut v: ui.View<Msg>, inner: f32, look: Look) {
+    let pt = s.font_pt.to_u64()
+    let spec = ui.kit.SliderSpec { min: FONT_MIN, max: FONT_MAX, step: 1.0 }
+    let track_w = inner - 44.0 * 2.0 - 52.0 - 24.0
+    v.row("size", ui.Box { w: .Fill, h: fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
+        if s.font_pt <= FONT_MIN {
+            off_button(mut v, "smaller", "A−", 44.0, 34.0, look)
+        } else {
+            v.button_box("smaller", "A−", fixed(44.0), fixed(34.0), look.button, .Set { setting: .FontPt { pt: s.font_pt - 1.0 } })
+        }
+        v.stack("slider", ui.Box { w: fixed(track_w), h: fixed(34.0) }) { mut v =>
+            v.button_box("hit", "Text size", .Fill, .Fill, look.page_hit, .Set { setting: .FontPt { pt: s.font_pt } })
+            v.describe(0u8, "$pt pt")
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                if ev.kind is .Cancel { return .None }
+                let pt = ui.kit.slider_from_ratio(ev.ratio_x(), spec)
+                if pt == s.font_pt { .None } else { .Some(.Set { setting: .FontPt { pt } }) }
+            })
+            v.on_key(.Left, ui.Mods {}, .Set { setting: .FontPt { pt: s.font_pt - 1.0 } })
+            v.on_key(.Right, ui.Mods {}, .Set { setting: .FontPt { pt: s.font_pt + 1.0 } })
+            v.on_key(.Home, ui.Mods {}, .Set { setting: .FontPt { pt: FONT_MIN } })
+            v.on_key(.End, ui.Mods {}, .Set { setting: .FontPt { pt: FONT_MAX } })
+            let x = ui.kit.slider_ratio(s.font_pt, spec) * track_w
+            rail_mark(mut v, "line", 0.0, 15.5) { mut v => v.rect("bar", ui.Box { w: fixed(track_w), h: fixed(3.0), style: look.rail }) }
+            if x > 0.0 { rail_mark(mut v, "passed", 0.0, 15.5) { mut v => v.rect("bar", ui.Box { w: fixed(x), h: fixed(3.0), style: look.rail_fill }) } }
+            rail_mark(mut v, "knob", std.num.min(std.num.max(x - 8.0, 0.0), track_w - 16.0), 9.0) { mut v => v.rect("dot", ui.Box { w: fixed(16.0), h: fixed(16.0), style: look.knob }) }
+        }
+        if s.font_pt >= FONT_MAX {
+            off_button(mut v, "larger", "A+", 44.0, 34.0, look)
+        } else {
+            v.button_box("larger", "A+", fixed(44.0), fixed(34.0), look.button, .Set { setting: .FontPt { pt: s.font_pt + 1.0 } })
+        }
+        v.text_box("points", "$pt pt", fixed(48.0), fixed(18.0), look.label_center)
+    }
+}
+
+/// The "Aa" card. It floats over the page, which reflows live under it.
+priv fn settings_popover(s: State, mut v: ui.View<Msg>, l: ReaderLayout, look: Look) {
+    if !s.settings_open { return }
+    let w: f32 = if l.vw < 420.0 { l.vw - 24.0 } else { 340.0 }
+    let inner = w - 32.0
+    let third = (inner - 16.0) / 3.0
+    let quarter = (inner - 24.0) / 4.0
+    let full_h: f32 = if l.column_limited { 412.0 } else { 388.0 }
+    let h = std.num.min(full_h, l.vh - HEADER_H - 12.0)
+    let x = std.num.max(std.num.min(l.center_x + l.center_w - w - 8.0, l.vw - w - 12.0), 12.0)
+    v.stack("settings", ui.Box { w: .Fill, h: .Fill, style: look.backdrop }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .DismissTop { sheet: false })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: look.clear })
+        v.on_click(.CloseSettings)
+        v.decorative()
+        v.col("place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: HEADER_H, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("card", ui.Box { w: fixed(w), h: fixed(h), style: look.floating }) { mut v =>
+                v.describe_dialog()
+                v.row("head", ui.Box { w: .Fill, h: fixed(44.0), align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                    v.text_box("title", "Reading settings", .Fill, fixed(20.0), look.heading)
+                    icon_button(mut v, "close", "Close settings", "×", 36.0, 36.0, look.glyph, look, .CloseSettings)
+                }
+                v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.col("rows", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 14.0 } }) { mut v =>
+                        size_row(s, mut v, inner, look)
+                        setting_label(mut v, "theme_label", "Theme", look)
+                        v.row("theme", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            for t in THEMES { theme_swatch(mut v, t, quarter, t == s.theme, look) }
+                        }
+                        setting_label(mut v, "face_label", "Typeface", look)
+                        v.row("face", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            for f in FAMILIES { choice(mut v, f.as_str(), f.label(), third, f == s.font_family, look, .Family { family: f }) }
+                        }
+                        setting_label(mut v, "leading_label", "Line spacing", look)
+                        v.row("leading", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            for x in LEADINGS { choice(mut v, x.as_str(), x.label(), third, x == s.leading, look, .Leading { leading: x }) }
+                        }
+                        setting_label(mut v, "measure_label", "Column width", look)
+                        v.row("measure", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            for x in MEASURES { choice(mut v, x.as_str(), x.label(), third, x == s.measure, look, .Measure { measure: x }) }
+                        }
+                        if l.column_limited { setting_label(mut v, "limited", "This window is narrower than the column.", look) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- The app ------------------------------------------------------------------------------------
+
+/// The chapter title as drawn in its opener, on at most two lines.
+priv fn opener_title(s: State, mut v: ui.View<Msg>, l: ReaderLayout, chapter: u32) -> Vec<str> {
+    if chapter.to_u64() >= s.book.chapters.len() { return [] }
+    let m = Metrics.of(mut v, ui.Font.sized(l.title_pt, ui.FACE_USER))
+    wrap_capped(m, s.book.chapters[chapter.to_u64()].title, l.column, 2u64)
+}
+
+priv fn reader_screen(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
+    let l = ReaderLayout.of(s, vw, vh)
+    let look = Look.of(mut v, s.theme, s.font_family, s.font_pt, l.title_pt)
+    let um = UiMetrics.of(mut v)
+    let m = Metrics.of(mut v, ui.Font.sized(s.font_pt, s.font_family.face()))
+    let pos = clamp_pos(s.book, shown_pos(s))
+    let title = opener_title(s, mut v, l, pos.chapter)
+    l.grow_opener(title.len())
+
+    let cache = take_layout_cache(s.layout_cache)
+    if pos.chapter.to_u64() < s.book.chapters.len() {
+        cache.fill(s.book.id, s.book.chapters[pos.chapter.to_u64()], pos.chapter, l.size, m)
+    } else {
+        cache.fill(s.book.id, core.Chapter { title: "", paragraphs: [] }, 0u32, l.size, m)
+    }
+    let turn = page_turn(s.book, cache.pages.view_of(), pos)
+    let page = cache.pages[turn.index.to_u64()]
+    let hit = PageHit { page: page.clone(), tops: line_tops(page, l.size), turn }
+
+    let sheet = l.nav is .Sheet || l.companion is .Sheet
+    let dismissible = sheet || s.selection.is_some() || s.settings_open || !s.status_notice.is_empty()
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: look.paper }) { mut v =>
+        if dismissible { v.key(.Escape, ui.Mods {}, .DismissTop { sheet }) }
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if l.nav is .Docked { nav_panel(s, mut v, l, cache.pages.view_of(), hit.turn.index, NAV_W, um, look) }
+            reader(s, mut v, l, hit, title.view_of(), m, um, look)
+            if l.companion is .Docked { companion_panel(s, mut v, l, hit.turn, COMPANION_W, um, look) }
+        }
+        if l.nav is .Sheet {
+            v.stack("nav_sheet", ui.Box { w: .Fill, h: .Fill, style: look.sheet }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .DismissTop { sheet: true })
+                nav_panel(s, mut v, l, cache.pages.view_of(), hit.turn.index, vw, um, look)
+            }
+        }
+        if l.companion is .Sheet {
+            v.stack("companion_sheet", ui.Box { w: .Fill, h: .Fill, style: look.sheet }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .DismissTop { sheet: true })
+                companion_panel(s, mut v, l, hit.turn, vw, um, look)
+            }
+        }
+        if !sheet { selection_pill(s, mut v, l, hit, um, look) }
+        undo_toast(s, mut v, l, um, look)
+        notice(s, mut v, vw, l.center_x, l.center_w, um, look)
+        settings_popover(s, mut v, l, look)
+        catch_up_dialog(s, mut v, l, um, look)
+    }
+    put_layout_cache(s.layout_cache, move cache)
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let look = Look.of(mut v, s.font_pt)
     let vw = v.width()
-    if s.screen is .Library {
-        library_view(s, mut v, vw, look)
-        return
-    }
-    if s.screen is .Chapters {
-        chapters_view(s, mut v, vw, look)
-        return
-    }
-    let narrow = vw < NARROW
-    let panel_w = if narrow { vw } else { PANEL_W }
-    let pane = if s.panel_open && !narrow { vw - panel_w } else { vw }
-    let column = std.num.max(std.num.min(pane - 48.0, COLUMN_MAX), 120.0)
-    let body_font = ui.Font.sized(s.font_pt, ui.FACE_REGULAR)
-    let m = Metrics.of(mut v, body_font)
-    let ui_m = Metrics.of(mut v, ui.Font.sized(12.0, ui.FACE_SEMIBOLD))
-    let notice_h: f32 = if s.status_notice.is_empty() { 0.0 } else { 44.0 }
-    let sel_h: f32 = if s.selection is .Some(_) { 78.0 } else { 0.0 }
-    // Reserve space for top bar (~86px), page footer (~44px), and page vertical padding (40px).
-    let page_h = std.num.max(v.height() - 170.0 - notice_h - sel_h, s.font_pt * 4.8)
-    let at = s.horizon.confirmed
-    let has_horizon = (at != core.ReadingPos {}) && at.chapter == s.chapter
-    let empty_ch = core.Chapter { title: "", paragraphs: [] }
-    let cp = if s.chapter.to_u64() < s.book.chapters.len() {
-        paginate_chapter(s.book.chapters[s.chapter.to_u64()], column * 0.97, page_h, s.font_pt * 1.6, 86.0, has_horizon, at.para, m)
-    } else {
-        paginate_chapter(empty_ch, column * 0.97, page_h, s.font_pt * 1.6, 86.0, has_horizon, at.para, m)
-    }
-    let nav = compute_page_nav(s, cp.pages.view_of())
-
-    v.col("root", ui.Box { w: .Fill, h: .Fill, style: look.page }) { mut v =>
-        top_bar(s, mut v, nav, look)
-        if !s.status_notice.is_empty() {
-            notice_bar(s, mut v, vw, look)
-        }
-        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            if !(narrow && s.panel_open) {
-                reader_view(s, mut v, column, cp, nav, m, ui_m, look)
-            }
-            if s.panel_open { side_panel(s, mut v, panel_w, look) }
-        }
+    let vh = v.height()
+    match s.screen {
+        .Library => library_view(s, mut v, vw, vh)
+        .Reader => reader_screen(s, mut v, vw, vh)
     }
 }
