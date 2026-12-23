@@ -4,6 +4,10 @@ pub struct CliArgs {
     db_path: Option<str> = Option.None
     open_paths: Vec<str> = []
     show_help: bool = false
+    show_version: bool = false
+    no_update_check: bool = false
+    check_update: bool = false
+    apply_update: bool = false
 }
 
 pub enum CliError {
@@ -18,8 +22,9 @@ pub fn CliError.message(e: CliError) -> str {
     }
 }
 
-/// Parses command-line arguments (`--db <path>`, `--db=<path>`, `-h`/`--help`,
-/// and positional `.txt`/`.epub` file paths).
+/// Parses command-line arguments (`--db <path>`, `--db=<path>`, `--check-update`,
+/// `--update`, `--no-update-check`, `-V`/`--version`, `-h`/`--help`,
+/// and positional `.txt`/`.md`/`.epub` file paths).
 pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
     let out = CliArgs {}
     let positional_only = false
@@ -38,6 +43,26 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
         }
         if arg == "-h" || arg == "--help" {
             out.show_help = true
+            i += 1
+            continue
+        }
+        if arg == "-V" || arg == "--version" {
+            out.show_version = true
+            i += 1
+            continue
+        }
+        if arg == "--no-update-check" {
+            out.no_update_check = true
+            i += 1
+            continue
+        }
+        if arg == "--check-update" {
+            out.check_update = true
+            i += 1
+            continue
+        }
+        if arg == "--update" {
+            out.apply_update = true
             i += 1
             continue
         }
@@ -64,11 +89,13 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
 }
 
 pub fn usage_text() -> str {
-    "Usage: read-read-desktop [--db <path>] [book.epub | book.txt ...]\n\nOptions:\n  --db <path>   Path to local SQLite library database\n  -h, --help    Show this help message\n"
+    "Usage: read-read [options] [book.epub | book.txt | book.md ...]\n\nOptions:\n  --db <path>          Path to local SQLite library database\n  --check-update       Check GitHub Releases for a newer version and exit\n  --update             Download, verify, and install the latest macOS update\n  --no-update-check    Disable automatic startup update check\n  -V, --version        Show version information\n  -h, --help           Show this help message\n"
 }
 
-/// Resolves the default local SQLite path from XDG_DATA_HOME / HOME.
-pub fn default_db_path() -> str needs { std.sys.Env } {
+/// Resolves the default local SQLite path.
+/// Honors `XDG_DATA_HOME` first; on macOS prefers `~/Library/Application Support/read-read`
+/// unless an existing `~/.local/share/read-read/read-read.db` is already present.
+pub fn default_db_path() -> str needs { std.sys.Env, std.sys.Fs } {
     if std.os.env_bytes("XDG_DATA_HOME") is .Some(b) {
         if (try b.to_str()) is .Ok(xdg) {
             let trimmed = xdg.trim()
@@ -81,7 +108,14 @@ pub fn default_db_path() -> str needs { std.sys.Env } {
         if (try b.to_str()) is .Ok(home) {
             let trimmed = home.trim()
             if !trimmed.is_empty() {
-                return "$trimmed/.local/share/read-read/read-read.db"
+                let xdg_default = "$trimmed/.local/share/read-read/read-read.db"
+                if std.os.macos() {
+                    if (try std.sys.Fs.exists(xdg_default)) is .Ok(true) {
+                        return xdg_default
+                    }
+                    return "$trimmed/Library/Application Support/read-read/read-read.db"
+                }
+                return xdg_default
             }
         }
     }
@@ -1126,8 +1160,63 @@ priv fn window_spec(s: app_ui.State) -> ui.app.WindowSpec {
     spec
 }
 
+priv fn write_cli_out(text: str) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(text)) is .Err(_) { 1u8 } else { 0u8 }
+}
+
+priv fn run_cli_check_update() -> u8
+    needs { std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let target = current_platform_target() ?? "macos-arm64"
+    match check_for_updates(DEFAULT_MANIFEST_URL, APP_VERSION, target, .None) {
+        .Ok(.UpToDate { current, latest }) => {
+            write_cli_out("read-read v$current is up to date (latest: v$latest).\n")
+        }
+        .Ok(.Available { manifest }) => {
+            write_cli_out("Update available: v${manifest.version} (current: v$APP_VERSION)\nDownload: ${manifest.asset.url}\nRelease notes: ${manifest.release_notes_url}\n")
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message()}")
+            1u8
+        }
+    }
+}
+
+priv fn run_cli_apply_update(db_path: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let .Some(target) = current_platform_target() else {
+        std.sys.Stdio.eprintln("error: automatic in-place updates are only supported on macOS")
+        return 1u8
+    }
+    let .Some(bundle_path) = running_app_bundle() else {
+        std.sys.Stdio.eprintln("error: --update must be run from an installed macOS read-read.app bundle")
+        return 1u8
+    }
+    match check_for_updates(DEFAULT_MANIFEST_URL, APP_VERSION, target, .None) {
+        .Ok(.UpToDate { current, latest }) => {
+            write_cli_out("read-read v$current is already up to date (latest: v$latest).\n")
+        }
+        .Ok(.Available { manifest }) => {
+            let ver = manifest.version.clone()
+            let _ = write_cli_out("Downloading and verifying read-read v$ver...\n")
+            match download_and_install_update(manifest, bundle_path, db_path, .None) {
+                .Ok(installed) => {
+                    write_cli_out("Updated $installed to v$ver.\n")
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: ${err.message()}")
+                    1u8
+                }
+            }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message()}")
+            1u8
+        }
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let raw_args = std.os.args()
         let cli = try {
             parse_cli_args(raw_args.view_of())?
@@ -1145,8 +1234,25 @@ pub fn main() -> u8 {
             }
             return 0u8
         }
+        if cli.show_version {
+            if (try std.sys.Stdio.write_out("read-read $APP_VERSION\n")) is .Err(_) {
+                return 1u8
+            }
+            return 0u8
+        }
+        if cli.check_update {
+            return run_cli_check_update()
+        }
 
-        let db_path = cli.db_path ?? default_db_path()
+        let custom_db_abs: Option<str> = match cli.db_path.clone() {
+            .Some(raw) => .Some(resolve_book_path(raw))
+            .None => .None
+        }
+        let db_path = custom_db_abs.clone() ?? default_db_path()
+        if cli.apply_update {
+            return run_cli_apply_update(db_path)
+        }
+
         if (try ensure_parent_dir(db_path)) is .Err(_) {
             std.sys.Stdio.eprintln("error: could not create database directory for $db_path")
             return 1u8
@@ -1160,58 +1266,230 @@ pub fn main() -> u8 {
                 return 1u8
             }
         }
-        defer storage.Store.close(move store)
 
         let session = HostSession.new()
         let state = session.hydrate(mut store, cli.open_paths.view_of())
-        defer state.drop_cache()
-
-        let r = ui.app.Runner.open<u8, app_ui.Msg>()
-        defer r.close()
-        use_serif(mut r, "Georgia")
+        let stamp_path_opt = default_updater_state_path()
+        let relaunch_bundle: Option<str> = .None
         let open_failed = false
-        let serif_checked = false
-        // Reading keys work from the start, and again after a book opens from the library.
-        let focus_reader = true
-        while r.next(
-            mut state,
-            |s: app_ui.State, mut sh: ui.app.Shell<u8, app_ui.Msg>| {
-                sh.window_with(0u8, window_title(s), window_spec(s))
-            },
-            |_id: u8, s: app_ui.State, mut v: ui.View<app_ui.Msg>| {
-                app_ui.draw(s, mut v)
-            },
-            app_ui.on,
-        ) {
-            if r.has_open_error(0u8) || r.open_error_count() > 0u64 {
-                open_failed = true
-                break
+
+        let cancel_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel_src)
+
+        scope {
+            let req_ch = std.sync.Channel.unbounded<UpdateRequest>()
+            let res_ch = std.sync.Channel.unbounded<UpdateEvent>()
+            let cancel_tok = cancel_src.token()
+
+            // Single background worker executes all update checks and downloads
+            // without blocking window launch or UI frames.
+            let worker = fork {
+                while (try req_ch.recv()) is .Ok(req) {
+                    match move req {
+                        .Check { manual, target } => {
+                            let res = check_for_updates(DEFAULT_MANIFEST_URL, APP_VERSION, target, .Some(cancel_tok))
+                            let _ = res_ch.try_send(.CheckDone { manual, outcome: res })
+                        }
+                        .Install { manifest, bundle_path, db_path: active_db } => {
+                            let ver = manifest.version.clone()
+                            let res = download_and_install_update(manifest, bundle_path, active_db, .Some(cancel_tok))
+                            let _ = res_ch.try_send(.InstallDone { version: ver, outcome: res })
+                        }
+                    }
+                }
             }
-            if !serif_checked {
-                serif_checked = true
-                use_installed_serif(mut r)
+
+            let available_manifest: Option<ReleaseManifest> = .None
+            let update_in_flight = false
+            let promote_check_to_manual = false
+
+            // Non-blocking startup update check (macOS only, rate-limited, opt-out honored).
+            if !cli.no_update_check && !auto_update_disabled_by_env() {
+                if current_platform_target() is .Some(target) {
+                    let now_ns = std.time.wall_ns()
+                    let allow_check = match stamp_path_opt {
+                        .Some(sp) => should_run_auto_check(sp, now_ns, AUTO_UPDATE_INTERVAL_NS)
+                        .None => true
+                    }
+                    if allow_check {
+                        if stamp_path_opt is .Some(sp) {
+                            let _recorded = record_auto_check(sp, db_path, now_ns)
+                        }
+                        if req_ch.try_send(.Check { manual: false, target }).is_ok() {
+                            update_in_flight = true
+                        }
+                    }
+                }
             }
-            let reading = state.screen is .Reader
-            if focus_reader && reading {
-                focus_reader = false
-                if !r.send(mut state, 0u8, .FocusReader, app_ui.on) { focus_reader = true }
+
+            let r = ui.app.Runner.open<u8, app_ui.Msg>()
+            defer r.close()
+            use_serif(mut r, "Georgia")
+            let serif_checked = false
+            // Reading keys work from the start, and again after a book opens from the library.
+            let focus_reader = true
+            while r.next(
+                mut state,
+                |s: app_ui.State, mut sh: ui.app.Shell<u8, app_ui.Msg>| {
+                    sh.window_with(0u8, window_title(s), window_spec(s))
+                    if update_in_flight {
+                        sh.every("update_poll", std.time.millis(200i64), .UpdatePoll)
+                    }
+                },
+                |_id: u8, s: app_ui.State, mut v: ui.View<app_ui.Msg>| {
+                    app_ui.draw(s, mut v)
+                },
+                app_ui.on,
+            ) {
+                if r.has_open_error(0u8) || r.open_error_count() > 0u64 {
+                    open_failed = true
+                    break
+                }
+                if !serif_checked {
+                    serif_checked = true
+                    use_installed_serif(mut r)
+                    // Window opened cleanly after DB hydration: safe to remove previous-version backup.
+                    let _cleaned_prev = cleanup_previous_bundle(db_path)
+                }
+
+                let ui_changed = false
+                // Deliver completed background update checks or installs without blocking UI.
+                while res_ch.try_recv() is .Ok(ev) {
+                    update_in_flight = false
+                    match move ev {
+                        .CheckDone { manual, outcome } => {
+                            let show_feedback = manual || promote_check_to_manual
+                            promote_check_to_manual = false
+                            match move outcome {
+                                .Ok(.Available { manifest }) => {
+                                    let ver = manifest.version.clone()
+                                    let notes = manifest.release_notes_url.clone()
+                                    available_manifest = .Some(manifest)
+                                    state.set_update_status(.Available { version: ver, notes_url: notes })
+                                }
+                                .Ok(.UpToDate { current, .. }) => {
+                                    available_manifest = .None
+                                    state.set_update_status(.Idle)
+                                    if show_feedback { state.set_notice("read-read v$current is up to date.") }
+                                }
+                                .Err(err) => {
+                                    state.set_update_status(.Idle)
+                                    if show_feedback { state.set_notice("Update check failed: ${err.message()}") }
+                                }
+                            }
+                        }
+                        .InstallDone { version, outcome } => {
+                            match move outcome {
+                                .Ok(bundle_path) => {
+                                    relaunch_bundle = .Some(bundle_path)
+                                    state.set_update_status(.Idle)
+                                    r.request_quit()
+                                }
+                                .Err(err) => {
+                                    if available_manifest is .Some(m) {
+                                        state.set_update_status(.Available { version: m.version.clone(), notes_url: m.release_notes_url.clone() })
+                                    } else {
+                                        state.set_update_status(.Idle)
+                                    }
+                                    state.set_notice("Could not install v$version: ${err.message()}")
+                                }
+                            }
+                        }
+                    }
+                    ui_changed = true
+                }
+
+                // Manual "Check for updates" trigger from UI.
+                if state.pending_check_update {
+                    state.pending_check_update = false
+                    if update_in_flight {
+                        // Promote an already-running silent startup check so the user sees feedback.
+                        promote_check_to_manual = true
+                    } else {
+                        let target = current_platform_target() ?? "macos-arm64"
+                        if req_ch.try_send(.Check { manual: true, target }).is_ok() {
+                            update_in_flight = true
+                        } else {
+                            state.set_update_status(.Idle)
+                        }
+                    }
+                    ui_changed = true
+                }
+
+                // One-click "Update to vX.Y.Z" trigger from UI.
+                if state.pending_install_update {
+                    state.pending_install_update = false
+                    if !update_in_flight {
+                        if available_manifest is .Some(manifest) {
+                            let ver = manifest.version.clone()
+                            let notes = manifest.release_notes_url.clone()
+                            match running_app_bundle() {
+                                .Some(bundle_path) => {
+                                    if std.os.macos() {
+                                        if req_ch.try_send(.Install { manifest: manifest.clone(), bundle_path, db_path: db_path.clone() }).is_ok() {
+                                            update_in_flight = true
+                                        } else {
+                                            state.set_update_status(.Available { version: ver, notes_url: notes })
+                                        }
+                                    } else {
+                                        state.set_update_status(.Available { version: ver.clone(), notes_url: notes.clone() })
+                                        state.set_notice("In-place updates require macOS read-read.app. Download v$ver at $notes")
+                                    }
+                                }
+                                .None => {
+                                    state.set_update_status(.Available { version: ver.clone(), notes_url: notes.clone() })
+                                    state.set_notice("In-place updates require running from read-read.app. Download v$ver at $notes")
+                                }
+                            }
+                        } else {
+                            state.set_update_status(.Idle)
+                        }
+                    }
+                    ui_changed = true
+                }
+
+                let reading = state.screen is .Reader
+                if focus_reader && reading {
+                    focus_reader = false
+                    if !r.send(mut state, 0u8, .FocusReader, app_ui.on) { focus_reader = true }
+                }
+                if session.step_effects(mut store, mut state) {
+                    focus_reader = focus_reader || (!reading && state.screen is .Reader)
+                    ui_changed = true
+                }
+                if ui_changed {
+                    r.invalidate_all()
+                    r.wake_now()
+                }
             }
-            if session.step_effects(mut store, mut state) {
-                focus_reader = focus_reader || (!reading && state.screen is .Reader)
-                r.invalidate_all()
-                r.wake_now()
-            }
+
+            // Stop background worker cleanly before leaving scope.
+            cancel_src.cancel()
+            req_ch.close()
+            worker.join_ok()
+            std.sync.Channel.release(move req_ch)
+            std.sync.Channel.release(move res_ch)
         }
 
-        if open_failed || r.has_open_error(0u8) || r.open_error_count() > 0u64 {
+        state.drop_cache()
+
+        if open_failed {
+            storage.Store.close(move store)
             std.sys.Stdio.eprintln("error: could not open desktop window")
             return 2u8
         }
 
         let final_flush = session.flush_dirty(mut store, mut state)
+        storage.Store.close(move store)
         if final_flush.had_error {
             std.sys.Stdio.eprintln("error: ${state.status_notice}")
             return 1u8
+        }
+
+        if relaunch_bundle is .Some(bundle_path) {
+            if spawn_macos_relaunch(bundle_path, custom_db_abs, cli.no_update_check) is .Err(err) {
+                std.sys.Stdio.eprintln("warning: ${err.message()}")
+            }
         }
         0u8
     }

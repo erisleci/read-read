@@ -640,6 +640,27 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.desktop_mode { s.pending_delete_book_id = .Some(id) } else { s.forget_book(id) }
         }
         .DismissNotice => s.status_notice = ""
+        .RequestCheckUpdate => {
+            if s.desktop_mode && !(s.update_status is .Checking) && !(s.update_status is .Installing { .. }) {
+                s.pending_check_update = true
+                s.update_dismissed_version = ""
+                s.update_status = .Checking
+            }
+        }
+        .RequestInstallUpdate => {
+            if s.desktop_mode {
+                if s.update_status is .Available { version, .. } {
+                    s.pending_install_update = true
+                    s.update_status = .Installing { version: version.clone() }
+                }
+            }
+        }
+        .DismissUpdate => {
+            if s.update_status is .Available { version, .. } {
+                s.update_dismissed_version = version.clone()
+            }
+        }
+        .UpdatePoll => ()
 
         .Page { event } => on_page(mut s, event, mut cmds)
         .ToggleChrome => s.chrome_visible = !s.chrome_visible

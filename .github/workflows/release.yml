@@ -1,0 +1,281 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (defaults to core.version())"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as a prerelease"
+        type: boolean
+        required: false
+        default: false
+      publish_release:
+        description: "Create a GitHub Release with packaged assets"
+        type: boolean
+        required: false
+        default: true
+      overwrite_existing:
+        description: "Allow replacing assets on an existing release for the same commit"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_MACOS_ARM64_SHA256: "7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128"
+
+jobs:
+  build:
+    name: Build & package macOS (Apple Silicon arm64)
+    runs-on: macos-15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+      overwrite: ${{ steps.meta.outputs.overwrite }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve and validate release version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_OVERWRITE: ${{ inputs.overwrite_existing }}
+        run: |
+          set -euo pipefail
+          CORE_VERSION="$(python3 -c '
+          import re, pathlib
+          m = re.search(r"pub fn version\(\) -> str\s*\{\s*\"([^\"]+)\"\s*\}", pathlib.Path("core/src/core.blood").read_text())
+          assert m, "could not parse core.version()"
+          print(m.group(1))
+          ')"
+          DESKTOP_VERSION="$(python3 -c '
+          import re, pathlib
+          m = re.search(r"pub const APP_VERSION: str = \"([^\"]+)\"", pathlib.Path("desktop/src/updater.blood").read_text())
+          assert m, "could not parse desktop.APP_VERSION"
+          print(m.group(1))
+          ')"
+          if [ "$CORE_VERSION" != "$DESKTOP_VERSION" ]; then
+            echo "error: core.version() ($CORE_VERSION) != desktop.APP_VERSION ($DESKTOP_VERSION)" >&2
+            exit 1
+          fi
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            PUBLISH="true"
+            OVERWRITE="false"
+            if [[ "$VERSION" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          else
+            RAW_VER="${INPUT_VERSION:-$CORE_VERSION}"
+            VERSION="${RAW_VER#v}"
+            TAG="v${VERSION}"
+            PRERELEASE="${INPUT_PRERELEASE:-false}"
+            PUBLISH="${INPUT_PUBLISH:-true}"
+            OVERWRITE="${INPUT_OVERWRITE:-false}"
+          fi
+
+          if [ "$VERSION" != "$CORE_VERSION" ]; then
+            echo "error: release version ($VERSION) does not match source version ($CORE_VERSION)" >&2
+            exit 1
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "overwrite=${OVERWRITE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: version=${VERSION} tag=${TAG} prerelease=${PRERELEASE} publish=${PUBLISH} overwrite=${OVERWRITE}"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Ensure wasm-ld (lld) is available for Wasm preview verification
+        run: |
+          set -euo pipefail
+          WASM_LD="$(command -v wasm-ld || true)"
+          if [ -z "$WASM_LD" ]; then
+            for cand in /opt/homebrew/opt/lld/bin/wasm-ld /opt/homebrew/opt/llvm/bin/wasm-ld /opt/homebrew/opt/llvm@*/bin/wasm-ld; do
+              if [ -x "$cand" ]; then
+                WASM_LD="$cand"
+                break
+              fi
+            done
+          fi
+          if [ -z "$WASM_LD" ]; then
+            brew install lld
+            WASM_LD="$(brew --prefix lld)/bin/wasm-ld"
+          fi
+          echo "$(dirname "$WASM_LD")" >> "$GITHUB_PATH"
+          echo "BLOOD_WASM_LD=${WASM_LD}" >> "$GITHUB_ENV"
+          "$WASM_LD" --version
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains/v0.0.19
+          key: blood-v${{ env.BLOOD_VERSION }}-macos-arm64-${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (macOS arm64)
+        run: |
+          set -euo pipefail
+          TOOLCHAIN_DIR="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          if [ ! -x "$TOOLCHAIN_DIR/blood" ]; then
+            TARBALL="/tmp/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+            curl -fsSL --retry 3 \
+              "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" \
+              -o "$TARBALL"
+            echo "${BLOOD_MACOS_ARM64_SHA256}  ${TARBALL}" | shasum -a 256 -c -
+            mkdir -p "$TOOLCHAIN_DIR"
+            tar -xzf "$TARBALL" -C "$TOOLCHAIN_DIR"
+            rm -f "$TARBALL"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Verify workspace on macOS
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint core storage app_ui desktop ui_preview sync_srv
+          blood test
+          ./ui_preview/bin/blood-ui-preview build ./app_ui --out /tmp/read-read-preview
+          node ui_preview/tests/host_test.mjs /tmp/read-read-preview
+
+      - name: Build native macOS arm64 desktop binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          blood build desktop --release -o dist/read-read
+          file dist/read-read
+          ./dist/read-read --version
+
+      - name: Package macOS .app bundle, .zip, .dmg, SHA256SUMS.txt, and latest.json
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          bash scripts/package-macos.sh dist/read-read "${RELEASE_VERSION}" dist "${RELEASE_REPO}"
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+          cat dist/latest.json
+
+      - name: Upload workflow release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: read-read-v${{ steps.meta.outputs.version }}-macos-arm64
+          path: |
+            dist/read-read-v${{ steps.meta.outputs.version }}-macos-arm64.dmg
+            dist/read-read-v${{ steps.meta.outputs.version }}-macos-arm64.zip
+            dist/SHA256SUMS.txt
+            dist/latest.json
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-publish-${{ needs.build.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: read-read-v${{ needs.build.outputs.version }}-macos-arm64
+          path: release-assets
+
+      - name: Verify artifact checksums before publishing
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          OVERWRITE: ${{ needs.build.outputs.overwrite }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "release-assets/read-read-v${VERSION}-macos-arm64.dmg"
+            "release-assets/read-read-v${VERSION}-macos-arm64.zip"
+            "release-assets/SHA256SUMS.txt"
+            "release-assets/latest.json"
+          )
+
+          # Verify tag commit strictly: only 404 (tag does not exist yet) is allowed;
+          # API/network errors must fail rather than silently skipping verification.
+          TAG_TMP="$(mktemp)"
+          TAG_ERR="$(mktemp)"
+          trap 'rm -f "$TAG_TMP" "$TAG_ERR"' EXIT
+          if gh api "repos/${REPO}/git/ref/tags/${TAG}" >"$TAG_TMP" 2>"$TAG_ERR"; then
+            EXISTING_TAG_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["object"]["sha"])' "$TAG_TMP")"
+            TAG_TYPE="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["object"]["type"])' "$TAG_TMP")"
+            if [ "$TAG_TYPE" = "tag" ]; then
+              EXISTING_TAG_SHA="$(gh api "repos/${REPO}/git/tags/${EXISTING_TAG_SHA}" --jq '.object.sha')"
+            fi
+            if [ "$EXISTING_TAG_SHA" != "$TARGET_SHA" ]; then
+              echo "error: tag ${TAG} already points to ${EXISTING_TAG_SHA}, not ${TARGET_SHA}; refusing to publish" >&2
+              exit 1
+            fi
+          elif grep -q "HTTP 404" "$TAG_ERR"; then
+            echo "Tag ${TAG} does not exist yet; will create on ${TARGET_SHA}."
+          else
+            echo "error: failed to verify existing tag ${TAG}:" >&2
+            cat "$TAG_ERR" >&2
+            exit 1
+          fi
+
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            if [ "${OVERWRITE}" != "true" ]; then
+              echo "error: release ${TAG} already exists (pass overwrite_existing=true on workflow_dispatch to replace assets for the same commit)" >&2
+              exit 1
+            fi
+            gh release upload "${TAG}" --repo "${REPO}" "${ASSETS[@]}" --clobber
+            if [ "${PRERELEASE}" = "true" ]; then
+              gh release edit "${TAG}" --repo "${REPO}" --prerelease
+            else
+              gh release edit "${TAG}" --repo "${REPO}" --prerelease=false
+            fi
+          else
+            FLAGS=(--repo "${REPO}" --title "read-read ${TAG}" --target "${TARGET_SHA}" --generate-notes)
+            if [ "${PRERELEASE}" = "true" ]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" "${ASSETS[@]}" "${FLAGS[@]}"
+          fi

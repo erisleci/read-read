@@ -77,6 +77,14 @@ pub enum Setting {
 }
 
 @derive(Eq)
+pub enum UpdateStatus {
+    Idle
+    Checking
+    Available { version: str, notes_url: str }
+    Installing { version: str }
+}
+
+@derive(Eq)
 pub enum Msg {
     // Moving through the book. None of these touch the horizon.
     TurnNext { from_start: core.ReadingPos, from_end: core.ReadingPos, to: core.ReadingPos }
@@ -151,6 +159,12 @@ pub enum Msg {
     CancelRemoveBook
     RemoveBook { id: str }
     DismissNotice
+
+    // Desktop auto-update requests (pure UI messages; networking lives in desktop/).
+    RequestCheckUpdate
+    RequestInstallUpdate
+    DismissUpdate
+    UpdatePoll
 }
 
 pub struct Exchange {
@@ -303,6 +317,10 @@ pub struct State {
     desktop_mode: bool = false
     pending_open_picker: bool = false
     pending_load_book_id: Option<str> = Option.None
+    update_status: UpdateStatus = .Idle
+    update_dismissed_version: str = ""
+    pending_check_update: bool = false
+    pending_install_update: bool = false
     /// A book has just opened and nothing has given its page the keyboard yet.
     focus_pending: bool = true
     dirty_seq: u64 = 0u64
@@ -628,6 +646,20 @@ priv fn open_library_entry(mut s: State, index: u64) {
 
 pub fn State.set_notice(mut s: State, move notice: str) {
     s.status_notice = notice
+}
+
+pub fn State.set_update_status(mut s: State, move status: UpdateStatus) {
+    s.update_status = status
+}
+
+/// Whether the floating desktop update banner should be shown.
+pub fn State.update_banner_visible(s: State) -> bool {
+    if !s.desktop_mode { return false }
+    match s.update_status {
+        .Available { version, .. } => !version.is_empty() && version != s.update_dismissed_version
+        .Installing { version } => !version.is_empty()
+        .Idle | .Checking => false
+    }
 }
 
 /// Imports raw `.txt`, `.md`, or DRM-free `.epub` bytes directly into the

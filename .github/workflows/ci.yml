@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_LINUX_X86_64_SHA256: "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
+
+jobs:
+  verify:
+    name: Check, lint, test & Wasm preview
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Ensure wasm-ld (lld) is installed
+        run: |
+          set -euo pipefail
+          if ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y lld
+          fi
+          wasm-ld --version
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains/v0.0.19
+          key: blood-v${{ env.BLOOD_VERSION }}-linux-x86_64-${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          TOOLCHAIN_DIR="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          if [ ! -x "$TOOLCHAIN_DIR/blood" ]; then
+            TARBALL="/tmp/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            curl -fsSL --retry 3 \
+              "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+              -o "$TARBALL"
+            echo "${BLOOD_LINUX_X86_64_SHA256}  ${TARBALL}" | sha256sum -c -
+            mkdir -p "$TOOLCHAIN_DIR"
+            tar -xzf "$TARBALL" -C "$TOOLCHAIN_DIR"
+            rm -f "$TARBALL"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Typecheck workspace
+        run: blood check
+
+      - name: Lint all workspace packages
+        run: blood lint core storage app_ui desktop ui_preview sync_srv
+
+      - name: Run Blood unit tests
+        run: blood test
+
+      - name: Build Wasm preview and assert 0 Wasm imports
+        run: |
+          set -euo pipefail
+          ./ui_preview/bin/blood-ui-preview build ./app_ui --out /tmp/read-read-preview
+          node ui_preview/tests/host_test.mjs /tmp/read-read-preview
+
+      - name: Build desktop release binary and smoke-test CLI
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          blood build desktop --release -o dist/read-read
+          ./dist/read-read --version
+          ./dist/read-read --help

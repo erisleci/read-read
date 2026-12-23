@@ -1,0 +1,432 @@
+namespace desktop.tests
+
+priv fn updater_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let t = std.time.wall_ns()
+    let dir = "/tmp/read_read_updater_${prefix}_$t"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn make_plist(version: str, bundle_id: str, exe_name: str) -> str {
+    let short_ver = match desktop.short_version_of(version) {
+        .Ok(s) => s
+        .Err(_) => version.clone()
+    }
+    """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>$bundle_id</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$short_ver</string>
+    <key>CFBundleVersion</key>
+    <string>$short_ver</string>
+    <key>ReadReadVersion</key>
+    <string>$version</string>
+    <key>CFBundleExecutable</key>
+    <string>$exe_name</string>
+</dict>
+</plist>
+"""
+}
+
+priv fn write_fake_bundle_with_plist(root: str, plist: str, exe_bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.make_dir_all("$root/Contents/MacOS")
+    let _ = try std.sys.Fs.make_dir_all("$root/Contents/Resources")
+    let _ = try std.sys.Fs.write("$root/Contents/Info.plist", std.bytes.of_str(plist))
+    let exe_path = "$root/Contents/MacOS/read-read"
+    let _ = try std.sys.Fs.write(exe_path, exe_bytes)
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, "755")
+    std.sys.arg(mut cmd, exe_path)
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+priv fn write_fake_bundle(root: str, version: str, bundle_id: str, exe_content: str) needs { std.sys.Fs, std.sys.Process } {
+    let plist = make_plist(version, bundle_id, "read-read")
+    write_fake_bundle_with_plist(root, plist, std.bytes.of_str(exe_content))
+}
+
+priv fn fake_macho_bytes(tag: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xcfu8)
+    out.push_byte(0xfau8)
+    out.push_byte(0xedu8)
+    out.push_byte(0xfeu8)
+    out.push_str(tag)
+    out.into_vec()
+}
+
+test "desktop APP_VERSION matches core.version() and parses as valid semver" {
+    assert desktop.APP_VERSION == core.version()
+    assert desktop.parse_semver(desktop.APP_VERSION).is_ok()
+    assert desktop.short_version_of("1.2.3-rc.1+build.9") == .Ok("1.2.3")
+}
+
+test "parse_cli_args handles update and version flags" {
+    let a = try desktop.parse_cli_args(["--version"])
+    assert a.is_ok()
+    if a is .Ok(cli) { assert cli.show_version && !cli.show_help }
+
+    let b = try desktop.parse_cli_args(["-V"])
+    assert b.is_ok()
+    if b is .Ok(cli) { assert cli.show_version }
+
+    let c = try desktop.parse_cli_args(["--no-update-check", "--check-update", "--update", "story.epub"])
+    assert c.is_ok()
+    if c is .Ok(cli) {
+        assert cli.no_update_check
+        assert cli.check_update
+        assert cli.apply_update
+        assert cli.open_paths.len() == 1u64
+        assert cli.open_paths[0] == "story.epub"
+    }
+}
+
+test "semver parsing and comparison follow SemVer 2.0.0 including huge numeric prereleases" {
+    assert desktop.is_newer_version("0.1.0", "0.1.1") == .Ok(true)
+    assert desktop.is_newer_version("0.1.0", "v0.2.0") == .Ok(true)
+    assert desktop.is_newer_version("0.1.9", "0.1.10") == .Ok(true)
+    assert desktop.is_newer_version("0.1.0", "0.1.0") == .Ok(false)
+    assert desktop.is_newer_version("0.2.0", "0.1.9") == .Ok(false)
+    assert desktop.is_newer_version("1.0.0", "1.0.0+build.42") == .Ok(false)
+
+    // Prerelease precedence: stable > prerelease; numeric < alpha; numeric compared numerically even > u64::MAX.
+    assert desktop.is_newer_version("1.0.0-rc.1", "1.0.0") == .Ok(true)
+    assert desktop.is_newer_version("1.0.0", "1.0.0-rc.1") == .Ok(false)
+    assert desktop.is_newer_version("1.0.0-alpha.2", "1.0.0-alpha.10") == .Ok(true)
+    assert desktop.is_newer_version("1.0.0-alpha.99999999999999999999", "1.0.0-alpha.100000000000000000000") == .Ok(true)
+    assert desktop.is_newer_version("1.0.0-alpha", "1.0.0-alpha.1") == .Ok(true)
+    assert desktop.is_newer_version("1.0.0-1", "1.0.0-alpha") == .Ok(true)
+    assert desktop.is_newer_version("1.0.0-alpha.1", "1.0.0-beta.1") == .Ok(true)
+
+    for bad in ["", "v", "1.2", "1.2.3.4", "01.2.3", "1.02.3", "1.2.-1", "1.2.3-", "1.2.3+", "1.2.3-01", "1.2.3-alpha..1", "abc"] {
+        assert desktop.parse_semver(bad).is_err()
+    }
+}
+
+test "validate_update_url and resolve_redirect_url enforce strict HTTPS allowlist" {
+    let manifest_url = "https://github.com/erisleci/read-read/releases/latest/download/latest.json"
+    let asset_url = "https://github.com/erisleci/read-read/releases/download/v0.2.0/read-read-v0.2.0-macos-arm64.zip"
+    let cdn_url = "https://release-assets.githubusercontent.com/github-production-release-asset/123/abc?rscd=attachment%3B%20filename%3Dread-read.zip"
+    let obj_url = "https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345"
+
+    assert desktop.validate_update_url(manifest_url, .Entry).is_ok()
+    assert desktop.validate_update_url(asset_url, .Entry).is_ok()
+    assert desktop.validate_update_url("https://GITHUB.COM:443/erisleci/read-read/releases/download/v0.2.0/latest.json", .Entry).is_ok()
+
+    // CDN hosts are only permitted on redirects, never as initial manifest/asset entrypoints.
+    assert desktop.validate_update_url(cdn_url, .Entry).is_err()
+    assert desktop.validate_update_url(obj_url, .Entry).is_err()
+    assert desktop.validate_update_url(cdn_url, .Redirect).is_ok()
+    assert desktop.validate_update_url(obj_url, .Redirect).is_ok()
+    assert desktop.resolve_redirect_url(asset_url, cdn_url).is_ok()
+    assert desktop.resolve_redirect_url(manifest_url, "/erisleci/read-read/releases/download/v0.2.0/latest.json").is_ok()
+
+    let bad_urls = [
+        "http://github.com/erisleci/read-read/releases/latest/download/latest.json",
+        "https://evil.com/erisleci/read-read/releases/latest/download/latest.json",
+        "https://github.com.evil.com/erisleci/read-read/releases/latest/download/latest.json",
+        "https://evil-github.com/erisleci/read-read/releases/latest/download/latest.json",
+        "https://github.com/attacker/read-read/releases/download/v9.9.9/pwn.zip",
+        "https://github.com@evil.com/erisleci/read-read/releases/latest/download/latest.json",
+        "https://github.com:8443/erisleci/read-read/releases/latest/download/latest.json",
+        "https://github.com/erisleci/read-read/releases/../../attacker/evil/releases/download/v1/x.zip",
+        "https://github.com/erisleci/read-read/releases/%2e%2e/evil",
+        "https://github.com/erisleci/read-read/releases/latest/download/latest.json#frag",
+        "https://github.com/erisleci/read-read/releases/latest\\download/latest.json",
+        "https://github.com/erisleci/read-read/releases/latest/download/latest.json\r\nX-Injected: 1",
+        "file:///etc/passwd",
+    ]
+    for u in bad_urls {
+        assert desktop.validate_update_url(u, .Entry).is_err()
+        assert desktop.validate_update_url(u, .Redirect).is_err()
+    }
+
+    assert desktop.resolve_redirect_url(manifest_url, "//evil.com/x.zip").is_err()
+    assert desktop.resolve_redirect_url(manifest_url, "/attacker/repo/releases/download/v1/x.zip").is_err()
+    assert desktop.resolve_redirect_url(manifest_url, "http://objects.githubusercontent.com/file").is_err()
+}
+
+test "parse_release_manifest requires checksums_url and binds all URLs to exact tag and filename" {
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let good_json = """
+{
+  "version": "0.2.0",
+  "tag": "v0.2.0",
+  "published_at": "2026-12-23T15:00:00Z",
+  "release_notes_url": "https://github.com/erisleci/read-read/releases/tag/v0.2.0",
+  "checksums_url": "https://github.com/erisleci/read-read/releases/download/v0.2.0/SHA256SUMS.txt",
+  "assets": {
+    "macos-arm64": {
+      "filename": "read-read-v0.2.0-macos-arm64.zip",
+      "url": "https://github.com/erisleci/read-read/releases/download/v0.2.0/read-read-v0.2.0-macos-arm64.zip",
+      "sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "size": 4096
+    }
+  }
+}
+"""
+    let parsed = desktop.parse_release_manifest(std.bytes.of_str(good_json).view_of(), "macos-arm64")
+    assert parsed.is_ok()
+    if parsed is .Ok(m) {
+        assert m.version == "0.2.0"
+        assert m.tag == "v0.2.0"
+        assert m.asset.filename == "read-read-v0.2.0-macos-arm64.zip"
+        assert m.asset.sha256 == sha
+        assert m.asset.size == .Some(4096u64)
+        assert m.checksums_url == "https://github.com/erisleci/read-read/releases/download/v0.2.0/SHA256SUMS.txt"
+    }
+
+    assert desktop.parse_release_manifest(std.bytes.of_str(good_json).view_of(), "linux-x86_64") is .Err(.UnsupportedPlatform { .. })
+
+    // Missing checksums_url is rejected (mandatory).
+    let no_cs = """
+{"version":"0.2.0","tag":"v0.2.0","release_notes_url":"https://github.com/erisleci/read-read/releases/tag/v0.2.0","assets":{"macos-arm64":{"filename":"a.zip","url":"https://github.com/erisleci/read-read/releases/download/v0.2.0/a.zip","sha256":"$sha"}}}
+"""
+    assert desktop.parse_release_manifest(std.bytes.of_str(no_cs).view_of(), "macos-arm64").is_err()
+
+    // Cross-tag asset URL is rejected (must bind to exact tag + filename).
+    let wrong_tag_asset = """
+{"version":"0.2.0","tag":"v0.2.0","release_notes_url":"https://github.com/erisleci/read-read/releases/tag/v0.2.0","checksums_url":"https://github.com/erisleci/read-read/releases/download/v0.2.0/SHA256SUMS.txt","assets":{"macos-arm64":{"filename":"a.zip","url":"https://github.com/erisleci/read-read/releases/download/v0.1.0/a.zip","sha256":"$sha"}}}
+"""
+    assert desktop.parse_release_manifest(std.bytes.of_str(wrong_tag_asset).view_of(), "macos-arm64").is_err()
+
+    // Tag/version mismatch rejected.
+    let bad_tag = """
+{"version":"0.2.0","tag":"v0.3.0","release_notes_url":"https://github.com/erisleci/read-read/releases/tag/v0.3.0","checksums_url":"https://github.com/erisleci/read-read/releases/download/v0.3.0/SHA256SUMS.txt","assets":{"macos-arm64":{"filename":"a.zip","url":"https://github.com/erisleci/read-read/releases/download/v0.3.0/a.zip","sha256":"$sha"}}}
+"""
+    assert desktop.parse_release_manifest(std.bytes.of_str(bad_tag).view_of(), "macos-arm64").is_err()
+
+    // Bad SHA-256 and path-traversal filename rejected.
+    let bad_sha = """
+{"version":"0.2.0","tag":"v0.2.0","release_notes_url":"https://github.com/erisleci/read-read/releases/tag/v0.2.0","checksums_url":"https://github.com/erisleci/read-read/releases/download/v0.2.0/SHA256SUMS.txt","assets":{"macos-arm64":{"filename":"a.zip","url":"https://github.com/erisleci/read-read/releases/download/v0.2.0/a.zip","sha256":"not-a-sha"}}}
+"""
+    assert desktop.parse_release_manifest(std.bytes.of_str(bad_sha).view_of(), "macos-arm64").is_err()
+
+    let bad_name = """
+{"version":"0.2.0","tag":"v0.2.0","release_notes_url":"https://github.com/erisleci/read-read/releases/tag/v0.2.0","checksums_url":"https://github.com/erisleci/read-read/releases/download/v0.2.0/SHA256SUMS.txt","assets":{"macos-arm64":{"filename":"../evil.zip","url":"https://github.com/erisleci/read-read/releases/download/v0.2.0/a.zip","sha256":"$sha"}}}
+"""
+    assert desktop.parse_release_manifest(std.bytes.of_str(bad_name).view_of(), "macos-arm64").is_err()
+}
+
+test "parse_sha256sums extracts matching digest and rejects missing or malformed entries" {
+    let sha1 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let sha2 = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    let sums = "# Release checksums\n$sha1  read-read-v0.2.0-macos-arm64.dmg\n$sha2 *./read-read-v0.2.0-macos-arm64.zip\n"
+    assert desktop.parse_sha256sums(sums, "read-read-v0.2.0-macos-arm64.dmg") == .Ok(sha1)
+    assert desktop.parse_sha256sums(sums, "read-read-v0.2.0-macos-arm64.zip") == .Ok("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert desktop.parse_sha256sums(sums, "missing.zip").is_err()
+}
+
+test "verify_file_sha256 verifies NIST vector and rejects tampered files" {
+    provide { std.sys.Host } {
+        let dir = updater_temp_dir("sha256")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let file = "$dir/sample.bin"
+        let _ = try std.sys.Fs.write(file, std.bytes.of_str("abc"))
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert desktop.sha256_hex_file(file) == .Ok(expected.clone())
+        assert desktop.verify_file_sha256(file, expected).is_ok()
+        assert desktop.verify_file_sha256(file, "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD").is_ok()
+
+        let wrong = "0000000000000000000000000000000000000000000000000000000000000000"
+        assert desktop.verify_file_sha256(file, wrong) is .Err(.ChecksumMismatch { .. })
+    }
+}
+
+test "preflight_update_archive_bytes validates ZIP bundle containment and rejects symlinks and escapes" {
+    // Valid archive with Info.plist and executable inside read-read.app/.
+    let ok_arch = zip.Archive.new()
+    let _ = try ok_arch.put("read-read.app/Contents/Info.plist", std.bytes.of_str("<plist/>").view_of(), .Deflated)
+    let _ = try ok_arch.put("read-read.app/Contents/MacOS/read-read", fake_macho_bytes("bin").view_of(), .Deflated)
+    assert desktop.preflight_update_archive_bytes(ok_arch.to_bytes().view_of()).is_ok()
+
+    // Reject path outside read-read.app/.
+    let escape_arch = zip.Archive.new()
+    let _ = try escape_arch.put("read-read.app/Contents/Info.plist", std.bytes.of_str("<plist/>").view_of(), .Stored)
+    let _ = try escape_arch.put("read-read.app/Contents/MacOS/read-read", fake_macho_bytes("bin").view_of(), .Stored)
+    let _ = try escape_arch.put("other/evil.sh", std.bytes.of_str("evil").view_of(), .Stored)
+    assert desktop.preflight_update_archive_bytes(escape_arch.to_bytes().view_of()) is .Err(.InvalidBundle { .. })
+
+    // Reject Unix symlink entry in ZIP external_attrs.
+    let link_arch = zip.Archive.new()
+    let _ = try link_arch.put("read-read.app/Contents/Info.plist", std.bytes.of_str("<plist/>").view_of(), .Stored)
+    let _ = try link_arch.put("read-read.app/Contents/MacOS/read-read", fake_macho_bytes("bin").view_of(), .Stored)
+    let _ = try link_arch.put_entry(zip.Entry {
+        path: "read-read.app/Contents/Resources/escape"
+        method: .Stored
+        crc32: 0u32
+        uncompressed_size: 11u64
+        raw_compressed: std.bytes.of_str("/etc/passwd")
+        version_made_by: (3u16 << 8u16) | 20u16
+        external_attrs: 0o120777u32 << 16u32
+    })
+    assert desktop.preflight_update_archive_bytes(link_arch.to_bytes().view_of()) is .Err(.InvalidBundle { .. })
+
+    // Reject incomplete bundle missing executable.
+    let missing_exe = zip.Archive.new()
+    let _ = try missing_exe.put("read-read.app/Contents/Info.plist", std.bytes.of_str("<plist/>").view_of(), .Stored)
+    assert desktop.preflight_update_archive_bytes(missing_exe.to_bytes().view_of()) is .Err(.InvalidBundle { .. })
+}
+
+test "auto-check rate limiting protects custom DB from collision and bounds timestamps" {
+    provide { std.sys.Host } {
+        let dir = updater_temp_dir("rate_limit")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let stamp = "$dir/last-update-check.txt"
+        let db = "$dir/library.db"
+        let _ = try std.sys.Fs.write(db, std.bytes.of_str("SQLITE-DB"))
+        let interval: i64 = 1_000_000i64
+
+        assert desktop.should_run_auto_check(stamp, 5_000_000i64, interval)
+        assert desktop.record_auto_check(stamp, db, 5_000_000i64)
+        assert !desktop.should_run_auto_check(stamp, 5_500_000i64, interval)
+        assert desktop.should_run_auto_check(stamp, 6_000_000i64, interval)
+
+        // Refuses to overwrite DB if stamp path collides with DB path.
+        assert !desktop.record_auto_check(db, db, 6_000_000i64)
+        let db_after: Option<str> = try std.sys.Fs.read_text(db)
+        assert db_after == .Some("SQLITE-DB")
+
+        // Future, overflow (> i64::MAX), and corrupt timestamps fall back safely.
+        let _ = try std.sys.Fs.write(stamp, std.bytes.of_str("99999999999999999999\n"))
+        assert desktop.should_run_auto_check(stamp, 6_000_000i64, interval)
+        let _ = try std.sys.Fs.write(stamp, std.bytes.of_str("9000000000\n"))
+        assert desktop.should_run_auto_check(stamp, 6_000_000i64, interval)
+        let _ = try std.sys.Fs.write(stamp, std.bytes.of_str("not-a-number\n"))
+        assert desktop.should_run_auto_check(stamp, 6_000_000i64, interval)
+    }
+}
+
+test "path_is_inside_dir detects database inside .app bundle" {
+    provide { std.sys.Host } {
+        let dir = updater_temp_dir("db_inside_bundle")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let bundle = "$dir/read-read.app"
+        let _ = try std.sys.Fs.make_dir_all("$bundle/Contents/Resources")
+        let inside_db = "$bundle/Contents/Resources/read-read.db"
+        let outside_db = "$dir/Application Support/read-read/read-read.db"
+        assert desktop.path_is_inside_dir(inside_db, bundle)
+        assert !desktop.path_is_inside_dir(outside_db, bundle)
+    }
+}
+
+test "app_bundle_from_exe_path detects macOS .app bundles and ignores bare binaries" {
+    assert desktop.app_bundle_from_exe_path("/Applications/read-read.app/Contents/MacOS/read-read") == .Some("/Applications/read-read.app")
+    assert desktop.app_bundle_from_exe_path("/Users/ada/Applications/read-read.app/Contents/MacOS/read-read") == .Some("/Users/ada/Applications/read-read.app")
+    assert desktop.app_bundle_from_exe_path("/usr/local/bin/read-read") == .None
+    assert desktop.app_bundle_from_exe_path("/tmp/read-read/Contents/MacOS/read-read") == .None
+}
+
+test "validate_extracted_bundle parses XML plist strictly, checks Mach-O and permissions, and rejects symlinks" {
+    provide { std.sys.Host } {
+        let dir = updater_temp_dir("bundle_validate")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        // Valid prerelease bundle: CFBundleShortVersionString is 0.2.0, ReadReadVersion is 0.2.0-rc.1.
+        let good = "$dir/good.app"
+        write_fake_bundle_with_plist(good, make_plist("0.2.0-rc.1", desktop.MACOS_BUNDLE_ID, "read-read"), fake_macho_bytes("ok"))
+        assert desktop.validate_extracted_bundle(good, "0.2.0-rc.1", true).is_ok()
+        assert desktop.validate_live_bundle_identity(good).is_ok()
+        assert desktop.validate_extracted_bundle(good, "0.2.0", true) is .Err(.InvalidBundle { .. })
+
+        // Spoofed values inside XML comments or unrelated keys MUST NOT pass.
+        let comment_spoof = """
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <!-- <string>com.erisleci.read-read</string><string>0.2.0</string> -->
+    <key>CFBundleIdentifier</key>
+    <string>com.evil.impostor</string>
+    <key>UnrelatedNote</key>
+    <string>com.erisleci.read-read</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.2.0</string>
+    <key>ReadReadVersion</key>
+    <string>0.2.0</string>
+    <key>CFBundleExecutable</key>
+    <string>read-read</string>
+</dict>
+</plist>
+"""
+        let spoof = "$dir/spoof.app"
+        write_fake_bundle_with_plist(spoof, comment_spoof, fake_macho_bytes("bad"))
+        assert desktop.validate_extracted_bundle(spoof, "0.2.0", true) is .Err(.InvalidBundle { .. })
+        assert desktop.validate_live_bundle_identity(spoof).is_err()
+
+        // Non-Mach-O text file rejected when require_macho is true.
+        let plain_txt = "$dir/plain.app"
+        write_fake_bundle(plain_txt, "0.2.0", desktop.MACOS_BUNDLE_ID, "not a mach-o binary")
+        assert desktop.validate_extracted_bundle(plain_txt, "0.2.0", true) is .Err(.InvalidBundle { .. })
+
+        // Unexpected symlink inside bundle rejected.
+        let with_link = "$dir/symlink.app"
+        write_fake_bundle_with_plist(with_link, make_plist("0.2.0", desktop.MACOS_BUNDLE_ID, "read-read"), fake_macho_bytes("ok"))
+        let _ = try std.sys.Fs.symlink("/etc/passwd", "$with_link/Contents/Resources/escape")
+        assert desktop.validate_extracted_bundle(with_link, "0.2.0", true) is .Err(.InvalidBundle { .. })
+    }
+}
+
+test "atomic_swap_bundle swaps cleanly, retains backup, preserves user DB, and rolls back on second-rename failure" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = updater_temp_dir("atomic_swap")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let user_data_dir = "$dir/Application Support/read-read"
+        let _ = try std.sys.Fs.make_dir_all(user_data_dir)
+        let db_file = "$user_data_dir/read-read.db"
+        let _ = try std.sys.Fs.write(db_file, std.bytes.of_str("USER-LIBRARY-DATA"))
+
+        let live = "$dir/read-read.app"
+        let staged = "$dir/.stage/read-read.app"
+        let backup = "$dir/.read-read-previous.app"
+        write_fake_bundle_with_plist(live, make_plist("0.1.0", desktop.MACOS_BUNDLE_ID, "read-read"), fake_macho_bytes("OLD-0.1.0"))
+        write_fake_bundle_with_plist(staged, make_plist("0.2.0", desktop.MACOS_BUNDLE_ID, "read-read"), fake_macho_bytes("NEW-0.2.0"))
+
+        assert desktop.atomic_swap_bundle(desktop.BundleSwapPaths {
+            live: live.clone()
+            staged: staged.clone()
+            backup: backup.clone()
+            db_path: db_file.clone()
+        }) == .Ok(true)
+        assert desktop.validate_extracted_bundle(live, "0.2.0", true).is_ok()
+        // Previous bundle is retained at backup until next healthy startup cleans it up.
+        assert desktop.validate_extracted_bundle(backup, "0.1.0", true).is_ok()
+        let db_after: Option<str> = try std.sys.Fs.read_text(db_file)
+        assert db_after == .Some("USER-LIBRARY-DATA")
+
+        // safe_remove_owned_backup refuses to delete unowned directories or backups containing active DB.
+        let unowned = "$dir/unowned.app"
+        let _ = try std.sys.Fs.make_dir_all(unowned)
+        assert !desktop.safe_remove_owned_backup(unowned, db_file)
+        assert (try std.sys.Fs.exists(unowned)) == .Ok(true)
+        assert !desktop.safe_remove_owned_backup(backup, "$backup/Contents/Resources/read-read.db")
+        assert (try std.sys.Fs.exists(backup)) == .Ok(true)
+        assert desktop.safe_remove_owned_backup(backup, db_file)
+        assert (try std.sys.Fs.exists(backup)) == .Ok(false)
+
+        // Exercise ACTUAL rollback when the second rename fails after live -> backup succeeded!
+        let staged2 = "$dir/.stage2/read-read.app"
+        let backup2 = "$dir/.read-read-backup2.app"
+        write_fake_bundle_with_plist(staged2, make_plist("0.3.0", desktop.MACOS_BUNDLE_ID, "read-read"), fake_macho_bytes("NEW-0.3.0"))
+        let step: u32 = 0u32
+        let rollback_res = desktop.swap_bundle_with_mover(live, staged2, backup2, |from: str, to: str| -> Result<(), str> {
+            step += 1u32
+            if step == 2u32 {
+                return .Err("injected second-rename failure")
+            }
+            match (try std.sys.Fs.rename(from, to)) {
+                .Ok(_) => .Ok(())
+                .Err(_) => .Err("rename failed")
+            }
+        })
+        assert rollback_res.is_err()
+        assert step == 3u32
+        // Live bundle MUST be restored back to 0.2.0 and backup2 moved back!
+        assert desktop.validate_extracted_bundle(live, "0.2.0", true).is_ok()
+        assert (try std.sys.Fs.exists(backup2)) == .Ok(false)
+    }
+}

@@ -1,0 +1,1774 @@
+namespace desktop
+
+/// Current desktop application version. Kept in lockstep with `core.version()`,
+/// `Info.plist`, and GitHub Release tags (`v<APP_VERSION>`).
+pub const APP_VERSION: str = "0.1.0"
+
+/// GitHub repository backing automatic updates.
+pub const UPDATE_REPO_PATH: str = "/erisleci/read-read/releases/"
+pub const UPDATE_DOWNLOAD_PATH: str = "/erisleci/read-read/releases/download/"
+pub const UPDATE_TAG_PATH: str = "/erisleci/read-read/releases/tag/"
+pub const DEFAULT_MANIFEST_URL: str = "https://github.com/erisleci/read-read/releases/latest/download/latest.json"
+
+/// macOS bundle identifiers and names verified before atomic replacement.
+pub const MACOS_BUNDLE_ID: str = "com.erisleci.read-read"
+pub const MACOS_BUNDLE_NAME: str = "read-read.app"
+pub const MACOS_EXECUTABLE_NAME: str = "read-read"
+pub const PREVIOUS_BUNDLE_BACKUP_NAME: str = ".read-read-previous.app"
+
+/// Minimum interval between automatic startup update checks (6 hours).
+pub const AUTO_UPDATE_INTERVAL_NS: i64 = 21_600_000_000_000i64
+
+/// Hard bounds on network transfers, redirect hops, and ZIP extraction.
+pub const MAX_UPDATE_REDIRECTS: u32 = 5u32
+pub const MAX_MANIFEST_BYTES: u64 = 262_144u64
+pub const MAX_ARCHIVE_BYTES: u64 = 268_435_456u64
+pub const MAX_ARCHIVE_ENTRIES: u64 = 256u64
+pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 134_217_728u64
+pub const MAX_ARCHIVE_INFLATED_BYTES: u64 = 268_435_456u64
+priv const MAX_URL_BYTES: u64 = 4096u64
+priv const MAX_FILENAME_BYTES: u64 = 128u64
+
+@derive(Eq)
+pub struct SemVer {
+    major: u64
+    minor: u64
+    patch: u64
+    prerelease: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+pub enum UrlPolicy {
+    Entry
+    Redirect
+}
+
+@derive(Eq)
+pub struct UpdateAsset {
+    filename: str
+    url: str
+    sha256: str
+    size: Option<u64> = Option.None
+}
+
+@derive(Eq)
+pub struct ReleaseManifest {
+    version: str
+    tag: str
+    release_notes_url: str
+    checksums_url: str
+    asset: UpdateAsset
+}
+
+@derive(Eq)
+pub enum UpdateError {
+    InvalidVersion { raw: str }
+    InvalidUrl { url: str, reason: str }
+    InvalidManifest { reason: str }
+    Network { detail: str }
+    HttpStatus { status: u16, url: str }
+    TooManyRedirects
+    Cancelled
+    ChecksumMismatch { expected: str, actual: str }
+    UnsupportedPlatform { detail: str }
+    InvalidBundle { reason: str }
+    InstallFailed { detail: str }
+}
+
+pub fn UpdateError.message(err: UpdateError) -> str {
+    match err {
+        .InvalidVersion { raw } => "invalid version string \"$raw\""
+        .InvalidUrl { reason, .. } => "rejected update URL: $reason"
+        .InvalidManifest { reason } => "invalid update manifest: $reason"
+        .Network { detail } => "update network error: $detail"
+        .HttpStatus { status, .. } => "update server returned HTTP $status"
+        .TooManyRedirects => "update request exceeded redirect limit"
+        .Cancelled => "update cancelled"
+        .ChecksumMismatch { .. } => "downloaded update failed SHA-256 verification and was discarded"
+        .UnsupportedPlatform { detail } => detail.clone()
+        .InvalidBundle { reason } => "downloaded app bundle failed validation: $reason"
+        .InstallFailed { detail } => "could not install update: $detail"
+    }
+}
+
+@derive(Eq)
+pub enum UpdateCheckOutcome {
+    UpToDate { current: str, latest: str }
+    Available { manifest: ReleaseManifest }
+}
+
+/// Work item sent from the desktop UI loop to the background updater worker.
+pub enum UpdateRequest {
+    Check { manual: bool, target: str }
+    Install { manifest: ReleaseManifest, bundle_path: str, db_path: str }
+}
+
+/// Result pushed from a background update worker back to the desktop UI loop.
+pub enum UpdateEvent {
+    CheckDone { manual: bool, outcome: Result<UpdateCheckOutcome, UpdateError> }
+    InstallDone { version: str, outcome: Result<str, UpdateError> }
+}
+
+/// Platform key used in `latest.json` `assets`.
+pub fn current_platform_target() -> Option<str> {
+    if std.os.target() is .MacOs { .Some("macos-arm64") } else { .None }
+}
+
+// ---- Semantic versioning (SemVer 2.0.0) ---------------------------------------------------------
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn is_ascii_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+priv fn is_ascii_ident_char(b: u8) -> bool { is_ascii_digit(b) || is_ascii_alpha(b) || b == 45u8 }
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(ascii_lower_byte(s.byte(i))) }
+    out.into_str_lossy()
+}
+
+priv fn parse_u64_strict(part: str) -> Option<u64> {
+    if part.is_empty() { return .None }
+    if part.len() > 1u64 && part.byte(0u64) == 48u8 { return .None }
+    let val: u64 = 0u64
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        let d = (b - 48u8).to_u64()
+        if val > (std.u64.MAX - d) / 10u64 { return .None }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn find_byte(s: str, needle: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses a strict SemVer 2.0.0 string with optional leading `v` (e.g. `0.2.0`, `v1.2.3-rc.1`).
+pub fn parse_semver(raw: str) -> Result<SemVer, UpdateError> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Err(.InvalidVersion { raw: raw.clone() }) }
+    let body = if trimmed.starts_with("v") { trimmed[1..].clone() } else { trimmed.clone() }
+    if body.is_empty() { return .Err(.InvalidVersion { raw: raw.clone() }) }
+
+    // Strip optional +build metadata (validated but ignored for precedence).
+    let without_build = body.clone()
+    if find_byte(body, 43u8, 0u64) is .Some(plus) {
+        let build = body[(plus + 1u64)..].clone()
+        if build.is_empty() { return .Err(.InvalidVersion { raw: raw.clone() }) }
+        for seg in build.split(".") {
+            if seg.is_empty() { return .Err(.InvalidVersion { raw: raw.clone() }) }
+            for i in 0..seg.len() {
+                if !is_ascii_ident_char(seg.byte(i)) { return .Err(.InvalidVersion { raw: raw.clone() }) }
+            }
+        }
+        without_build = body[..plus].clone()
+    }
+
+    // Split optional -prerelease identifiers.
+    let core_part = without_build.clone()
+    let prerelease: Vec<str> = []
+    if find_byte(without_build, 45u8, 0u64) is .Some(dash) {
+        let pre = without_build[(dash + 1u64)..].clone()
+        if pre.is_empty() { return .Err(.InvalidVersion { raw: raw.clone() }) }
+        for seg in pre.split(".") {
+            if seg.is_empty() { return .Err(.InvalidVersion { raw: raw.clone() }) }
+            for i in 0..seg.len() {
+                if !is_ascii_ident_char(seg.byte(i)) { return .Err(.InvalidVersion { raw: raw.clone() }) }
+            }
+            if is_all_digits(seg) && seg.len() > 1u64 && seg.byte(0u64) == 48u8 {
+                return .Err(.InvalidVersion { raw: raw.clone() })
+            }
+            prerelease.push(seg.clone())
+        }
+        core_part = without_build[..dash].clone()
+    }
+
+    let parts: Vec<str> = []
+    for p in core_part.split(".") { parts.push(p.clone()) }
+    if parts.len() != 3u64 { return .Err(.InvalidVersion { raw: raw.clone() }) }
+
+    let .Some(major) = parse_u64_strict(parts[0u64]) else { return .Err(.InvalidVersion { raw: raw.clone() }) }
+    let .Some(minor) = parse_u64_strict(parts[1u64]) else { return .Err(.InvalidVersion { raw: raw.clone() }) }
+    let .Some(patch) = parse_u64_strict(parts[2u64]) else { return .Err(.InvalidVersion { raw: raw.clone() }) }
+
+    .Ok(SemVer { major, minor, patch, prerelease })
+}
+
+/// Returns the numeric `MAJOR.MINOR.PATCH` string expected in macOS `CFBundleShortVersionString`.
+pub fn short_version_of(raw: str) -> Result<str, UpdateError> {
+    let v = match parse_semver(raw) {
+        .Ok(parsed) => parsed
+        .Err(e) => return .Err(e)
+    }
+    .Ok("${v.major}.${v.minor}.${v.patch}")
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_ascii_lex(a: str, b: str) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a.byte(i) != b.byte(i) {
+            return if a.byte(i) < b.byte(i) { -1i32 } else { 1i32 }
+        }
+    }
+    cmp_u64(a.len(), b.len())
+}
+
+/// Compares two canonical non-negative decimal strings (no leading zeros) of arbitrary length.
+priv fn cmp_numeric_str(a: str, b: str) -> i32 {
+    let len_cmp = cmp_u64(a.len(), b.len())
+    if len_cmp != 0i32 { return len_cmp }
+    cmp_ascii_lex(a, b)
+}
+
+/// Compares two semantic versions according to SemVer 2.0.0 precedence.
+/// Returns `-1` if `a < b`, `0` if equal, `1` if `a > b`.
+pub fn compare_semver(a: SemVer, b: SemVer) -> i32 {
+    let c = cmp_u64(a.major, b.major)
+    if c != 0i32 { return c }
+    let c2 = cmp_u64(a.minor, b.minor)
+    if c2 != 0i32 { return c2 }
+    let c3 = cmp_u64(a.patch, b.patch)
+    if c3 != 0i32 { return c3 }
+
+    let a_pre = !a.prerelease.is_empty()
+    let b_pre = !b.prerelease.is_empty()
+    if !a_pre && !b_pre { return 0i32 }
+    if !a_pre && b_pre { return 1i32 }
+    if a_pre && !b_pre { return -1i32 }
+
+    let n = std.num.min(a.prerelease.len(), b.prerelease.len())
+    for i in 0..n {
+        let sa = a.prerelease[i]
+        let sb = b.prerelease[i]
+        let a_num = is_all_digits(sa)
+        let b_num = is_all_digits(sb)
+        let diff = if a_num && b_num {
+            cmp_numeric_str(sa, sb)
+        } else if a_num && !b_num {
+            -1i32
+        } else if !a_num && b_num {
+            1i32
+        } else {
+            cmp_ascii_lex(sa, sb)
+        }
+        if diff != 0i32 { return diff }
+    }
+    cmp_u64(a.prerelease.len(), b.prerelease.len())
+}
+
+/// Returns `true` iff `candidate` is strictly newer than `current` per SemVer 2.0.0.
+pub fn is_newer_version(current: str, candidate: str) -> Result<bool, UpdateError> {
+    let cur = match parse_semver(current) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let cand = match parse_semver(candidate) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(compare_semver(cand, cur) > 0i32)
+}
+
+// ---- Strict URL & redirect validation -----------------------------------------------------------
+
+priv fn path_has_traversal(path: str) -> bool {
+    let lower = ascii_lower(path)
+    if lower.contains("/../") || lower.ends_with("/..") || lower == ".." { return true }
+    if lower.contains("/./") || lower.ends_with("/.") || lower.contains("//") { return true }
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") { return true }
+    false
+}
+
+priv fn is_allowed_cdn_host(host: str) -> bool {
+    host == "objects.githubusercontent.com"
+        || host == "release-assets.githubusercontent.com"
+        || host == "github-releases.githubusercontent.com"
+}
+
+/// Validates that `raw_url` is a clean HTTPS URL pointing strictly to our GitHub
+/// Releases repository (or GitHub's official release asset CDN on redirects).
+/// Rejects HTTP, non-443 ports, userinfo (`@`), backslashes, control chars,
+/// path traversal, and non-allowlisted hosts.
+pub fn validate_update_url(raw_url: str, policy: UrlPolicy) -> Result<str, UpdateError> {
+    if raw_url.is_empty() || raw_url.len() > MAX_URL_BYTES {
+        return .Err(.InvalidUrl { url: raw_url.clone(), reason: "URL is empty or too long" })
+    }
+    for i in 0..raw_url.len() {
+        let b = raw_url.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 92u8 {
+            return .Err(.InvalidUrl { url: raw_url.clone(), reason: "URL contains disallowed character" })
+        }
+    }
+    if raw_url.len() < 9u64 || ascii_lower(raw_url[..8u64].clone()) != "https://" {
+        return .Err(.InvalidUrl { url: raw_url.clone(), reason: "only https:// URLs are allowed" })
+    }
+    if find_byte(raw_url, 35u8, 8u64).is_some() {
+        return .Err(.InvalidUrl { url: raw_url.clone(), reason: "URL fragments are not allowed" })
+    }
+
+    let rest = raw_url[8u64..].clone()
+    let slash_pos = find_byte(rest, 47u8, 0u64)
+    let .Some(slash) = slash_pos else {
+        return .Err(.InvalidUrl { url: raw_url.clone(), reason: "URL must contain an explicit path" })
+    }
+    let authority = rest[..slash].clone()
+    let path_and_query = rest[slash..].clone()
+
+    if authority.is_empty() {
+        return .Err(.InvalidUrl { url: raw_url.clone(), reason: "missing host" })
+    }
+    if find_byte(authority, 64u8, 0u64).is_some() {
+        return .Err(.InvalidUrl { url: raw_url.clone(), reason: "userinfo (@) is not allowed in URL" })
+    }
+    if find_byte(authority, 63u8, 0u64).is_some() {
+        return .Err(.InvalidUrl { url: raw_url.clone(), reason: "malformed host authority" })
+    }
+
+    let host_raw = authority.clone()
+    if find_byte(authority, 58u8, 0u64) is .Some(colon) {
+        let port = authority[(colon + 1u64)..].clone()
+        if port != "443" {
+            return .Err(.InvalidUrl { url: raw_url.clone(), reason: "non-standard port is not allowed" })
+        }
+        host_raw = authority[..colon].clone()
+    }
+    let host = ascii_lower(host_raw)
+    if host.is_empty() || host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+        return .Err(.InvalidUrl { url: raw_url.clone(), reason: "invalid host" })
+    }
+
+    let path_only = match find_byte(path_and_query, 63u8, 0u64) {
+        .Some(q) => path_and_query[..q].clone()
+        .None => path_and_query.clone()
+    }
+    if path_has_traversal(path_only) {
+        return .Err(.InvalidUrl { url: raw_url.clone(), reason: "path traversal is not allowed" })
+    }
+
+    if host == "github.com" {
+        if !path_only.starts_with(UPDATE_REPO_PATH) {
+            return .Err(.InvalidUrl { url: raw_url.clone(), reason: "github.com path must stay within $UPDATE_REPO_PATH" })
+        }
+        return .Ok("https://$host$path_and_query")
+    }
+
+    if policy is .Redirect && is_allowed_cdn_host(host) {
+        return .Ok("https://$host$path_and_query")
+    }
+
+    .Err(.InvalidUrl { url: raw_url.clone(), reason: "host \"$host\" is not on the update allowlist" })
+}
+
+priv fn extract_https_origin(validated_url: str) -> Option<str> {
+    if !validated_url.starts_with("https://") { return .None }
+    let rest = validated_url[8u64..].clone()
+    let .Some(slash) = find_byte(rest, 47u8, 0u64) else { return .None }
+    let auth = rest[..slash].clone()
+    if auth.is_empty() { return .None }
+    .Some("https://$auth")
+}
+
+/// Validates and resolves an HTTP redirect `Location` header relative to `current_url`.
+/// Only absolute `https://` URLs and leading-`/` same-origin paths are accepted, and
+/// the resulting URL must pass `validate_update_url(..., .Redirect)`.
+pub fn resolve_redirect_url(current_url: str, location: str) -> Result<str, UpdateError> {
+    let loc = location.trim()
+    if loc.is_empty() {
+        return .Err(.InvalidUrl { url: location.clone(), reason: "empty redirect Location header" })
+    }
+    if loc.starts_with("//") {
+        return .Err(.InvalidUrl { url: loc.clone(), reason: "scheme-relative redirects are not allowed" })
+    }
+    if loc.starts_with("/") {
+        let .Some(origin) = extract_https_origin(current_url) else {
+            return .Err(.InvalidUrl { url: current_url.clone(), reason: "cannot resolve relative redirect" })
+        }
+        return validate_update_url("$origin$loc", .Redirect)
+    }
+    validate_update_url(loc, .Redirect)
+}
+
+// ---- Checksums & manifest parsing ---------------------------------------------------------------
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    .None
+}
+
+/// Validates a 64-character hexadecimal SHA-256 string and normalizes it to lowercase.
+pub fn validate_sha256_hex(raw: str) -> Result<str, UpdateError> {
+    let trimmed = raw.trim()
+    if trimmed.len() != 64u64 {
+        return .Err(.InvalidManifest { reason: "SHA-256 digest must be 64 hex characters" })
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..64u64 {
+        let b = trimmed.byte(i)
+        if hex_nibble(b).is_none() {
+            return .Err(.InvalidManifest { reason: "SHA-256 digest contains non-hex characters" })
+        }
+        out.push_byte(ascii_lower_byte(b))
+    }
+    .Ok(out.into_str_lossy())
+}
+
+/// Constant-time equality check over two 64-byte hex digests.
+priv fn sha256_hex_eq(a: str, b: str) -> bool {
+    if a.len() != 64u64 || b.len() != 64u64 { return false }
+    let diff: u8 = 0u8
+    for i in 0..64u64 {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+/// Encodes a 32-byte digest into lowercase 64-char hex.
+pub fn encode_hex_32(digest: [u8; 32]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..32u64 {
+        let b = digest[i]
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+/// Computes lowercase hex SHA-256 of a file on disk using bounded chunk reads.
+pub fn sha256_hex_file(path: str) -> Result<str, UpdateError> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f
+        .Err(_) => return .Err(.InstallFailed { detail: "could not open \"$path\" for SHA-256 verification" })
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        chunk.clear()
+        let n = match (try std.sys.Fs.read_some_max(fd, mut chunk, 65536u64)) {
+            .Ok(got) => got
+            .Err(_) => return .Err(.InstallFailed { detail: "failed while reading \"$path\" for SHA-256 verification" })
+        }
+        if n == 0u64 { break }
+        hasher.update(chunk.view_of())
+    }
+    .Ok(encode_hex_32(hasher.finish()))
+}
+
+/// Verifies a file on disk matches `expected_sha256` (64-char hex).
+pub fn verify_file_sha256(path: str, expected_sha256: str) -> Result<(), UpdateError> needs { std.sys.Fs } {
+    let expected = match validate_sha256_hex(expected_sha256) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let actual = match sha256_hex_file(path) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    if !sha256_hex_eq(expected, actual) {
+        return .Err(.ChecksumMismatch { expected, actual })
+    }
+    .Ok(())
+}
+
+/// Validates an archive filename from `latest.json`.
+pub fn validate_safe_filename(name: str) -> Result<str, UpdateError> {
+    if name.is_empty() || name.len() > MAX_FILENAME_BYTES {
+        return .Err(.InvalidManifest { reason: "invalid asset filename length" })
+    }
+    if name.contains("..") || !name.ends_with(".zip") {
+        return .Err(.InvalidManifest { reason: "asset filename must be a plain .zip name" })
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = is_ascii_digit(b) || is_ascii_alpha(b) || b == 45u8 || b == 46u8 || b == 95u8
+        if !ok {
+            return .Err(.InvalidManifest { reason: "asset filename contains disallowed characters" })
+        }
+    }
+    .Ok(name.clone())
+}
+
+/// Parses a `SHA256SUMS.txt` file and returns the normalized lowercase 64-char hex
+/// digest for `target_filename`.
+pub fn parse_sha256sums(text: str, target_filename: str) -> Result<str, UpdateError> {
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.len() < 66u64 { continue }
+        let digest_part = line[..64u64].clone()
+        let sep = line.byte(64u64)
+        if sep != 32u8 && sep != 9u8 { continue }
+        let rest = line[65u64..].trim()
+        let fname = if rest.starts_with("*") { rest[1u64..].clone() } else { rest.clone() }
+        if fname.starts_with("./") { fname = fname[2u64..].clone() }
+        if fname == target_filename {
+            return validate_sha256_hex(digest_part)
+        }
+    }
+    .Err(.InvalidManifest { reason: "SHA256SUMS.txt does not contain an entry for $target_filename" })
+}
+
+/// Parses and strictly validates `latest.json` for `target` (e.g. `"macos-arm64"`).
+/// Requires mandatory `checksums_url` and binds all URLs to the exact validated release tag
+/// and asset filename.
+pub fn parse_release_manifest(json_bytes: [u8], target: str) -> Result<ReleaseManifest, UpdateError> {
+    if json_bytes.len == 0u64 || json_bytes.len > MAX_MANIFEST_BYTES {
+        return .Err(.InvalidManifest { reason: "manifest is empty or exceeds size limit" })
+    }
+    let root = std.json.Cursor.new(json_bytes)
+    let version_raw = match (try { root.field("version")?.as_str()? }) {
+        .Ok(v) => v
+        .Err(_) => return .Err(.InvalidManifest { reason: "missing or invalid \"version\"" })
+    }
+    let version = version_raw.trim().clone()
+    let parsed_ver = match parse_semver(version) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+
+    let tag_raw = match (try { root.field("tag")?.as_str()? }) {
+        .Ok(t) => t
+        .Err(_) => return .Err(.InvalidManifest { reason: "missing or invalid \"tag\"" })
+    }
+    let tag = tag_raw.trim().clone()
+    if !tag.starts_with("v") {
+        return .Err(.InvalidManifest { reason: "manifest \"tag\" must start with v" })
+    }
+    let parsed_tag = match parse_semver(tag) {
+        .Ok(v) => v
+        .Err(_) => return .Err(.InvalidManifest { reason: "manifest \"tag\" is not a valid semver" })
+    }
+    if compare_semver(parsed_ver, parsed_tag) != 0i32 || tag != "v$version" {
+        return .Err(.InvalidManifest { reason: "manifest \"tag\" must equal \"v$version\"" })
+    }
+
+    let notes_raw = match (try { root.field("release_notes_url")?.as_str()? }) {
+        .Ok(u) => u
+        .Err(_) => return .Err(.InvalidManifest { reason: "missing or invalid \"release_notes_url\"" })
+    }
+    let release_notes_url = match validate_update_url(notes_raw, .Entry) {
+        .Ok(u) => u
+        .Err(e) => return .Err(e)
+    }
+    let expected_notes = "https://github.com$UPDATE_TAG_PATH$tag"
+    if release_notes_url != expected_notes {
+        return .Err(.InvalidUrl { url: notes_raw, reason: "release_notes_url must match $expected_notes" })
+    }
+
+    let cs_raw = match (try { root.field("checksums_url")?.as_str()? }) {
+        .Ok(u) => u
+        .Err(_) => return .Err(.InvalidManifest { reason: "missing required \"checksums_url\"" })
+    }
+    let checksums_url = match validate_update_url(cs_raw, .Entry) {
+        .Ok(u) => u
+        .Err(e) => return .Err(e)
+    }
+    let expected_cs = "https://github.com$UPDATE_DOWNLOAD_PATH$tag/SHA256SUMS.txt"
+    if checksums_url != expected_cs {
+        return .Err(.InvalidUrl { url: cs_raw, reason: "checksums_url must match $expected_cs" })
+    }
+
+    let assets_cur = match (try root.field("assets")) {
+        .Ok(a) => a
+        .Err(_) => return .Err(.InvalidManifest { reason: "missing \"assets\" object" })
+    }
+    let target_cur = match (try assets_cur.get_field(target)) {
+        .Ok(.Some(t)) => t
+        .Ok(.None) => return .Err(.UnsupportedPlatform { detail: "No macOS release asset found for $target." })
+        .Err(_) => return .Err(.InvalidManifest { reason: "invalid \"assets\" object" })
+    }
+
+    let filename_raw = match (try { target_cur.field("filename")?.as_str()? }) {
+        .Ok(f) => f
+        .Err(_) => return .Err(.InvalidManifest { reason: "missing asset \"filename\"" })
+    }
+    let filename = match validate_safe_filename(filename_raw) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+
+    let asset_url_raw = match (try { target_cur.field("url")?.as_str()? }) {
+        .Ok(u) => u
+        .Err(_) => return .Err(.InvalidManifest { reason: "missing asset \"url\"" })
+    }
+    let asset_url = match validate_update_url(asset_url_raw, .Entry) {
+        .Ok(u) => u
+        .Err(e) => return .Err(e)
+    }
+    let expected_asset_url = "https://github.com$UPDATE_DOWNLOAD_PATH$tag/$filename"
+    if asset_url != expected_asset_url {
+        return .Err(.InvalidUrl { url: asset_url_raw, reason: "asset URL must match $expected_asset_url" })
+    }
+
+    let sha_raw = match (try { target_cur.field("sha256")?.as_str()? }) {
+        .Ok(h) => h
+        .Err(_) => return .Err(.InvalidManifest { reason: "missing asset \"sha256\"" })
+    }
+    let sha256 = match validate_sha256_hex(sha_raw) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+
+    let size: Option<u64> = match (try target_cur.opt_u64("size")) {
+        .Ok(.Some(sz)) => {
+            if sz == 0u64 || sz > MAX_ARCHIVE_BYTES {
+                return .Err(.InvalidManifest { reason: "asset size is out of allowed bounds" })
+            }
+            .Some(sz)
+        }
+        .Ok(.None) => .None
+        .Err(_) => return .Err(.InvalidManifest { reason: "invalid asset \"size\"" })
+    }
+
+    .Ok(ReleaseManifest {
+        version
+        tag
+        release_notes_url
+        checksums_url
+        asset: UpdateAsset { filename, url: asset_url, sha256, size }
+    })
+}
+
+// ---- Cancellation & subprocess helpers ----------------------------------------------------------
+
+priv fn is_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if cancel is .Some(tok) { tok.is_cancelled() } else { false }
+}
+
+priv fn check_cancelled(cancel: Option<std.tasks.CancelToken>) -> Result<(), UpdateError> needs { std.tasks.Tasks } {
+    if is_cancelled(cancel) { .Err(.Cancelled) } else { .Ok(()) }
+}
+
+/// Runs a subprocess while polling cancellation every 100 ms so closing the app never stalls.
+priv fn run_command_cancellable(
+    cmd: std.sys.Command,
+    timeout_ms: u64,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Result<std.sys.Output, UpdateError> needs { std.sys.Process, std.tasks.Tasks } {
+    if is_cancelled(cancel) { return .Err(.Cancelled) }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let child = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => c
+        .Err(_) => return .Err(.InstallFailed { detail: "could not start helper process" })
+    }
+    let waited_ms: u64 = 0u64
+    let step_ns: u64 = 100_000_000u64
+    while waited_ms < timeout_ms {
+        if is_cancelled(cancel) {
+            std.sys.IoChild.abort(move child)
+            return .Err(.Cancelled)
+        }
+        match (try child.wait_within(step_ns)) {
+            .Ok(.Some(_)) => {
+                match (try std.sys.IoChild.close(move child)) {
+                    .Ok(out) => return .Ok(out)
+                    .Err(_) => return .Err(.InstallFailed { detail: "failed collecting helper process output" })
+                }
+            }
+            .Ok(.None) => waited_ms += 100u64
+            .Err(_) => {
+                std.sys.IoChild.abort(move child)
+                return .Err(.InstallFailed { detail: "helper process wait failed" })
+            }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    .Err(.InstallFailed { detail: "helper process timed out" })
+}
+
+// ---- HTTPS transport with strict per-hop redirect allowlist -------------------------------------
+
+priv fn manifest_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 8_000u64
+        headers_ms: 12_000u64
+        total_ms: 20_000u64
+        idle_ms: 12_000u64
+    }
+}
+
+priv fn download_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 10_000u64
+        headers_ms: 20_000u64
+        total_ms: 180_000u64
+        idle_ms: 25_000u64
+    }
+}
+
+priv fn build_get_request(url: str, accept: str, timeout: http.ClientTimeout) -> Result<http.ClientRequest, UpdateError> {
+    let base = http.ClientRequest.get(url).with_timeout(timeout)
+    match (try {
+        base
+            .with_header("User-Agent", "read-read/$APP_VERSION")?
+            .with_header("Accept", accept)?
+    }) {
+        .Ok(req) => .Ok(req)
+        .Err(_) => .Err(.Network { detail: "could not construct HTTPS request headers" })
+    }
+}
+
+priv fn open_stream_maybe_cancel(
+    req: http.ClientRequest,
+    cfg: http.StreamConfig,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Result<http.HttpStream, UpdateError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    if is_cancelled(cancel) { return .Err(.Cancelled) }
+    let res = match cancel {
+        .Some(tok) => try http.HttpStream.open_with_cancel(req, cfg, tok)
+        .None => try http.HttpStream.open(req, cfg)
+    }
+    match res {
+        .Ok(s) => .Ok(s)
+        .Err(e) => if is_cancelled(cancel) { .Err(.Cancelled) } else { .Err(.Network { detail: e.describe() }) }
+    }
+}
+
+priv fn next_chunk_maybe_cancel(
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Result<Option<Vec<u8>>, UpdateError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if is_cancelled(cancel) { return .Err(.Cancelled) }
+    let res = match cancel {
+        .Some(tok) => try stream.next_chunk_with_cancel(tok)
+        .None => try stream.next_chunk()
+    }
+    match res {
+        .Ok(c) => .Ok(c)
+        .Err(e) => if is_cancelled(cancel) { .Err(.Cancelled) } else { .Err(.Network { detail: e.describe() }) }
+    }
+}
+
+priv fn fetch_https_bytes(
+    initial_url: str,
+    accept: str,
+    max_bytes: u64,
+    timeout: http.ClientTimeout,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Result<Vec<u8>, UpdateError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let cur_url = match validate_update_url(initial_url, .Entry) {
+        .Ok(u) => u
+        .Err(e) => return .Err(e)
+    }
+    let hops: u32 = 0u32
+    while hops <= MAX_UPDATE_REDIRECTS {
+        if check_cancelled(cancel) is .Err(e) { return .Err(e) }
+        let req = match build_get_request(cur_url, accept, timeout) {
+            .Ok(r) => r
+            .Err(e) => return .Err(e)
+        }
+        let cfg = http.StreamConfig {
+            allow_http: false
+            allow_private_ips: false
+            max_body_bytes: .Some(max_bytes)
+            ..http.StreamConfig.default()
+        }
+        let stream = match open_stream_maybe_cancel(req, cfg, cancel) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        if !stream.is_tls() {
+            http.HttpStream.close(move stream)
+            return .Err(.InvalidUrl { url: cur_url, reason: "TLS was not established" })
+        }
+        if stream.is_redirect() {
+            let loc = stream.header("location") ?? ""
+            http.HttpStream.close(move stream)
+            if hops == MAX_UPDATE_REDIRECTS { return .Err(.TooManyRedirects) }
+            cur_url = match resolve_redirect_url(cur_url, loc) {
+                .Ok(next) => next
+                .Err(e) => return .Err(e)
+            }
+            hops += 1u32
+            continue
+        }
+        let status = stream.status()
+        if !stream.is_ok() {
+            http.HttpStream.close(move stream)
+            return .Err(.HttpStatus { status, url: cur_url })
+        }
+        let out = std.bytes.Bytes.new()
+        loop {
+            let chunk_opt = match next_chunk_maybe_cancel(mut stream, cancel) {
+                .Ok(c) => c
+                .Err(e) => {
+                    http.HttpStream.close(move stream)
+                    return .Err(e)
+                }
+            }
+            let .Some(chunk) = move chunk_opt else { break }
+            if out.len() + chunk.len() > max_bytes {
+                http.HttpStream.close(move stream)
+                return .Err(.Network { detail: "response exceeded size limit" })
+            }
+            out.push_bytes(chunk.view_of())
+        }
+        http.HttpStream.close(move stream)
+        return .Ok(out.into_vec())
+    }
+    .Err(.TooManyRedirects)
+}
+
+priv fn download_https_to_file(
+    initial_url: str,
+    dest_path: str,
+    max_bytes: u64,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Result<(u64, str), UpdateError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.tasks.Tasks } {
+    let cur_url = match validate_update_url(initial_url, .Entry) {
+        .Ok(u) => u
+        .Err(e) => return .Err(e)
+    }
+    let hops: u32 = 0u32
+    while hops <= MAX_UPDATE_REDIRECTS {
+        if check_cancelled(cancel) is .Err(e) { return .Err(e) }
+        let req = match build_get_request(cur_url, "application/octet-stream", download_timeout()) {
+            .Ok(r) => r
+            .Err(e) => return .Err(e)
+        }
+        let cfg = http.StreamConfig {
+            allow_http: false
+            allow_private_ips: false
+            max_body_bytes: .Some(max_bytes)
+            ..http.StreamConfig.default()
+        }
+        let stream = match open_stream_maybe_cancel(req, cfg, cancel) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        if !stream.is_tls() {
+            http.HttpStream.close(move stream)
+            return .Err(.InvalidUrl { url: cur_url, reason: "TLS was not established" })
+        }
+        if stream.is_redirect() {
+            let loc = stream.header("location") ?? ""
+            http.HttpStream.close(move stream)
+            if hops == MAX_UPDATE_REDIRECTS { return .Err(.TooManyRedirects) }
+            cur_url = match resolve_redirect_url(cur_url, loc) {
+                .Ok(next) => next
+                .Err(e) => return .Err(e)
+            }
+            hops += 1u32
+            continue
+        }
+        let status = stream.status()
+        if !stream.is_ok() {
+            http.HttpStream.close(move stream)
+            return .Err(.HttpStatus { status, url: cur_url })
+        }
+
+        let fd = match (try std.sys.Fs.open(dest_path, .CreateNew)) {
+            .Ok(f) => f
+            .Err(_) => {
+                http.HttpStream.close(move stream)
+                return .Err(.InstallFailed { detail: "could not create temporary download file" })
+            }
+        }
+        let hasher = std.crypto.Sha256.new()
+        let total: u64 = 0u64
+        loop {
+            let chunk_opt = match next_chunk_maybe_cancel(mut stream, cancel) {
+                .Ok(c) => c
+                .Err(e) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    http.HttpStream.close(move stream)
+                    return .Err(e)
+                }
+            }
+            let .Some(chunk) = move chunk_opt else { break }
+            if total + chunk.len() > max_bytes {
+                std.sys.Fs.close_quiet(move fd)
+                http.HttpStream.close(move stream)
+                return .Err(.Network { detail: "downloaded archive exceeded size limit" })
+            }
+            if (try std.sys.Fs.write_all(fd, chunk.view_of())) is .Err(_) {
+                std.sys.Fs.close_quiet(move fd)
+                http.HttpStream.close(move stream)
+                return .Err(.InstallFailed { detail: "failed writing downloaded archive to disk" })
+            }
+            hasher.update(chunk.view_of())
+            total += chunk.len()
+        }
+        let sync_res = try std.sys.Fs.sync(fd, .Stable)
+        let close_res = try std.sys.Fs.close(move fd)
+        http.HttpStream.close(move stream)
+        if sync_res is .Err(_) || close_res is .Err(_) {
+            return .Err(.InstallFailed { detail: "failed flushing downloaded archive to disk" })
+        }
+        return .Ok((total, encode_hex_32(hasher.finish())))
+    }
+    .Err(.TooManyRedirects)
+}
+
+/// Fetches `latest.json` and compares the release version against `current_version`.
+pub fn check_for_updates(
+    manifest_url: str,
+    current_version: str,
+    target: str,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Result<UpdateCheckOutcome, UpdateError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let raw = match fetch_https_bytes(manifest_url, "application/json", MAX_MANIFEST_BYTES, manifest_timeout(), cancel) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let manifest = match parse_release_manifest(raw.view_of(), target) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let newer = match is_newer_version(current_version, manifest.version) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    if !newer {
+        return .Ok(.UpToDate { current: current_version.clone(), latest: manifest.version.clone() })
+    }
+    .Ok(.Available { manifest })
+}
+
+// ---- Startup rate-limiting, state paths, and DB safety ------------------------------------------
+
+/// Returns `true` when `READ_READ_NO_UPDATE_CHECK` opts out of automatic startup checks.
+pub fn auto_update_disabled_by_env() -> bool needs { std.sys.Env } {
+    if std.os.env_bytes("READ_READ_NO_UPDATE_CHECK") is .Some(b) {
+        if (try b.to_str()) is .Ok(raw) {
+            let v = ascii_lower(raw.trim().clone())
+            if !v.is_empty() && v != "0" && v != "false" && v != "no" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Dedicated updater state file path (independent of custom `--db` paths and outside `.app`).
+pub fn default_updater_state_path() -> Option<str> needs { std.sys.Env } {
+    if !std.os.macos() {
+        if std.os.env_bytes("XDG_STATE_HOME") is .Some(b) {
+            if (try b.to_str()) is .Ok(xdg) {
+                let trimmed = xdg.trim()
+                if !trimmed.is_empty() { return .Some("$trimmed/read-read/last-update-check.txt") }
+            }
+        }
+    }
+    if std.os.env_bytes("HOME") is .Some(b) {
+        if (try b.to_str()) is .Ok(home) {
+            let trimmed = home.trim()
+            if !trimmed.is_empty() {
+                if std.os.target() is .MacOs {
+                    return .Some("$trimmed/Library/Application Support/read-read/updater/last-update-check.txt")
+                }
+                return .Some("$trimmed/.local/state/read-read/last-update-check.txt")
+            }
+        }
+    }
+    .None
+}
+
+priv fn canonical_or_normalized(path: str) -> str needs { std.sys.Fs } {
+    if (try std.path.resolve(path)) is .Ok(abs) { return abs }
+    if parent_dir(path) is .Some(p) {
+        if (try std.path.resolve(p)) is .Ok(abs_p) {
+            let leaf = match (try std.path.file_name(path)) {
+                .Ok(name) => name
+                .Err(_) => ""
+            }
+            if !leaf.is_empty() { return std.path.normalize("$abs_p/$leaf") }
+        }
+    }
+    std.path.normalize(path)
+}
+
+priv fn same_file_identity(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(a)) is .Ok(sa) {
+        if (try std.sys.Fs.stat(b)) is .Ok(sb) {
+            if sa.inode != 0u64 && sb.inode != 0u64 {
+                return sa.dev == sb.dev && sa.inode == sb.inode && sa.inode_hi == sb.inode_hi
+            }
+        }
+    }
+    false
+}
+
+priv fn norm_path_for_compare(path: str) -> str needs { std.sys.Fs } {
+    let norm = canonical_or_normalized(path)
+    if std.os.target() is .MacOs { ascii_lower(norm) } else { norm }
+}
+
+/// Returns `true` if `path_a` and `path_b` refer to the same location (comparing both
+/// filesystem device/inode identities and normalized paths, case-insensitively on macOS).
+pub fn paths_collide(path_a: str, path_b: str) -> bool needs { std.sys.Fs } {
+    if same_file_identity(path_a, path_b) { return true }
+    norm_path_for_compare(path_a) == norm_path_for_compare(path_b)
+}
+
+/// Returns `true` if `candidate_path` equals `dir_path` or resides anywhere inside `dir_path`
+/// (checking both ancestor filesystem device/inode identities and normalized paths).
+pub fn path_is_inside_dir(candidate_path: str, dir_path: str) -> bool needs { std.sys.Fs } {
+    let norm_cand = norm_path_for_compare(candidate_path)
+    let norm_dir = norm_path_for_compare(dir_path)
+    if norm_dir.is_empty() || norm_cand.is_empty() { return false }
+    if norm_cand == norm_dir { return true }
+    let prefix = if norm_dir.ends_with("/") { norm_dir } else { "$norm_dir/" }
+    if norm_cand.starts_with(prefix) { return true }
+
+    // Also walk existing ancestors by (dev, inode) to catch case-insensitive aliases and symlinks.
+    if (try std.sys.Fs.stat(dir_path)) is .Ok(dir_st) {
+        if dir_st.inode != 0u64 {
+            let cur = candidate_path.clone()
+            let hops: u32 = 0u32
+            while hops < 64u32 {
+                if (try std.sys.Fs.stat(cur)) is .Ok(st) {
+                    if st.inode != 0u64 && st.dev == dir_st.dev && st.inode == dir_st.inode && st.inode_hi == dir_st.inode_hi {
+                        return true
+                    }
+                }
+                let .Some(p) = parent_dir(cur) else { break }
+                if p == cur { break }
+                cur = p
+                hops += 1u32
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when enough time has passed since the last recorded automatic check.
+pub fn should_run_auto_check(stamp_path: str, now_ns: i64, interval_ns: i64) -> bool needs { std.sys.Fs } {
+    if interval_ns <= 0i64 { return true }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(stamp_path)
+    let .Some(text) = text_opt else { return true }
+    let .Some(last_u64) = parse_u64_strict(text.trim().clone()) else { return true }
+    if last_u64 == 0u64 || last_u64 > std.i64.MAX.to_u64() { return true }
+    let last_ns = last_u64.to_i64()
+    if now_ns < last_ns { return true }
+    now_ns - last_ns >= interval_ns
+}
+
+/// Records the timestamp of an automatic update check, refusing to overwrite `db_path`.
+pub fn record_auto_check(stamp_path: str, db_path: str, now_ns: i64) -> bool needs { std.sys.Fs } {
+    if now_ns <= 0i64 || paths_collide(stamp_path, db_path) { return false }
+    try {
+        ensure_parent_dir(stamp_path)?
+        std.sys.Fs.write(stamp_path, std.bytes.of_str("$now_ns\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// ---- ZIP archive preflight validation (runs BEFORE any extraction) ------------------------------
+
+priv fn is_safe_bundle_entry_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") { return false }
+    if path != MACOS_BUNDLE_NAME && !path.starts_with("$MACOS_BUNDLE_NAME/") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 0u8 || b < 32u8 || b == 127u8 { return false }
+    }
+    for seg in path.split("/") {
+        if seg == ".." || seg == "." { return false }
+    }
+    true
+}
+
+/// Preflights a downloaded `.zip` archive in memory BEFORE extraction:
+/// enforces entry count and inflated-size limits, restricts all entries to `read-read.app/`,
+/// rejects path traversal and Unix symlinks/special files, and confirms required bundle files exist.
+pub fn preflight_update_archive_bytes(data: [u8]) -> Result<(), UpdateError> {
+    let opts = zip.Options {
+        max_entries: MAX_ARCHIVE_ENTRIES
+        max_archive_bytes: MAX_ARCHIVE_BYTES
+        max_entry_bytes: MAX_ARCHIVE_ENTRY_BYTES
+        max_inflated_bytes: MAX_ARCHIVE_INFLATED_BYTES
+        max_inflate_bytes: MAX_ARCHIVE_ENTRY_BYTES
+    }
+    let arch = match (try zip.Archive.from_bytes_with(data, opts)) {
+        .Ok(a) => a
+        .Err(_) => return .Err(.InvalidBundle { reason: "archive failed ZIP safety or size limits" })
+    }
+    let has_plist = false
+    let has_exe = false
+    let total_inflated: u64 = 0u64
+    let expected_plist = "$MACOS_BUNDLE_NAME/Contents/Info.plist"
+    let expected_exe = "$MACOS_BUNDLE_NAME/Contents/MacOS/$MACOS_EXECUTABLE_NAME"
+    let scratch = zip.DecodeScratch.new()
+    let decoded: Vec<u8> = []
+    let entries = arch.entries()
+
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if !is_safe_bundle_entry_path(entry.path) {
+            return .Err(.InvalidBundle { reason: "archive contains unsafe path: ${entry.path}" })
+        }
+        // Reject Unix symlinks and special device/fifo/socket entries in ZIP external attributes.
+        let unix_mode = (entry.external_attrs >> 16u32) & 0o170000u32
+        if unix_mode == 0o120000u32 {
+            return .Err(.InvalidBundle { reason: "archive contains symlink entry: ${entry.path}" })
+        }
+        if unix_mode != 0u32 && unix_mode != 0o100000u32 && unix_mode != 0o040000u32 {
+            return .Err(.InvalidBundle { reason: "archive contains special file entry: ${entry.path}" })
+        }
+        // Decode every entry with bounded limits to verify actual inflated size and CRC32
+        // before handing the archive to /usr/bin/ditto.
+        decoded.clear()
+        let actual_size = match (try arch.bytes_at_into(i, opts, mut scratch, mut decoded)) {
+            .Ok(sz) => sz
+            .Err(_) => return .Err(.InvalidBundle { reason: "archive entry failed integrity or size check: ${entry.path}" })
+        }
+        if actual_size > MAX_ARCHIVE_ENTRY_BYTES
+            || total_inflated > MAX_ARCHIVE_INFLATED_BYTES - actual_size {
+            return .Err(.InvalidBundle { reason: "archive exceeds maximum expanded size" })
+        }
+        total_inflated += actual_size
+        if entry.path == expected_plist { has_plist = true }
+        if entry.path == expected_exe { has_exe = true }
+    }
+    if !has_plist || !has_exe {
+        return .Err(.InvalidBundle { reason: "archive does not contain a complete $MACOS_BUNDLE_NAME bundle" })
+    }
+    .Ok(())
+}
+
+priv fn preflight_update_archive(archive_path: str) -> Result<(), UpdateError> needs { std.sys.Fs } {
+    let st = match (try std.sys.Fs.stat(archive_path)) {
+        .Ok(s) => s
+        .Err(_) => return .Err(.InvalidBundle { reason: "could not stat downloaded archive" })
+    }
+    if !(st.kind is .File) || st.len == 0u64 || st.len > MAX_ARCHIVE_BYTES {
+        return .Err(.InvalidBundle { reason: "downloaded archive size is invalid" })
+    }
+    let bytes = match (try std.sys.Fs.read(archive_path)) {
+        .Ok(b) => b
+        .Err(_) => return .Err(.InvalidBundle { reason: "could not read downloaded archive for preflight" })
+    }
+    preflight_update_archive_bytes(bytes.view_of())
+}
+
+// ---- XML Info.plist parser, bundle validation, atomic swap, and relaunch ------------------------
+
+/// Extracts top-level `<key>` -> `<string>` entries from an Apple XML `Info.plist`,
+/// ignoring XML comments and nested `<array>`/`<dict>` subtrees.
+pub fn parse_plist_top_strings(xml_bytes: [u8]) -> Result<Map<str, str>, UpdateError> {
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+    let out: Map<str, str> = Map.new()
+    let depth: u32 = 0u32
+    let in_root_dict = false
+    let cur_elem: str = ""
+    let pending_key: Option<str> = .None
+    let text_buf = std.bytes.Bytes.new()
+
+    loop {
+        let step = match (try sc.next()) {
+            .Ok(s) => s
+            .Err(_) => return .Err(.InvalidBundle { reason: "Info.plist is malformed XML" })
+        }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = match (try std.text.from_utf8_slice(token.local(buf))) {
+                            .Ok(n) => n
+                            .Err(_) => return .Err(.InvalidBundle { reason: "Info.plist contains invalid UTF-8 tag" })
+                        }
+                        depth += 1u32
+                        if depth == 2u32 && name == "dict" {
+                            in_root_dict = true
+                        } else if in_root_dict && depth == 3u32 {
+                            cur_elem = name
+                            text_buf.clear()
+                        }
+                    }
+                    .EmptyTag => {
+                        if in_root_dict && depth == 2u32 {
+                            // Empty value clears any pending key so subsequent strings cannot bind to it.
+                            pending_key = .None
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if in_root_dict && depth == 3u32 && (cur_elem == "key" || cur_elem == "string") {
+                            text_buf.push_bytes(token.content(buf))
+                        }
+                    }
+                    .EndTag => {
+                        let name = match (try std.text.from_utf8_slice(token.local(buf))) {
+                            .Ok(n) => n
+                            .Err(_) => return .Err(.InvalidBundle { reason: "Info.plist contains invalid UTF-8 tag" })
+                        }
+                        if in_root_dict && depth == 3u32 {
+                            if name == "key" {
+                                pending_key = .Some(xml.decode(text_buf.view_of()).trim().clone())
+                            } else if name == "string" {
+                                if pending_key.clone() is .Some(k) {
+                                    out.insert(k, xml.decode(text_buf.view_of()).trim().clone())
+                                    pending_key = .None
+                                }
+                            } else {
+                                pending_key = .None
+                            }
+                            cur_elem = ""
+                            text_buf.clear()
+                        } else if depth == 2u32 && name == "dict" {
+                            in_root_dict = false
+                        }
+                        if depth > 0u32 { depth -= 1u32 }
+                    }
+                    .Comment | .Pi | .Declaration => ()
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Given a resolved executable path like `/Applications/read-read.app/Contents/MacOS/read-read`,
+/// returns `.Some("/Applications/read-read.app")`. Returns `.None` if not inside a `.app` bundle.
+pub fn app_bundle_from_exe_path(exe_path: str) -> Option<str> {
+    let .Some(macos_dir) = parent_dir(exe_path) else { return .None }
+    if !macos_dir.ends_with("/Contents/MacOS") { return .None }
+    let .Some(contents_dir) = parent_dir(macos_dir) else { return .None }
+    let .Some(bundle_dir) = parent_dir(contents_dir) else { return .None }
+    if !bundle_dir.ends_with(".app") { return .None }
+    .Some(bundle_dir)
+}
+
+/// Returns the `.app` bundle containing the running executable, if any.
+pub fn running_app_bundle() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let exe = match (try std.sys.Process.self_path()) {
+        .Ok(p) => p
+        .Err(_) => return .None
+    }
+    let resolved = match (try std.path.resolve(exe)) {
+        .Ok(abs) => abs
+        .Err(_) => exe
+    }
+    app_bundle_from_exe_path(resolved)
+}
+
+/// Safely removes a backup bundle directory ONLY after verifying it is a real directory
+/// belonging to `read-read` (`CFBundleIdentifier == MACOS_BUNDLE_ID`) and does not contain `db_path`.
+pub fn safe_remove_owned_backup(backup_path: str, db_path: str) -> bool needs { std.sys.Fs } {
+    let st = match (try std.sys.Fs.stat(backup_path)) {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    if !(st.kind is .Dir) { return false }
+    if path_is_inside_dir(db_path, backup_path) { return false }
+    if validate_live_bundle_identity(backup_path).is_err() { return false }
+    try {
+        std.sys.Fs.remove_tree(backup_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Removes any retained previous-version backup left after a successful atomic swap
+/// once the updated app has hydrated and opened its window cleanly.
+pub fn cleanup_previous_bundle(db_path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let .Some(bundle) = running_app_bundle() else { return false }
+    let .Some(parent) = parent_dir(bundle) else { return false }
+    safe_remove_owned_backup("$parent/$PREVIOUS_BUNDLE_BACKUP_NAME", db_path)
+}
+
+/// Recursively verifies no symlinks or special files exist inside an extracted `.app` bundle.
+priv fn reject_symlinks_in_tree(dir: str, depth: u32) -> Result<(), UpdateError> needs { std.sys.Fs } {
+    if depth > 16u32 {
+        return .Err(.InvalidBundle { reason: "bundle directory nesting exceeds limit" })
+    }
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(list) => list
+        .Err(_) => return .Err(.InvalidBundle { reason: "could not inspect extracted bundle directory" })
+    }
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." { continue }
+        let full = "$dir/${entry.name}"
+        let st = match (try std.sys.Fs.stat(full)) {
+            .Ok(s) => s
+            .Err(_) => return .Err(.InvalidBundle { reason: "could not stat bundle entry ${entry.name}" })
+        }
+        match st.kind {
+            .Symlink => return .Err(.InvalidBundle { reason: "unexpected symlink in bundle: ${entry.name}" })
+            .Dir => {
+                if reject_symlinks_in_tree(full, depth + 1u32) is .Err(e) { return .Err(e) }
+            }
+            .File => ()
+            .Other => return .Err(.InvalidBundle { reason: "unexpected special file in bundle: ${entry.name}" })
+        }
+    }
+    .Ok(())
+}
+
+/// Checks whether the first 4 bytes of an executable are a valid 64-bit or universal Mach-O header.
+pub fn has_macho_magic(head: [u8]) -> bool {
+    if head.len < 4u64 { return false }
+    let b0 = head[0u64]
+    let b1 = head[1u64]
+    let b2 = head[2u64]
+    let b3 = head[3u64]
+    // MH_MAGIC_64 (LE: cf fa ed fe, BE: fe ed fa cf) or FAT_MAGIC (ca fe ba be / be ba fe ca).
+    (b0 == 0xcfu8 && b1 == 0xfau8 && b2 == 0xedu8 && b3 == 0xfeu8)
+        || (b0 == 0xfeu8 && b1 == 0xedu8 && b2 == 0xfau8 && b3 == 0xcfu8)
+        || (b0 == 0xcau8 && b1 == 0xfeu8 && b2 == 0xbau8 && b3 == 0xbeu8)
+        || (b0 == 0xbeu8 && b1 == 0xbau8 && b2 == 0xfeu8 && b3 == 0xcau8)
+}
+
+/// Validates that an existing live `.app` bundle actually identifies itself as `read-read`
+/// before replacing it.
+pub fn validate_live_bundle_identity(bundle_dir: str) -> Result<(), UpdateError> needs { std.sys.Fs } {
+    let plist_path = "$bundle_dir/Contents/Info.plist"
+    let plist_bytes = match (try std.sys.Fs.read(plist_path)) {
+        .Ok(b) => b
+        .Err(_) => return .Err(.InstallFailed { detail: "could not read live bundle Info.plist" })
+    }
+    let fields = match parse_plist_top_strings(plist_bytes.view_of()) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    if fields.lookup("CFBundleIdentifier") != .Some(MACOS_BUNDLE_ID) {
+        return .Err(.InstallFailed { detail: "live bundle identifier does not match $MACOS_BUNDLE_ID" })
+    }
+    .Ok(())
+}
+
+/// Validates the structure, parsed XML `Info.plist` keys, executable permissions, and
+/// binary header of an extracted `read-read.app` bundle BEFORE replacing the live installation.
+pub fn validate_extracted_bundle(bundle_dir: str, expected_version: str, require_macho: bool) -> Result<(), UpdateError> needs { std.sys.Fs } {
+    let expected_short = match short_version_of(expected_version) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let root_st = match (try std.sys.Fs.stat(bundle_dir)) {
+        .Ok(s) => s
+        .Err(_) => return .Err(.InvalidBundle { reason: "extracted bundle directory is missing" })
+    }
+    if !(root_st.kind is .Dir) {
+        return .Err(.InvalidBundle { reason: "extracted bundle is not a directory" })
+    }
+    if reject_symlinks_in_tree(bundle_dir, 0u32) is .Err(e) { return .Err(e) }
+
+    let plist_path = "$bundle_dir/Contents/Info.plist"
+    let plist_st = match (try std.sys.Fs.stat(plist_path)) {
+        .Ok(s) => s
+        .Err(_) => return .Err(.InvalidBundle { reason: "Contents/Info.plist is missing" })
+    }
+    if !(plist_st.kind is .File) || plist_st.len == 0u64 || plist_st.len > MAX_MANIFEST_BYTES {
+        return .Err(.InvalidBundle { reason: "Contents/Info.plist is invalid" })
+    }
+    let plist_bytes = match (try std.sys.Fs.read(plist_path)) {
+        .Ok(b) => b
+        .Err(_) => return .Err(.InvalidBundle { reason: "Contents/Info.plist could not be read" })
+    }
+    let fields = match parse_plist_top_strings(plist_bytes.view_of()) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    if fields.lookup("CFBundleIdentifier") != .Some(MACOS_BUNDLE_ID) {
+        return .Err(.InvalidBundle { reason: "Info.plist CFBundleIdentifier mismatch" })
+    }
+    if fields.lookup("CFBundleExecutable") != .Some(MACOS_EXECUTABLE_NAME) {
+        return .Err(.InvalidBundle { reason: "Info.plist CFBundleExecutable mismatch" })
+    }
+    if fields.lookup("CFBundleShortVersionString") != .Some(expected_short.clone()) {
+        return .Err(.InvalidBundle { reason: "Info.plist CFBundleShortVersionString does not match $expected_short" })
+    }
+    if fields.lookup("ReadReadVersion") != .Some(expected_version.clone()) {
+        return .Err(.InvalidBundle { reason: "Info.plist ReadReadVersion does not match $expected_version" })
+    }
+
+    let exe_path = "$bundle_dir/Contents/MacOS/$MACOS_EXECUTABLE_NAME"
+    let exe_st = match (try std.sys.Fs.stat(exe_path)) {
+        .Ok(s) => s
+        .Err(_) => return .Err(.InvalidBundle { reason: "Contents/MacOS/$MACOS_EXECUTABLE_NAME is missing" })
+    }
+    if !(exe_st.kind is .File) || exe_st.len < 4u64 {
+        return .Err(.InvalidBundle { reason: "Contents/MacOS/$MACOS_EXECUTABLE_NAME is empty or invalid" })
+    }
+    if exe_st.mode != 0u16 && (exe_st.mode & 0o111u16) == 0u16 {
+        return .Err(.InvalidBundle { reason: "Contents/MacOS/$MACOS_EXECUTABLE_NAME is not executable" })
+    }
+    if require_macho {
+        let fd = match (try std.sys.Fs.open(exe_path, .Read)) {
+            .Ok(f) => f
+            .Err(_) => return .Err(.InvalidBundle { reason: "could not open extracted executable" })
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let head = std.bytes.Bytes.with_capacity(4u64)
+        let _ = match (try std.sys.Fs.read_some_max(fd, mut head, 4u64)) {
+            .Ok(n) => n
+            .Err(_) => return .Err(.InvalidBundle { reason: "could not read extracted executable header" })
+        }
+        if !has_macho_magic(head.view_of()) {
+            return .Err(.InvalidBundle { reason: "extracted executable is not a valid Mach-O binary" })
+        }
+    }
+    .Ok(())
+}
+
+/// Independent macOS OS-level SHA-256 check using `/usr/bin/shasum -a 256` (Apple CommonCrypto).
+priv fn verify_file_sha256_system_macos(
+    path: str,
+    expected_hex: str,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Result<(), UpdateError> needs { std.sys.Process, std.tasks.Tasks } {
+    let cmd = std.sys.command("/usr/bin/shasum")
+    std.sys.arg(mut cmd, "-a")
+    std.sys.arg(mut cmd, "256")
+    std.sys.arg(mut cmd, path)
+    let out = match run_command_cancellable(cmd, 30_000u64, cancel) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        return .Err(.InstallFailed { detail: "system shasum verification failed" })
+    }
+    let trimmed = out.stdout.trim()
+    if trimmed.len() < 64u64 {
+        return .Err(.InstallFailed { detail: "unexpected output from system shasum" })
+    }
+    let got = match validate_sha256_hex(trimmed[..64u64].clone()) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    if !sha256_hex_eq(expected_hex, got) {
+        return .Err(.ChecksumMismatch { expected: expected_hex.clone(), actual: got })
+    }
+    .Ok(())
+}
+
+/// Verifies the macOS code signature of the staged bundle before swapping it into place.
+priv fn verify_macos_codesign(
+    bundle_dir: str,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Result<(), UpdateError> needs { std.sys.Process, std.tasks.Tasks } {
+    let cmd = std.sys.command("/usr/bin/codesign")
+    std.sys.arg(mut cmd, "--verify")
+    std.sys.arg(mut cmd, "--deep")
+    std.sys.arg(mut cmd, "--strict")
+    std.sys.arg(mut cmd, bundle_dir)
+    let out = match run_command_cancellable(cmd, 30_000u64, cancel) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        return .Err(.InvalidBundle { reason: "codesign --verify failed on extracted bundle" })
+    }
+    .Ok(())
+}
+
+/// Two-step bundle replacement with explicit rollback callback (exercised directly in unit tests).
+/// Retains `backup_bundle` on disk until the newly installed app cleans it up on healthy startup.
+pub fn swap_bundle_with_mover(
+    live_bundle: str,
+    staged_bundle: str,
+    backup_bundle: str,
+    move_dir: |str, str| -> Result<(), str>,
+) -> Result<(), UpdateError> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(live_bundle)) {
+        .Ok(st) => if !(st.kind is .Dir) {
+            return .Err(.InstallFailed { detail: "live bundle path is not a directory" })
+        }
+        .Err(_) => return .Err(.InstallFailed { detail: "live bundle path does not exist" })
+    }
+    match (try std.sys.Fs.stat(staged_bundle)) {
+        .Ok(st) => if !(st.kind is .Dir) {
+            return .Err(.InvalidBundle { reason: "staged bundle path is not a directory" })
+        }
+        .Err(_) => return .Err(.InvalidBundle { reason: "staged bundle path does not exist" })
+    }
+
+    if move_dir(live_bundle, backup_bundle) is .Err(msg) {
+        return .Err(.InstallFailed { detail: "could not move existing app bundle: $msg" })
+    }
+
+    if move_dir(staged_bundle, live_bundle) is .Err(msg) {
+        if move_dir(backup_bundle, live_bundle).is_ok() {
+            return .Err(.InstallFailed { detail: "could not move new app bundle ($msg); restored previous version" })
+        }
+        return .Err(.InstallFailed { detail: "could not move new app bundle ($msg) and rollback failed (backup at $backup_bundle)" })
+    }
+    .Ok(())
+}
+
+/// Named paths for an atomic `.app` bundle replacement (prevents parameter transposition).
+pub struct BundleSwapPaths {
+    live: str
+    staged: str
+    backup: str
+    db_path: str
+}
+
+/// Atomically swaps `paths.staged` into `paths.live` using macOS `renamex_np(..., RENAME_SWAP)`
+/// on macOS (single-kernel-op swap with zero missing-app window), retaining the previous bundle
+/// at `paths.backup` until the updated app confirms healthy startup.
+/// Returns `.Ok(true)` if the previous bundle was safely moved to `paths.backup`, or `.Ok(false)`
+/// if the swap succeeded but the previous bundle remains at `paths.staged` (caller must not delete it).
+pub fn atomic_swap_bundle(
+    paths: BundleSwapPaths,
+) -> Result<bool, UpdateError> needs { std.sys.Fs, std.sys.FsSys } {
+    if (try std.sys.Fs.exists(paths.backup)) == .Ok(true) {
+        if !safe_remove_owned_backup(paths.backup, paths.db_path) {
+            return .Err(.InstallFailed { detail: "cannot safely clear existing backup path ${paths.backup}" })
+        }
+    }
+    if std.os.target() is .MacOs {
+        match (try std.sys.Fs.stat(paths.live)) {
+            .Ok(st) => if !(st.kind is .Dir) { return .Err(.InstallFailed { detail: "live bundle is not a directory" }) }
+            .Err(_) => return .Err(.InstallFailed { detail: "live bundle does not exist" })
+        }
+        match (try std.sys.Fs.stat(paths.staged)) {
+            .Ok(st) => if !(st.kind is .Dir) { return .Err(.InvalidBundle { reason: "staged bundle is not a directory" }) }
+            .Err(_) => return .Err(.InvalidBundle { reason: "staged bundle does not exist" })
+        }
+        let swap_res = try std.sys.FsSys.renamex_np(paths.live, paths.staged, std.os.RENAME_SWAP)
+        if swap_res is .Err(_) {
+            return .Err(.InstallFailed { detail: "atomic renamex_np swap failed (check folder permissions)" })
+        }
+        // The previous live bundle now lives at `paths.staged`; move it to `paths.backup`.
+        // If moving it fails, return Ok(false) so the caller preserves `staging_dir` instead of deleting the backup.
+        let retained = try {
+            std.sys.Fs.rename(paths.staged, paths.backup)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return .Ok(retained)
+    }
+
+    match swap_bundle_with_mover(paths.live, paths.staged, paths.backup, |from: str, to: str| -> Result<(), str> {
+        match (try std.sys.Fs.rename(from, to)) {
+            .Ok(_) => .Ok(())
+            .Err(_) => .Err("rename failed")
+        }
+    }) {
+        .Ok(_) => .Ok(true)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Extracts a preflighted macOS `.zip` archive using `/usr/bin/ditto` (cancellable).
+priv fn extract_macos_zip(
+    archive_path: str,
+    extract_dir: str,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Result<(), UpdateError> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    if (try std.sys.Fs.create_dir_mode(extract_dir, 0o700u32)) is .Err(_) {
+        return .Err(.InstallFailed { detail: "could not create exclusive extraction directory" })
+    }
+    let cmd = std.sys.command("/usr/bin/ditto")
+    std.sys.arg(mut cmd, "-x")
+    std.sys.arg(mut cmd, "-k")
+    std.sys.arg(mut cmd, archive_path)
+    std.sys.arg(mut cmd, extract_dir)
+    let out = match run_command_cancellable(cmd, 60_000u64, cancel) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    match out.status {
+        .Code { code } => if code == 0u8 { .Ok(()) } else {
+            .Err(.InstallFailed { detail: "ditto failed to extract update archive (exit $code)" })
+        }
+        .Signal { .. } | .Unknown => .Err(.InstallFailed { detail: "ditto terminated abnormally while extracting update" })
+    }
+}
+
+/// Downloads, verifies SHA-256 (against `latest.json`, `SHA256SUMS.txt`, and Apple CommonCrypto
+/// `shasum`), preflights ZIP entries, extracts, validates `Info.plist`/Mach-O/`codesign`, and
+/// atomically swaps `live_bundle`. Refuses to proceed if `db_path` resides inside `live_bundle`.
+pub fn download_and_install_update(
+    manifest: ReleaseManifest,
+    live_bundle: str,
+    db_path: str,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Result<str, UpdateError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.tasks.Tasks } {
+    if !std.os.macos() {
+        return .Err(.UnsupportedPlatform { detail: "Automatic in-place installation is currently supported only for macOS .app bundles." })
+    }
+    if path_is_inside_dir(db_path, live_bundle) {
+        return .Err(.InstallFailed { detail: "refusing update because database \"$db_path\" resides inside the app bundle" })
+    }
+    if validate_live_bundle_identity(live_bundle) is .Err(e) { return .Err(e) }
+    let .Some(parent) = parent_dir(live_bundle) else {
+        return .Err(.InstallFailed { detail: "could not determine parent directory of $live_bundle" })
+    }
+    if check_cancelled(cancel) is .Err(e) { return .Err(e) }
+
+    // Mandatory cross-check against SHA256SUMS.txt before downloading the archive.
+    let cs_bytes = match fetch_https_bytes(manifest.checksums_url, "text/plain", MAX_MANIFEST_BYTES, manifest_timeout(), cancel) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let cs_text = match (try std.text.from_utf8_slice(cs_bytes.view_of())) {
+        .Ok(t) => t
+        .Err(_) => return .Err(.InvalidManifest { reason: "SHA256SUMS.txt is not valid UTF-8" })
+    }
+    let sums_sha = match parse_sha256sums(cs_text, manifest.asset.filename) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    if !sha256_hex_eq(sums_sha, manifest.asset.sha256) {
+        return .Err(.ChecksumMismatch { expected: sums_sha, actual: manifest.asset.sha256.clone() })
+    }
+    if check_cancelled(cancel) is .Err(e) { return .Err(e) }
+
+    // Create an exclusive 0700 staging directory in the same parent volume (never follows symlinks).
+    let pid = std.sys.Process.pid()
+    let ts = std.time.wall_ns()
+    let staging_dir = "$parent/.read-read-update-${pid}_$ts"
+    if (try std.sys.Fs.create_dir_mode(staging_dir, 0o700u32)) is .Err(_) {
+        return .Err(.InstallFailed { detail: "cannot write to $parent (move read-read.app to a writable Applications folder or update manually)" })
+    }
+    let keep_staging = false
+    defer {
+        if !keep_staging {
+            let _cleaned = try {
+                std.sys.Fs.remove_tree(staging_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+
+    let archive_path = "$staging_dir/${manifest.asset.filename}"
+    let (written_bytes, streamed_sha) = match download_https_to_file(manifest.asset.url, archive_path, MAX_ARCHIVE_BYTES, cancel) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if check_cancelled(cancel) is .Err(e) { return .Err(e) }
+
+    if manifest.asset.size is .Some(expected_size) {
+        if written_bytes != expected_size {
+            return .Err(.InstallFailed { detail: "downloaded archive size ($written_bytes) did not match manifest ($expected_size)" })
+        }
+    }
+
+    // Verify streamed hash, Blood disk re-read hash, and independent macOS CommonCrypto shasum.
+    if !sha256_hex_eq(manifest.asset.sha256, streamed_sha) {
+        return .Err(.ChecksumMismatch { expected: manifest.asset.sha256.clone(), actual: streamed_sha })
+    }
+    if verify_file_sha256(archive_path, manifest.asset.sha256) is .Err(e) { return .Err(e) }
+    if verify_file_sha256_system_macos(archive_path, manifest.asset.sha256, cancel) is .Err(e) { return .Err(e) }
+    if check_cancelled(cancel) is .Err(e) { return .Err(e) }
+
+    // Preflight ZIP central directory (entry limits, inflated size, path containment, no symlinks)
+    // BEFORE invoking ditto.
+    if preflight_update_archive(archive_path) is .Err(e) { return .Err(e) }
+    if check_cancelled(cancel) is .Err(e) { return .Err(e) }
+
+    let extract_dir = "$staging_dir/extracted"
+    if extract_macos_zip(archive_path, extract_dir, cancel) is .Err(e) { return .Err(e) }
+    if check_cancelled(cancel) is .Err(e) { return .Err(e) }
+
+    let staged_bundle = "$extract_dir/$MACOS_BUNDLE_NAME"
+    if validate_extracted_bundle(staged_bundle, manifest.version, true) is .Err(e) { return .Err(e) }
+    if verify_macos_codesign(staged_bundle, cancel) is .Err(e) { return .Err(e) }
+    if check_cancelled(cancel) is .Err(e) { return .Err(e) }
+
+    // Commit phase: atomic RENAME_SWAP into live_bundle, retaining previous version until next launch.
+    let backup_bundle = "$parent/$PREVIOUS_BUNDLE_BACKUP_NAME"
+    match atomic_swap_bundle(BundleSwapPaths {
+        live: live_bundle.clone()
+        staged: staged_bundle
+        backup: backup_bundle
+        db_path: db_path.clone()
+    }) {
+        .Ok(retained_at_backup) => {
+            if !retained_at_backup { keep_staging = true }
+            .Ok(live_bundle.clone())
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Spawns a detached macOS helper that waits briefly for the current process to exit
+/// (so SQLite closes cleanly) and then launches the newly installed `.app` bundle,
+/// preserving any explicit `--db` and `--no-update-check` flags.
+pub fn spawn_macos_relaunch(
+    bundle_path: str,
+    custom_db: Option<str>,
+    no_update_check: bool,
+) -> Result<(), UpdateError> needs { std.sys.Process } {
+    if !std.os.macos() {
+        return .Err(.UnsupportedPlatform { detail: "Relaunch is only supported on macOS." })
+    }
+    let pid = std.sys.Process.pid()
+    let script = "pid=\"$$1\"; app=\"$$2\"; shift 2; i=0; while kill -0 \"$$pid\" 2>/dev/null && [ \"$$i\" -lt 50 ]; do sleep 0.1; i=$$((i+1)); done; if [ \"$$#\" -gt 0 ]; then exec /usr/bin/open -n \"$$app\" --args \"$$@\"; else exec /usr/bin/open -n \"$$app\"; fi"
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "_")
+    std.sys.arg(mut cmd, "$pid")
+    std.sys.arg(mut cmd, bundle_path)
+    if custom_db is .Some(db) {
+        std.sys.arg(mut cmd, "--db")
+        std.sys.arg(mut cmd, db)
+    }
+    if no_update_check {
+        std.sys.arg(mut cmd, "--no-update-check")
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => c
+        .Err(_) => return .Err(.InstallFailed { detail: "update installed, but could not spawn relauncher; please reopen read-read" })
+    }
+    let detached = std.sys.IoChild.detach(move child)
+    match move detached {
+        .Ok(_) => .Ok(())
+        .Err(std.sys.IoDetachError { child: failed_child, .. }) => {
+            std.sys.IoChild.abort(move failed_child)
+            .Err(.InstallFailed { detail: "update installed, but could not detach relauncher; please reopen read-read" })
+        }
+    }
+}

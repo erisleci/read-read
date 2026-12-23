@@ -157,15 +157,26 @@ priv fn library_bar(s: State, mut v: ui.View<Msg>, narrow: bool, side: f32, um: 
             v.button_box("open", "Open book", fixed(button_w(um, "Open book")), fixed(36.0), look.primary, .RequestOpenBook)
         }
         if narrow {
-            v.col("find", ui.Box { w: .Fill, gap: 8.0 }) { mut v => library_tools(s, mut v, um, look) }
+            v.col("find", ui.Box { w: .Fill, gap: 8.0 }) { mut v => library_tools(s, mut v, true, um, look) }
         } else {
-            v.row("find", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v => library_tools(s, mut v, um, look) }
+            v.row("find", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v => library_tools(s, mut v, false, um, look) }
         }
     }
     rule(mut v, "bar_rule", look)
 }
 
-priv fn library_tools(s: State, mut v: ui.View<Msg>, um: UiMetrics, look: Look) {
+priv fn library_update_button(s: State, mut v: ui.View<Msg>, um: UiMetrics, look: Look) {
+    if !s.desktop_mode { return }
+    match s.update_status {
+        .Checking => off_button(mut v, "check_updates", "Checking…", button_w(um, "Checking…"), 32.0, look)
+        .Installing { .. } => off_button(mut v, "check_updates", "Updating…", button_w(um, "Updating…"), 32.0, look)
+        .Idle | .Available { .. } => {
+            v.button_box("check_updates", "Check for updates", fixed(button_w(um, "Check for updates")), fixed(32.0), look.ghost, .RequestCheckUpdate)
+        }
+    }
+}
+
+priv fn library_tools(s: State, mut v: ui.View<Msg>, narrow: bool, um: UiMetrics, look: Look) {
     v.stack("find", ui.Box { w: .Fill, h: fixed(36.0) }) { mut v =>
         v.field("search", "Search title or author", s.library_query, ui.FieldSpec { h: fixed(36.0), style: look.field }, |move value: str| -> Msg { .LibraryQueryChanged { value } })
         field_hint(mut v, s.library_query, "Search title or author", look)
@@ -174,6 +185,12 @@ priv fn library_tools(s: State, mut v: ui.View<Msg>, um: UiMetrics, look: Look) 
         sort_button(mut v, "recent", "Recent", .Recent, s.library_sort, um, look)
         sort_button(mut v, "title", "Title", .Title, s.library_sort, um, look)
         sort_button(mut v, "author", "Author", .Author, s.library_sort, um, look)
+        if !narrow { library_update_button(s, mut v, um, look) }
+    }
+    if narrow && s.desktop_mode {
+        v.row("updates", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            library_update_button(s, mut v, um, look)
+        }
     }
 }
 
@@ -184,6 +201,7 @@ priv fn sort_button(mut v: ui.View<Msg>, key: str, label: str, by: LibrarySort, 
 
 priv fn library_page(s: State, mut v: ui.View<Msg>, page_w: f32, narrow: bool, um: UiMetrics, look: Look) {
     let order = library_order(s)
+    inline_update_banner(s, mut v, page_w, um, look)
     if s.library_query.trim().is_empty() { continue_hero(s, mut v, page_w, narrow, um, look) }
     if order.is_empty() {
         v.col("none", ui.Box { w: .Fill }) { mut v =>

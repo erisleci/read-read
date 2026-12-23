@@ -39,6 +39,9 @@ pub fn settings_id(name: str) -> ui.Id {
 /// `go`, `cancel` or `mark_all` in the catch-up dialog.
 pub fn catch_up_id(name: str) -> ui.Id { ui.key("root").child("catch_up").child("center").child("middle").child("card").child("actions").child(name) }
 
+/// `install` or `dismiss` in the desktop update banner.
+pub fn update_banner_id(name: str) -> ui.Id { ui.key("root").child("update_banner").child("place").child("card").child("actions").child(name) }
+
 pub fn companion_id(sheet: bool) -> ui.Id {
     if sheet { ui.key("root").child("companion_sheet").child("companion") } else { ui.key("root").child("body").child("companion") }
 }
@@ -637,6 +640,66 @@ priv fn notice(s: State, mut v: ui.View<Msg>, vw: f32, center_x: f32, center_w: 
     }
 }
 
+/// Renders the body of the update banner card (shared by inline Library card and floating Reader pill).
+priv fn update_banner_card(s: State, mut v: ui.View<Msg>, w: f32, card_style: ui.StyleId, um: UiMetrics, look: Look) {
+    match s.update_status {
+        .Available { version, .. } => {
+            let action_label = "Update to v$version"
+            let install_w = button_w(um, action_label)
+            let dismiss_w: f32 = 76.0
+            let compact = w < 440.0
+            let headline = "Update v$version is available"
+            if compact {
+                v.col("card", ui.Box { w: fixed(w), gap: 8.0, pad: ui.Insets.xy(14.0, 10.0), style: card_style }) { mut v =>
+                    text_lines(mut v, "msg", headline, std.num.max(w - 28.0, 80.0), 19.0, um.strong, look.label_strong)
+                    v.row("actions", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+                        v.button_box("dismiss", "Dismiss", fixed(dismiss_w), fixed(32.0), look.button, .DismissUpdate)
+                        v.button_box("install", action_label, fixed(install_w), fixed(32.0), look.primary, .RequestInstallUpdate)
+                    }
+                }
+            } else {
+                let text_w = std.num.max(w - 28.0 - install_w - dismiss_w - 24.0, 80.0)
+                v.row("card", ui.Box { w: fixed(w), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 8.0), style: card_style }) { mut v =>
+                    text_lines(mut v, "msg", headline, text_w, 19.0, um.strong, look.label_strong)
+                    v.spacer("gap", .Fill, fixed(1.0))
+                    v.row("actions", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.button_box("install", action_label, fixed(install_w), fixed(32.0), look.primary, .RequestInstallUpdate)
+                        v.button_box("dismiss", "Dismiss", fixed(dismiss_w), fixed(32.0), look.button, .DismissUpdate)
+                    }
+                }
+            }
+        }
+        .Installing { version } => {
+            v.row("card", ui.Box { w: fixed(w), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 10.0), style: card_style }) { mut v =>
+                text_lines(mut v, "msg", "Downloading and installing v$version…", std.num.max(w - 28.0, 80.0), 19.0, um.strong, look.label_strong)
+            }
+        }
+        .Idle | .Checking => ()
+    }
+}
+
+/// Inline update banner rendered below the Library toolbar so it never obscures search or sort controls.
+priv fn inline_update_banner(s: State, mut v: ui.View<Msg>, page_w: f32, um: UiMetrics, look: Look) {
+    if !s.update_banner_visible() { return }
+    v.col("library_update_banner", ui.Box { w: fixed(page_w) }) { mut v =>
+        update_banner_card(s, mut v, page_w, look.card, um, look)
+    }
+}
+
+/// A non-intrusive desktop update banner, shown over the top of the reader when no notice is active.
+priv fn update_banner(s: State, mut v: ui.View<Msg>, vw: f32, center_x: f32, center_w: f32, um: UiMetrics, look: Look) {
+    if !s.status_notice.is_empty() || !s.update_banner_visible() { return }
+    let w = std.num.min(center_w - 24.0, 560.0)
+    let x = std.num.max(std.num.min(center_x + (center_w - w) * 0.5, vw - w - 12.0), 12.0)
+    v.col("update_banner", ui.Box { w: .Fill, h: .Fill, style: look.layer }) { mut v =>
+        v.spacer("down", fixed(1.0), fixed(HEADER_H + 8.0))
+        v.row("place", ui.Box { w: .Fill }) { mut v =>
+            v.spacer("lead", fixed(x), fixed(1.0))
+            update_banner_card(s, mut v, w, look.pill, um, look)
+        }
+    }
+}
+
 /// Says what was just confirmed, and takes it back for as long as it shows.
 priv fn undo_toast(s: State, mut v: ui.View<Msg>, l: ReaderLayout, um: UiMetrics, look: Look) {
     if s.undo.is_none() { return }
@@ -859,6 +922,7 @@ priv fn reader_screen(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
         if !sheet { selection_pill(s, mut v, l, hit, um, look) }
         undo_toast(s, mut v, l, um, look)
         notice(s, mut v, vw, l.center_x, l.center_w, um, look)
+        update_banner(s, mut v, vw, l.center_x, l.center_w, um, look)
         settings_popover(s, mut v, l, look)
         catch_up_dialog(s, mut v, l, um, look)
     }

@@ -2213,3 +2213,72 @@ test "Cyrillic hit testing selects the clicked word and Roman numeral VIII wraps
     }
     assert g_lines >= 2u64
 }
+
+test "desktop update controls and banner stay pure and hidden outside desktop mode" {
+    let web = app_ui.State.default()
+    web.screen = .Library
+    web.set_update_status(.Available { version: "0.2.0", notes_url: "https://github.com/erisleci/read-read/releases/tag/v0.2.0" })
+    assert !web.update_banner_visible()
+    let web_txt = all_text(web, 1100.0, 760.0)
+    assert !web_txt.contains("Check for updates")
+    assert !web_txt.contains("Update to v0.2.0")
+
+    let w = open_scene(1100.0, 760.0)
+    let desk = app_ui.State.for_desktop()
+    desk.screen = .Library
+    render(mut w, desk)
+    assert all_text(desk, 1100.0, 760.0).contains("Check for updates")
+
+    // Clicking Check for updates queues a host check and transitions to Checking.
+    send(mut w, mut desk, .RequestCheckUpdate)
+    assert desk.pending_check_update
+    assert desk.update_status == .Checking
+    assert all_text(desk, 1100.0, 760.0).contains("Checking…")
+    desk.pending_check_update = false
+
+    // Host reports an available update -> banner appears in both Library and Reader.
+    desk.set_update_status(.Available { version: "0.2.0", notes_url: "https://github.com/erisleci/read-read/releases/tag/v0.2.0" })
+    render(mut w, desk)
+    assert desk.update_banner_visible()
+    assert all_text(desk, 1100.0, 760.0).contains("Update to v0.2.0")
+    desk.screen = .Reader
+    render(mut w, desk)
+    assert all_text(desk, 1100.0, 760.0).contains("Update to v0.2.0")
+
+    // Dismissing hides the banner for v0.2.0, while a newer v0.3.0 shows again.
+    press(mut w, mut desk, app_ui.update_banner_id("dismiss"))
+    assert !desk.update_banner_visible()
+    assert !all_text(desk, 1100.0, 760.0).contains("Update to v0.2.0")
+    desk.set_update_status(.Available { version: "0.3.0", notes_url: "https://github.com/erisleci/read-read/releases/tag/v0.3.0" })
+    render(mut w, desk)
+    assert desk.update_banner_visible()
+    assert all_text(desk, 1100.0, 760.0).contains("Update to v0.3.0")
+
+    // Clicking Update to v0.3.0 queues install and enters Installing state.
+    press(mut w, mut desk, app_ui.update_banner_id("install"))
+    assert desk.pending_install_update
+    assert desk.update_status == .Installing { version: "0.3.0" }
+    assert all_text(desk, 1100.0, 760.0).contains("Downloading and installing v0.3.0")
+
+    // Verify Library update banner sits below the toolbar and never obscures search/sort controls
+    // across narrow, medium, and desktop viewport widths (320, 375, 520, 1100).
+    for vw in [320.0f32, 375.0, 520.0, 1100.0] {
+        let wl = open_scene(vw, 760.0)
+        let dl = app_ui.State.for_desktop()
+        dl.screen = .Library
+        dl.set_update_status(.Available { version: "0.4.0", notes_url: "https://github.com/erisleci/read-read/releases/tag/v0.4.0" })
+        render(mut wl, dl)
+        let bar_rect = rect(wl, root("frame").child("bar"))
+        let banner_rect = rect(wl, root("frame").child("library_scroll").child("page").child("column").child("library_update_banner"))
+        assert banner_rect.y >= bar_rect.y + bar_rect.h
+        assert banner_rect.x >= 0.0 && banner_rect.x + banner_rect.w <= vw + 1.0
+        let check_id = if vw < 520.0 {
+            root("frame").child("bar").child("find").child("updates").child("check_updates")
+        } else {
+            root("frame").child("bar").child("find").child("sort").child("check_updates")
+        }
+        let check_rect = rect(wl, check_id)
+        assert check_rect.x >= 0.0 && check_rect.x + check_rect.w <= vw + 1.0
+        assert check_rect.y + check_rect.h <= banner_rect.y
+    }
+}
