@@ -113,9 +113,29 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Ensure wasm-ld (lld) is available for Wasm preview verification
+      - name: Select Xcode with C23 #embed support and provision wasm-ld
         run: |
           set -euo pipefail
+          # Select the newest installed Xcode whose clang supports C23 #embed (required by Blood ui Metal backend).
+          SELECTED_XCODE=""
+          for app in $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V -r); do
+            CLANG_BIN="${app}/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang"
+            if [ -x "$CLANG_BIN" ] && printf 'const unsigned char x[] = {\n#embed "/dev/null"\n0\n};\n' | "$CLANG_BIN" -x objective-c -fsyntax-only - >/dev/null 2>&1; then
+              SELECTED_XCODE="$app"
+              break
+            fi
+          done
+          if [ -n "$SELECTED_XCODE" ]; then
+            echo "Selecting Xcode with #embed support: ${SELECTED_XCODE}"
+            sudo xcode-select -s "${SELECTED_XCODE}/Contents/Developer"
+          else
+            echo "No Xcode with #embed found; checking current cc:" >&2
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+          fi
+          cc --version
+          printf 'const unsigned char x[] = {\n#embed "/dev/null"\n0\n};\n' | cc -x objective-c -fsyntax-only -
+
+          # Provision wasm-ld without adding an older LLVM clang onto PATH.
           WASM_LD="$(command -v wasm-ld || true)"
           if [ -z "$WASM_LD" ]; then
             for cand in /opt/homebrew/opt/lld/bin/wasm-ld /opt/homebrew/opt/llvm/bin/wasm-ld /opt/homebrew/opt/llvm@*/bin/wasm-ld; do
@@ -129,7 +149,8 @@ jobs:
             brew install lld
             WASM_LD="$(brew --prefix lld)/bin/wasm-ld"
           fi
-          echo "$(dirname "$WASM_LD")" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "$WASM_LD" "$HOME/.blood/bin/wasm-ld"
           echo "BLOOD_WASM_LD=${WASM_LD}" >> "$GITHUB_ENV"
           "$WASM_LD" --version
 
