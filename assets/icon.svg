@@ -1,4 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#059669"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">RR</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128" role="img" aria-label="Read Read — Horizon · Moonrise">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#101b31"/><stop offset="1" stop-color="#22465a"/></linearGradient>
+    <linearGradient id="moon" x2="0" y2="1"><stop stop-color="#ffefd0"/><stop offset="1" stop-color="#ffbb74"/></linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="29" fill="url(#sky)"/>
+  <path fill="url(#moon)" d="M68 20a26 26 0 1 0 21 33A26 26 0 0 1 68 20Z"/>
+  <path fill="#fff1ce" d="M88 20q1 10 10 11-9 1-10 11-1-10-10-11 9-1 10-11Z"/>
+  <circle fill="#c5f7e6" cx="29" cy="39" r="3.5"/>
+  <path fill="#18384b" d="M14 52Q42 52 64 69 86 52 114 52V90H14Z"/>
+  <path fill="#f7f3df" d="M17 58q25 0 44 16v14Q42 73 17 73ZM111 58Q86 58 67 74v14Q86 73 111 73Z"/>
+  <path fill="#94d9cd" d="M17 79q26 0 47 17 21-17 47-17v11q-25 0-47 17-22-17-47-17Z"/>
 </svg>
