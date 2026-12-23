@@ -113,23 +113,33 @@ priv fn resolve_book_path(path: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn read_book_file_bounded(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
-    let st = match (try std.sys.Fs.stat(path)) {
-        .Ok(s) => s
+    let mib = core.MAX_BOOK_FILE_BYTES / (1024u64 * 1024u64)
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f
         .Err(_) => return .Err("Could not read \"$path\". Check that the file exists and is readable.")
     }
-    if st.len > core.MAX_BOOK_FILE_BYTES {
-        let mib = core.MAX_BOOK_FILE_BYTES / (1024u64 * 1024u64)
+    defer std.sys.Fs.close_quiet(move fd)
+
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) {
+        if st.len > core.MAX_BOOK_FILE_BYTES {
+            return .Err("This file is too large (maximum $mib MiB).")
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let limit = core.MAX_BOOK_FILE_BYTES + 1u64
+    while out.len() < limit {
+        let room = std.num.min(65536u64, limit - out.len())
+        let n = match (try std.sys.Fs.read_some_max(fd, mut out, room)) {
+            .Ok(read_n) => read_n
+            .Err(_) => return .Err("Could not read \"$path\". Check that the file exists and is readable.")
+        }
+        if n == 0u64 { break }
+    }
+    if out.len() > core.MAX_BOOK_FILE_BYTES {
         return .Err("This file is too large (maximum $mib MiB).")
     }
-    let bytes = match (try std.sys.Fs.read(path)) {
-        .Ok(b) => b
-        .Err(_) => return .Err("Could not read \"$path\". Check that the file exists and is readable.")
-    }
-    if bytes.len() > core.MAX_BOOK_FILE_BYTES {
-        let mib = core.MAX_BOOK_FILE_BYTES / (1024u64 * 1024u64)
-        return .Err("This file is too large (maximum $mib MiB).")
-    }
-    .Ok(bytes)
+    .Ok(out.into_vec())
 }
 
 priv fn window_title(s: app_ui.State) -> str {
@@ -183,6 +193,7 @@ pub struct FlushOutcome {
 /// book loading, and native file dialogs.
 pub struct HostSession {
     last_saved_dirty_seq: u64 = 0u64
+    last_failed_dirty_seq: Option<u64> = Option.None
     last_ts: i64 = 0i64
     persisted_chats: Map<str, u64> = Map.new()
     blocked_progress_books: Set<str> = Set.new()
@@ -585,7 +596,13 @@ pub fn HostSession.flush_dirty(
             if (pass == 0u64 && is_active) || (pass == 1u64 && !is_active) { continue }
             if !state.library[i].dirty_progress { continue }
             let entry_id = state.library[i].id.clone()
-            if session.blocked_progress_books.contains(entry_id) { continue }
+            if session.blocked_progress_books.contains(entry_id) {
+                let t = state.library[i].title.clone()
+                if save_err.is_empty() {
+                    save_err = "Refused to overwrite unreadable saved progress for \"$t\"."
+                }
+                continue
+            }
 
             let now = session.next_timestamp()
             let fmt = if !state.library[i].format.is_empty() {
@@ -643,9 +660,38 @@ pub fn HostSession.flush_dirty(
     }
 
     for entry in state.library {
-        if session.blocked_chat_books.contains(entry.id) { continue }
         let already = session.persisted_chats.lookup(entry.id) ?? 0u64
         if entry.history.len() > already {
+            if session.blocked_chat_books.contains(entry.id) {
+                let t = entry.title.clone()
+                if save_err.is_empty() {
+                    save_err = "Refused to overwrite unreadable saved chat history for \"$t\"."
+                }
+                continue
+            }
+            // Ensure the parent book row exists in SQLite so startup hydration
+            // enumerates this book and restores its chat history.
+            let now_book = session.next_timestamp()
+            let fmt = if !entry.format.is_empty() {
+                entry.format.clone()
+            } else if is_sample_book_id(entry.id) {
+                "sample"
+            } else {
+                "txt"
+            }
+            if (try store.upsert_book(storage.BookRecord {
+                id: entry.id.clone()
+                title: entry.title.clone()
+                author: entry.author.clone()
+                format: fmt
+                file_path: entry.file_path.clone()
+                parser_version: core.PARSER_VERSION
+                added_at: now_book
+                updated_at: now_book
+            })) is .Err(e) {
+                if save_err.is_empty() { save_err = e.message() }
+                continue
+            }
             let persisted = already
             for i in already..entry.history.len() {
                 let ex = entry.history[i]
@@ -672,9 +718,11 @@ pub fn HostSession.flush_dirty(
 
     state.persisted_history_count = session.persisted_chats.lookup(active_id) ?? state.persisted_history_count
     if !save_err.is_empty() {
+        session.last_failed_dirty_seq = .Some(state.dirty_seq)
         state.set_notice("Could not save reading progress: $save_err")
         return FlushOutcome { had_error: true, notice_changed: true }
     }
+    session.last_failed_dirty_seq = .None
     session.last_saved_dirty_seq = state.dirty_seq
     FlushOutcome {}
 }
@@ -688,12 +736,18 @@ pub fn HostSession.step_effects(
     mut store: storage.Store,
     mut state: app_ui.State,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    // Avoid busy-looping on a persistent save error when the user has not made
+    // any new edits or requested any new host actions.
+    let same_failed_seq = session.last_failed_dirty_seq == .Some(state.dirty_seq)
+    if same_failed_seq && state.pending_load_book_id.is_none() && !state.pending_open_picker {
+        return false
+    }
     let flush = session.flush_dirty(mut store, mut state)
     if flush.had_error {
         // Keep the error notice visible and avoid replacing unsaved state.
         state.pending_load_book_id = .None
         state.pending_open_picker = false
-        return true
+        return !same_failed_seq
     }
     let changed = flush.notice_changed
 

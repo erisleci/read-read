@@ -387,3 +387,52 @@ test "desktop lazy-loads saved library books on switch and deterministically res
         }
     }
 }
+
+test "desktop persists chat-only activity on fresh DB without prior navigation" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("chat_only_fresh")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            app_ui.on(mut state, .InputChanged { value: "First question?" }, mut ui.Cmds.new<app_ui.Msg>())
+            app_ui.on(mut state, .Send, mut ui.Cmds.new<app_ui.Msg>())
+            let out = session.flush_dirty(mut store, mut state)
+            assert !out.had_error
+        }
+
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.book.id == "sample-tidewright"
+            assert state.history.len() == 1u64
+            assert state.history[0].question == "First question?"
+        }
+    }
+}
+
+test "desktop reports blocked writes as errors and does not busy-loop on step_effects" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let store = try { storage.Store.open_memory()? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+        let _ = session.blocked_progress_books.insert("sample-tidewright")
+        app_ui.on(mut state, .NextChapter, mut ui.Cmds.new<app_ui.Msg>())
+
+        // First step_effects fails and requests one redraw to display the error notice.
+        assert session.step_effects(mut store, mut state)
+        assert state.status_notice.contains("Refused to overwrite")
+        // Second step_effects with no new edits must NOT request another redraw (no busy loop).
+        assert !session.step_effects(mut store, mut state)
+        // Final shutdown flush must still report had_error so main exits nonzero.
+        let shutdown = session.flush_dirty(mut store, mut state)
+        assert shutdown.had_error
+    }
+}
