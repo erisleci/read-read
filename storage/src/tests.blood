@@ -1,0 +1,500 @@
+// Declared in `storage` itself so corruption tests can write raw SQL through
+// the store's private connection.
+namespace storage
+
+priv const PARSER_REASON: str = "Parser version mismatch; spoiler horizon reset for safety."
+priv const STALE_REASON: str = "Saved spoiler horizon no longer matches book text; reset for safety."
+priv const HOSTILE: str = "O'Brien said \"no\"; DROP TABLE books; -- ? 日本語 🌊"
+
+priv fn record(id: str, added_at: i64, updated_at: i64) -> BookRecord {
+    BookRecord {
+        id: id.clone()
+        title: "Title of $id"
+        author: "Author"
+        format: "epub"
+        file_path: "/books/$id.epub"
+        parser_version: 1u32
+        added_at
+        updated_at
+    }
+}
+
+priv fn message(book_id: str, question: str) -> ChatMessageRecord {
+    ChatMessageRecord {
+        book_id: book_id.clone()
+        chapter: 1u32
+        para: 2u32
+        selection: "selection"
+        question: question.clone()
+        answer: "answer"
+        created_at: 100i64
+    }
+}
+
+priv fn novel() -> core.Book {
+    let chapters = Vec.new<core.Chapter>()
+    chapters.push(core.Chapter { title: "One", paragraphs: ["Plain first paragraph.", "Ünïcode — “quotes”, naïve café, 日本語のテキストと🌊 the end."] })
+    chapters.push(core.Chapter { title: "Two", paragraphs: ["A later secret."] })
+    core.Book { id: "novel", title: "Novel", author: "a", chapters }
+}
+
+priv fn at(chapter: u32, para: u32, byte_offset: u64) -> core.ReadingPos {
+    core.ReadingPos { chapter, para, byte_offset }
+}
+
+/// A horizon confirmed at the end of the multi-byte paragraph.
+priv fn confirmed_horizon(book: core.Book) -> core.ReadingHorizon {
+    core.ReadingHorizon.at(book, at(0u32, 1u32, 1000u64))
+}
+
+priv fn progress(horizon: core.ReadingHorizon, current: core.ReadingPos) -> ProgressRecord {
+    ProgressRecord { book_id: "novel", current, horizon: horizon.clone(), updated_at: 500i64 }
+}
+
+priv fn raw(mut s: Store, sql: str) needs { std.sys.Fs } fails { StoreError } {
+    execute(mut s.db, sql, [])?
+}
+
+priv fn ids(books: Vec<BookRecord>) -> str {
+    let out = Vec.new<str>()
+    for b in books { out.push(b.id.clone()) }
+    std.text.join(out, ",")
+}
+
+/// Save `rec`, then report how it reloads against `book`.
+priv fn reload(mut s: Store, book: core.Book, rec: ProgressRecord) -> LoadedProgress needs { std.sys.Fs } fails { StoreError } {
+    s.save_progress(rec)?
+    let .Some(loaded) = s.load_validated_progress(book)? else { fail StoreError.Db { message: "no saved progress" } }
+    loaded
+}
+
+priv fn assert_same_book(got: BookRecord, want: BookRecord) {
+    assert got.id == want.id
+    assert got.title == want.title
+    assert got.author == want.author
+    assert got.format == want.format
+    assert got.file_path == want.file_path
+    assert got.parser_version == want.parser_version
+    assert got.added_at == want.added_at
+    assert got.updated_at == want.updated_at
+}
+
+test "open creates the schema and its index" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let rows = select(mut s.db, "SELECT name FROM sqlite_schema WHERE name IN ('books', 'reading_progress', 'chat_messages', 'idx_chat_messages_book_id')", [])?
+        assert rows.rows.len() == 4
+        init_schema(mut s.db)?
+    }
+}
+
+test "books are inserted, updated in place and listed newest first" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        assert s.get_book("a")? is .None
+        assert s.list_books()?.len() == 0
+
+        let first = record("a", 10i64, 10i64)
+        s.upsert_book(first)?
+        let .Some(got) = s.get_book("a")? else { assert false; return }
+        assert_same_book(got, first)
+
+        let changed = BookRecord {
+            id: "a"
+            title: HOSTILE
+            author: "Other"
+            format: "txt"
+            file_path: "/moved/it's.txt"
+            parser_version: std.u32.MAX
+            added_at: 999i64
+            updated_at: 20i64
+        }
+        s.upsert_book(changed)?
+        let .Some(after) = s.get_book("a")? else { assert false; return }
+        assert after.added_at == 10i64
+        assert after.title == HOSTILE
+        assert after.author == "Other"
+        assert after.format == "txt"
+        assert after.file_path == "/moved/it's.txt"
+        assert after.parser_version == std.u32.MAX
+        assert after.updated_at == 20i64
+
+        s.upsert_book(record("d", 5i64, 30i64))?
+        s.upsert_book(record("c", 8i64, 30i64))?
+        s.upsert_book(record("b", 8i64, 30i64))?
+        assert ids(s.list_books()?) == "b,c,d,a"
+        assert s.get_book("' OR 1=1 --")? is .None
+    }
+}
+
+test "deleting a book removes its progress and chat but nothing else" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let book = novel()
+        s.upsert_book(record("novel", 1i64, 1i64))?
+        s.upsert_book(record("keep", 2i64, 2i64))?
+        s.save_progress(progress(confirmed_horizon(book), at(0u32, 0u32, 3u64)))?
+        let kept = core.ReadingHorizon { book_id: "keep" }
+        s.save_progress(ProgressRecord { book_id: "keep", current: at(0u32, 0u32, 0u64), horizon: kept, updated_at: 1i64 })?
+        let _ = s.append_chat_message(message("novel", "gone"))?
+        let _ = s.append_chat_message(message("keep", "stays"))?
+
+        s.delete_book("novel")?
+        s.delete_book("missing")?
+
+        assert s.get_book("novel")? is .None
+        assert s.load_progress("novel")? is .None
+        assert s.load_validated_progress(book)? is .None
+        assert s.list_chat_messages("novel")?.len() == 0
+        assert ids(s.list_books()?) == "keep"
+        assert s.load_progress("keep")? is .Some(_)
+        assert s.list_chat_messages("keep")?.len() == 1
+    }
+}
+
+test "a delete that fails part way is rolled back" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let book = novel()
+        s.save_progress(progress(confirmed_horizon(book), at(0u32, 0u32, 0u64)))?
+        let _ = s.append_chat_message(message("novel", "q"))?
+        raw(mut s, "DROP TABLE books")?
+
+        let deleted = try s.delete_book("novel")
+        assert deleted is .Err(_)
+        assert s.list_chat_messages("novel")?.len() == 1
+        assert s.load_progress("novel")? is .Some(_)
+    }
+}
+
+/// One whole session: everything is written, then the store closes on return.
+priv fn write_session(path: str, book: core.Book) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let s = Store.open(path)?
+    defer Store.close(move s)
+    s.upsert_book(record("novel", 1i64, 2i64))?
+    s.save_progress(progress(confirmed_horizon(book), at(1u32, 0u32, 4u64)))?
+    s.append_chat_message(message("novel", HOSTILE))?
+}
+
+test "a database file persists across close and reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "read-read-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("nested/library.db")?
+        let book = novel()
+        let id = write_session(path, book)?
+
+        let again = Store.open(path)?
+        defer Store.close(move again)
+        let .Some(got) = again.get_book("novel")? else { assert false; return }
+        assert_same_book(got, record("novel", 1i64, 2i64))
+        let .Some(loaded) = again.load_validated_progress(book)? else { assert false; return }
+        assert loaded.current == at(1u32, 0u32, 4u64)
+        assert loaded.updated_at == 500i64
+        assert loaded.horizon_status == .Valid { horizon: confirmed_horizon(book) }
+        let messages = again.list_chat_messages("novel")?
+        assert messages.len() == 1
+        assert messages[0].id == id
+        assert messages[0].question == HOSTILE
+        let next = again.append_chat_message(message("novel", "after reopen"))?
+        assert next > id
+    }
+}
+
+/// Run one statement on the file with a connection of its own.
+priv fn raw_file(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "open reports a schema it cannot initialize and releases the file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "read-read-schema")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("old.db")?
+        // An existing table without `book_id` makes the index step fail.
+        raw_file(path, "CREATE TABLE chat_messages (unrelated TEXT)")?
+
+        match move (try Store.open(path)) {
+            .Ok(s) => { Store.close(move s); assert false }
+            .Err(e) => assert e is .Db(_) && e.message().starts_with("database error: write: ")
+        }
+
+        // Taking the writer lock again shows the failed open closed its connection.
+        raw_file(path, "DROP TABLE chat_messages")?
+        let s = Store.open(path)?
+        Store.close(move s)
+    }
+}
+
+test "opening a file that is not a database fails" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "read-read-junk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("junk.db")?
+        std.sys.write_text(path, "this is not a SQLite database, only some text that is long enough to have a header's worth of bytes in it, and then some more of it.")?
+        match move (try Store.open(path)) {
+            .Ok(s) => { Store.close(move s); assert false }
+            .Err(e) => assert e is .Db(_)
+        }
+    }
+}
+
+test "progress round trips and updates, including a multi-byte anchor" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let book = novel()
+        assert s.load_progress("novel")? is .None
+        assert s.load_validated_progress(book)? is .None
+
+        let horizon = confirmed_horizon(book)
+        assert horizon.anchor.len() > 0 && horizon.anchor.contains("🌊")
+        s.save_progress(progress(horizon, at(1u32, 0u32, 7u64)))?
+        let .Some(got) = s.load_progress("novel")? else { assert false; return }
+        assert got.book_id == "novel"
+        assert got.current == at(1u32, 0u32, 7u64)
+        assert got.horizon.book_id == "novel"
+        assert got.horizon.confirmed == horizon.confirmed
+        assert got.horizon.anchor == horizon.anchor
+        assert got.horizon.parser_version == core.PARSER_VERSION
+        assert got.updated_at == 500i64
+
+        let back = core.ReadingHorizon.at(book, at(0u32, 0u32, 5u64))
+        s.save_progress(ProgressRecord { book_id: "novel", current: at(0u32, 0u32, 1u64), horizon: back.clone(), updated_at: 600i64 })?
+        let .Some(updated) = s.load_progress("novel")? else { assert false; return }
+        assert updated.current == at(0u32, 0u32, 1u64)
+        assert updated.horizon.confirmed == back.confirmed
+        assert updated.horizon.anchor == "Plain"
+        assert updated.updated_at == 600i64
+    }
+}
+
+test "save refuses a horizon that is not this book's" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let book = novel()
+        let good = confirmed_horizon(book)
+        let foreign = core.ReadingHorizon { book_id: "other", confirmed: at(1u32, 0u32, 0u64) }
+        assert (try s.save_progress(progress(foreign, at(0u32, 0u32, 0u64)))) is .Err(_)
+        let nameless = core.ReadingHorizon { confirmed: good.confirmed, anchor: good.anchor.clone() }
+        assert (try s.save_progress(progress(nameless, at(0u32, 0u32, 0u64)))) is .Err(_)
+        let foreign_empty = core.ReadingHorizon { book_id: "other" }
+        assert (try s.save_progress(progress(foreign_empty, at(0u32, 0u32, 0u64)))) is .Err(_)
+        assert s.load_progress("novel")? is .None
+
+        let huge = core.ReadingHorizon { book_id: "novel", confirmed: at(0u32, 0u32, std.u64.MAX) }
+        assert (try s.save_progress(progress(huge, at(0u32, 0u32, 0u64)))) is .Err(_)
+        assert (try s.save_progress(progress(good, at(0u32, 0u32, std.u64.MAX)))) is .Err(_)
+        assert s.load_progress("novel")? is .None
+    }
+}
+
+test "a confirmed horizon reloads as valid and builds spoiler-safe context" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let book = novel()
+        let horizon = confirmed_horizon(book)
+        let loaded = reload(mut s, book, progress(horizon, at(0u32, 1u32, 0u64)))?
+        match loaded.horizon_status {
+            .Valid(h) => {
+                let ctx = core.build_spoiler_safe_context(book, h, .None, 10_000u64)
+                assert ctx.allowed_excerpt.contains("Plain first paragraph.")
+                assert ctx.allowed_excerpt.ends_with("the end.")
+                assert !ctx.allowed_excerpt.contains("secret")
+            }
+            .Invalidated(_) => assert false
+        }
+    }
+}
+
+test "an unconfirmed horizon reloads as valid and empty" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let book = novel()
+        let want: HorizonStatus = .Valid { horizon: core.ReadingHorizon { book_id: "novel" } }
+
+        let named = reload(mut s, book, progress(core.ReadingHorizon { book_id: "novel" }, at(0u32, 0u32, 0u64)))?
+        assert named.horizon_status == want
+        let nameless = reload(mut s, book, progress(core.ReadingHorizon {}, at(0u32, 0u32, 0u64)))?
+        assert nameless.horizon_status == want
+
+        let empty = core.Book { id: "novel", title: "Empty", author: "a", chapters: [] }
+        let blank = reload(mut s, empty, progress(core.ReadingHorizon {}, at(3u32, 4u32, 5u64)))?
+        assert blank.horizon_status == want
+        assert (blank.current == core.ReadingPos {})
+    }
+}
+
+test "a horizon from another parser version is invalidated" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let book = novel()
+        let good = confirmed_horizon(book)
+        for version in [0u32, 99u32] {
+            let old = core.ReadingHorizon { book_id: "novel", confirmed: good.confirmed, parser_version: version, anchor: good.anchor.clone() }
+            let loaded = reload(mut s, book, progress(old, at(0u32, 0u32, 0u64)))?
+            assert loaded.horizon_status == .Invalidated { reason: PARSER_REASON }
+            // Even with nothing confirmed, the version has to match.
+            let blank = core.ReadingHorizon { book_id: "novel", parser_version: version }
+            let unread = reload(mut s, book, progress(blank, at(0u32, 0u32, 0u64)))?
+            assert unread.horizon_status == .Invalidated { reason: PARSER_REASON }
+        }
+    }
+}
+
+test "a corrupted anchor or an edited book invalidates the horizon" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let book = novel()
+        s.save_progress(progress(confirmed_horizon(book), at(0u32, 0u32, 0u64)))?
+        for sql in [
+            "UPDATE reading_progress SET horizon_anchor = 'tampered'",
+            "UPDATE reading_progress SET horizon_anchor = ''",
+        ] {
+            raw(mut s, sql)?
+            let .Some(loaded) = s.load_validated_progress(book)? else { assert false; continue }
+            assert loaded.horizon_status == .Invalidated { reason: STALE_REASON }
+        }
+
+        s.save_progress(progress(confirmed_horizon(book), at(0u32, 0u32, 0u64)))?
+        let chapters = Vec.new<core.Chapter>()
+        chapters.push(core.Chapter { title: "One", paragraphs: ["Plain first paragraph.", "Rewritten text that is rather longer than the anchor window was before, on and on."] })
+        let edited = core.Book { id: "novel", title: "Novel", author: "a", chapters }
+        let .Some(loaded) = s.load_validated_progress(edited)? else { assert false; return }
+        assert loaded.horizon_status == .Invalidated { reason: STALE_REASON }
+    }
+}
+
+test "an out-of-bounds horizon is invalidated and the position is clamped" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let book = novel()
+        for sql in [
+            "UPDATE reading_progress SET horizon_chapter = 2",
+            "UPDATE reading_progress SET horizon_para = 2",
+            "UPDATE reading_progress SET horizon_offset = 100000",
+            // Inside the first code point of the paragraph.
+            "UPDATE reading_progress SET horizon_offset = 1",
+        ] {
+            s.save_progress(progress(confirmed_horizon(book), at(0u32, 0u32, 0u64)))?
+            raw(mut s, sql)?
+            let .Some(loaded) = s.load_validated_progress(book)? else { assert false; continue }
+            assert loaded.horizon_status == .Invalidated { reason: STALE_REASON }
+        }
+
+        let good = confirmed_horizon(book)
+        let past_chapter = reload(mut s, book, progress(good, at(9u32, 9u32, 9999u64)))?
+        assert past_chapter.current == at(1u32, 0u32, "A later secret.".len())
+        assert past_chapter.horizon_status == .Valid { horizon: good.clone() }
+        let past_para = reload(mut s, book, progress(good, at(0u32, 9u32, 0u64)))?
+        assert past_para.current == at(0u32, 1u32, 0u64)
+        // Byte 1 splits the leading "Ü".
+        let split = reload(mut s, book, progress(good, at(0u32, 1u32, 1u64)))?
+        assert split.current == at(0u32, 1u32, 0u64)
+    }
+}
+
+test "negative, oversized or mistyped columns are corrupt rows" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        let book = novel()
+        let columns = ["current_chapter", "current_para", "current_offset", "horizon_chapter", "horizon_para", "horizon_offset", "parser_version"]
+        for column in columns {
+            for bad in ["-1", "'abc'", "1.5"] {
+                s.save_progress(progress(confirmed_horizon(book), at(0u32, 0u32, 0u64)))?
+                raw(mut s, "UPDATE reading_progress SET $column = $bad")?
+                match (try s.load_progress("novel")) {
+                    .Err(e) => assert e is .CorruptRow(_) && e.message().contains(column)
+                    .Ok(_) => assert false
+                }
+                match (try s.load_validated_progress(book)) {
+                    .Err(e) => assert e is .CorruptRow(_)
+                    .Ok(_) => assert false
+                }
+            }
+        }
+
+        s.save_progress(progress(confirmed_horizon(book), at(0u32, 0u32, 0u64)))?
+        raw(mut s, "UPDATE reading_progress SET current_para = 4294967296")?
+        match (try s.load_progress("novel")) {
+            .Err(e) => assert e == .CorruptRow { message: "current_para is out of range" }
+            .Ok(_) => assert false
+        }
+
+        s.upsert_book(record("novel", 1i64, 1i64))?
+        raw(mut s, "UPDATE books SET parser_version = -1")?
+        match (try s.get_book("novel")) {
+            .Err(e) => assert e is .CorruptRow(_)
+            .Ok(_) => assert false
+        }
+        match (try s.list_books()) {
+            .Err(e) => assert e is .CorruptRow(_)
+            .Ok(_) => assert false
+        }
+
+        let _ = s.append_chat_message(message("novel", "q"))?
+        raw(mut s, "UPDATE chat_messages SET chapter = -1")?
+        match (try s.list_chat_messages("novel")) {
+            .Err(e) => assert e is .CorruptRow(_)
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "chat messages keep their order, book and exact text" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        s.upsert_book(record("a", 1i64, 1i64))?
+        assert s.list_chat_messages("a")?.len() == 0
+
+        let hostile = ChatMessageRecord {
+            id: 77i64
+            book_id: "a"
+            chapter: 3u32
+            para: std.u32.MAX
+            selection: HOSTILE
+            question: "'; DROP TABLE books; --"
+            answer: "line one\nline \"two\" – ünïcode\t?1"
+            created_at: 900i64
+        }
+        let first = s.append_chat_message(hostile)?
+        let other = s.append_chat_message(message("b", "other book"))?
+        // An earlier timestamp does not move a message ahead of older ids.
+        let second = s.append_chat_message(message("a", ""))?
+        assert first == 1i64 && other == 2i64 && second == 3i64
+
+        let got = s.list_chat_messages("a")?
+        assert got.len() == 2
+        assert got[0].id == first && got[1].id == second
+        assert got[0].book_id == "a"
+        assert got[0].chapter == 3u32
+        assert got[0].para == std.u32.MAX
+        assert got[0].selection == HOSTILE
+        assert got[0].question == hostile.question
+        assert got[0].answer == hostile.answer
+        assert got[0].created_at == 900i64
+        assert got[1].question == ""
+        assert s.list_chat_messages("b")?.len() == 1
+        assert s.list_chat_messages("a' OR '1'='1")?.len() == 0
+        assert ids(s.list_books()?) == "a"
+
+        // Deleted ids are never handed out again.
+        s.delete_book("a")?
+        let third = s.append_chat_message(message("a", "again"))?
+        assert third == 4i64
+    }
+}

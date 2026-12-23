@@ -3,3 +3,446 @@ namespace storage
 pub fn version() -> str {
     "0.1.0"
 }
+
+/// Why a store call failed.
+@derive(Eq)
+pub enum StoreError {
+    /// SQLite refused or could not complete the operation.
+    Db { message: str }
+    /// A stored row holds a value this app never writes.
+    CorruptRow { message: str }
+}
+
+pub fn StoreError.message(e: StoreError) -> str {
+    match e {
+        .Db(message) => "database error: $message"
+        .CorruptRow(message) => "corrupt row: $message"
+    }
+}
+
+pub struct BookRecord {
+    id: str
+    title: str
+    author: str
+    format: str
+    file_path: str
+    parser_version: u32
+    added_at: i64
+    updated_at: i64
+}
+
+/// Saved reading state. `horizon.book_id` is not stored separately: a row is
+/// keyed by `book_id`, so a loaded horizon always carries that id.
+pub struct ProgressRecord {
+    book_id: str
+    current: core.ReadingPos
+    horizon: core.ReadingHorizon
+    updated_at: i64
+}
+
+pub struct ChatMessageRecord {
+    /// Assigned by the database; ignored when appending.
+    id: i64 = 0i64
+    book_id: str
+    chapter: u32
+    para: u32
+    selection: str
+    question: str
+    answer: str
+    created_at: i64
+}
+
+pub enum HorizonStatus {
+    Valid { horizon: core.ReadingHorizon }
+    Invalidated { reason: str }
+}
+
+/// Written by hand because `core.ReadingHorizon` has no `Eq`, so it cannot be derived.
+impl std.Eq for HorizonStatus {
+    fn eq(a: HorizonStatus, b: HorizonStatus) -> bool {
+        match a {
+            .Valid(x) => if b is .Valid(y) { same_horizon(x, y) } else { false }
+            .Invalidated(x) => if b is .Invalidated(y) { x == y } else { false }
+        }
+    }
+}
+
+priv fn same_horizon(a: core.ReadingHorizon, b: core.ReadingHorizon) -> bool {
+    a.book_id == b.book_id && a.confirmed == b.confirmed && a.parser_version == b.parser_version && a.anchor == b.anchor
+}
+
+pub struct LoadedProgress {
+    current: core.ReadingPos
+    horizon_status: HorizonStatus
+    updated_at: i64
+}
+
+pub linear struct Store {
+    priv db: bsqlite.Database
+}
+
+priv const CREATE_BOOKS: str = """
+CREATE TABLE IF NOT EXISTS books (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    author TEXT NOT NULL,
+    format TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    parser_version INTEGER NOT NULL,
+    added_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+)
+"""
+
+priv const CREATE_PROGRESS: str = """
+CREATE TABLE IF NOT EXISTS reading_progress (
+    book_id TEXT PRIMARY KEY,
+    current_chapter INTEGER NOT NULL,
+    current_para INTEGER NOT NULL,
+    current_offset INTEGER NOT NULL,
+    horizon_chapter INTEGER NOT NULL,
+    horizon_para INTEGER NOT NULL,
+    horizon_offset INTEGER NOT NULL,
+    horizon_anchor TEXT NOT NULL,
+    parser_version INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+)
+"""
+
+priv const CREATE_CHAT: str = """
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id TEXT NOT NULL,
+    chapter INTEGER NOT NULL,
+    para INTEGER NOT NULL,
+    selection TEXT NOT NULL,
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+)
+"""
+
+priv const CREATE_CHAT_INDEX: str = "CREATE INDEX IF NOT EXISTS idx_chat_messages_book_id ON chat_messages (book_id, id)"
+
+priv const SELECT_BOOKS: str = "SELECT id, title, author, format, file_path, parser_version, added_at, updated_at FROM books"
+
+/// Open the database file at `path`, creating it and its tables when missing.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { StoreError } {
+    let db = try {
+        bsqlite.Database.open_rw(path)?
+    } catch {
+        e => fail db_error("open database", e)
+    }
+    with_schema(move db)?
+}
+
+/// A private database that lives only as long as the store.
+pub fn Store.open_memory() -> Store needs { std.sys.Fs } fails { StoreError } {
+    let db = try {
+        bsqlite.Database.open_memory_rw()?
+    } catch {
+        e => fail db_error("open in-memory database", e)
+    }
+    with_schema(move db)?
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn with_schema(move db: bsqlite.Database) -> Store needs { std.sys.Fs } fails { StoreError } {
+    errdefer bsqlite.Database.close(move db)
+    init_schema(mut db)?
+    Store { db: move db }
+}
+
+priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    execute(mut db, CREATE_BOOKS, [])?
+    execute(mut db, CREATE_PROGRESS, [])?
+    execute(mut db, CREATE_CHAT, [])?
+    execute(mut db, CREATE_CHAT_INDEX, [])?
+}
+
+/// Insert a book, or refresh an existing one while keeping its `added_at`.
+pub fn Store.upsert_book(mut s: Store, rec: BookRecord) needs { std.sys.Fs } fails { StoreError } {
+    execute(mut s.db, """
+INSERT INTO books (id, title, author, format, file_path, parser_version, added_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    title = excluded.title,
+    author = excluded.author,
+    format = excluded.format,
+    file_path = excluded.file_path,
+    parser_version = excluded.parser_version,
+    updated_at = excluded.updated_at
+""", [
+        text(rec.id),
+        text(rec.title),
+        text(rec.author),
+        text(rec.format),
+        text(rec.file_path),
+        int_u32(rec.parser_version),
+        .Int(rec.added_at),
+        .Int(rec.updated_at),
+    ])?
+}
+
+pub fn Store.get_book(mut s: Store, book_id: str) -> Option<BookRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rows = select(mut s.db, "$SELECT_BOOKS WHERE id = ?", [text(book_id)])?
+    if rows.rows.len() == 0 { return .None }
+    .Some(book_from_row(rows.rows[0].vals)?)
+}
+
+/// Every book, most recently updated first.
+pub fn Store.list_books(mut s: Store) -> Vec<BookRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rows = select(mut s.db, "$SELECT_BOOKS ORDER BY updated_at DESC, added_at DESC, id ASC", [])?
+    let books = Vec.new<BookRecord>()
+    for row in rows.rows { books.push(book_from_row(row.vals)?) }
+    books
+}
+
+/// Remove a book with its progress and chat history, all or nothing.
+pub fn Store.delete_book(mut s: Store, book_id: str) needs { std.sys.Fs } fails { StoreError } {
+    let key: Vec<bsqlite.OwnedVal> = [text(book_id)]
+    try {
+        s.db.transaction(|mut tx: bsqlite.Database| {
+            let _ = tx.exec_params("DELETE FROM chat_messages WHERE book_id = ?", key.view_of())?
+            let _ = tx.exec_params("DELETE FROM reading_progress WHERE book_id = ?", key.view_of())?
+            let _ = tx.exec_params("DELETE FROM books WHERE id = ?", key.view_of())?
+        })?
+    } catch {
+        e => fail db_error("delete book", e)
+    }
+}
+
+/// Save the position and spoiler horizon for `rec.book_id`, replacing any
+/// earlier row. A row does not record the horizon's own book id, so this fails
+/// unless that id is `rec.book_id` (or nothing is confirmed and it is empty):
+/// otherwise another book's horizon could reload as this book's.
+pub fn Store.save_progress(mut s: Store, rec: ProgressRecord) needs { std.sys.Fs } fails { StoreError } {
+    let horizon = rec.horizon
+    let anonymous = horizon.book_id.is_empty() && is_unconfirmed(horizon)
+    if !anonymous && horizon.book_id != rec.book_id {
+        fail StoreError.Db { message: "save progress: horizon belongs to another book" }
+    }
+    execute(mut s.db, """
+INSERT INTO reading_progress (
+    book_id, current_chapter, current_para, current_offset,
+    horizon_chapter, horizon_para, horizon_offset, horizon_anchor,
+    parser_version, updated_at
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(book_id) DO UPDATE SET
+    current_chapter = excluded.current_chapter,
+    current_para = excluded.current_para,
+    current_offset = excluded.current_offset,
+    horizon_chapter = excluded.horizon_chapter,
+    horizon_para = excluded.horizon_para,
+    horizon_offset = excluded.horizon_offset,
+    horizon_anchor = excluded.horizon_anchor,
+    parser_version = excluded.parser_version,
+    updated_at = excluded.updated_at
+""", [
+        text(rec.book_id),
+        int_u32(rec.current.chapter),
+        int_u32(rec.current.para),
+        int_u64(rec.current.byte_offset)?,
+        int_u32(horizon.confirmed.chapter),
+        int_u32(horizon.confirmed.para),
+        int_u64(horizon.confirmed.byte_offset)?,
+        text(horizon.anchor),
+        int_u32(horizon.parser_version),
+        .Int(rec.updated_at),
+    ])?
+}
+
+/// The saved row as written. The horizon is not checked against any book; use
+/// `load_validated_progress` before trusting it.
+pub fn Store.load_progress(mut s: Store, book_id: str) -> Option<ProgressRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rows = select(mut s.db, """
+SELECT current_chapter, current_para, current_offset,
+       horizon_chapter, horizon_para, horizon_offset, horizon_anchor,
+       parser_version, updated_at
+FROM reading_progress WHERE book_id = ?
+""", [text(book_id)])?
+    if rows.rows.len() == 0 { return .None }
+    let row = rows.rows[0].vals.view_of()
+    let current = core.ReadingPos {
+        chapter: col_u32(row, 0, "current_chapter")?
+        para: col_u32(row, 1, "current_para")?
+        byte_offset: col_u64(row, 2, "current_offset")?
+    }
+    let horizon = core.ReadingHorizon {
+        book_id: book_id.clone()
+        confirmed: core.ReadingPos {
+            chapter: col_u32(row, 3, "horizon_chapter")?
+            para: col_u32(row, 4, "horizon_para")?
+            byte_offset: col_u64(row, 5, "horizon_offset")?
+        }
+        anchor: col_text(row, 6, "horizon_anchor")?
+        parser_version: col_u32(row, 7, "parser_version")?
+    }
+    .Some(ProgressRecord {
+        book_id: book_id.clone()
+        current
+        horizon
+        updated_at: col_i64(row, 8, "updated_at")?
+    })
+}
+
+/// Saved progress checked against the book as it is now: the position is clamped
+/// into the text, and the horizon is returned only if it still describes it.
+pub fn Store.load_validated_progress(mut s: Store, book: core.Book) -> Option<LoadedProgress> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(rec) = s.load_progress(book.id)? else { return .None }
+    .Some(LoadedProgress {
+        current: clamp_pos(book, rec.current)
+        horizon_status: check_horizon(book, rec.horizon)
+        updated_at: rec.updated_at
+    })
+}
+
+/// Append to a book's chat history and return the new message id.
+pub fn Store.append_chat_message(mut s: Store, msg: ChatMessageRecord) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    execute(mut s.db, """
+INSERT INTO chat_messages (book_id, chapter, para, selection, question, answer, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+""", [
+        text(msg.book_id),
+        int_u32(msg.chapter),
+        int_u32(msg.para),
+        text(msg.selection),
+        text(msg.question),
+        text(msg.answer),
+        .Int(msg.created_at),
+    ])?
+    s.db.last_insert_rowid()
+}
+
+/// A book's chat history, oldest first.
+pub fn Store.list_chat_messages(mut s: Store, book_id: str) -> Vec<ChatMessageRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rows = select(mut s.db, """
+SELECT id, book_id, chapter, para, selection, question, answer, created_at
+FROM chat_messages WHERE book_id = ? ORDER BY id ASC
+""", [text(book_id)])?
+    let messages = Vec.new<ChatMessageRecord>()
+    for r in rows.rows {
+        let row = r.vals.view_of()
+        messages.push(ChatMessageRecord {
+            id: col_i64(row, 0, "id")?
+            book_id: col_text(row, 1, "book_id")?
+            chapter: col_u32(row, 2, "chapter")?
+            para: col_u32(row, 3, "para")?
+            selection: col_text(row, 4, "selection")?
+            question: col_text(row, 5, "question")?
+            answer: col_text(row, 6, "answer")?
+            created_at: col_i64(row, 7, "created_at")?
+        })
+    }
+    messages
+}
+
+priv fn book_from_row(vals: Vec<bsqlite.OwnedVal>) -> BookRecord fails { StoreError } {
+    let row = vals.view_of()
+    BookRecord {
+        id: col_text(row, 0, "id")?
+        title: col_text(row, 1, "title")?
+        author: col_text(row, 2, "author")?
+        format: col_text(row, 3, "format")?
+        file_path: col_text(row, 4, "file_path")?
+        parser_version: col_u32(row, 5, "parser_version")?
+        added_at: col_i64(row, 6, "added_at")?
+        updated_at: col_i64(row, 7, "updated_at")?
+    }
+}
+
+/// The nearest position to `pos` that exists in `book`.
+priv fn clamp_pos(book: core.Book, pos: core.ReadingPos) -> core.ReadingPos {
+    if book.chapters.len() == 0 { return core.ReadingPos {} }
+    let chapter = std.num.min(pos.chapter.to_u64(), book.chapters.len() - 1)
+    let paragraphs = book.chapters[chapter].paragraphs.len()
+    if paragraphs == 0 { return core.ReadingPos { chapter: chapter.to_u32() } }
+    let para = std.num.min(pos.para.to_u64(), paragraphs - 1)
+    let text = book.chapters[chapter].paragraphs[para]
+    core.ReadingPos {
+        chapter: chapter.to_u32()
+        para: para.to_u32()
+        byte_offset: text.floor_char_boundary(std.num.min(pos.byte_offset, text.len()))
+    }
+}
+
+/// A horizon is never repaired or clamped: anything doubtful reveals nothing.
+priv fn check_horizon(book: core.Book, horizon: core.ReadingHorizon) -> HorizonStatus {
+    if horizon.parser_version != core.PARSER_VERSION {
+        return .Invalidated { reason: "Parser version mismatch; spoiler horizon reset for safety." }
+    }
+    // Nothing confirmed reveals nothing, so it is safe even for an empty book,
+    // which `is_valid` would refuse.
+    if horizon.book_id == book.id && is_unconfirmed(horizon) {
+        return .Valid { horizon: core.ReadingHorizon { book_id: book.id.clone(), parser_version: core.PARSER_VERSION } }
+    }
+    if horizon.is_valid(book) { return .Valid { horizon: horizon.clone() } }
+    .Invalidated { reason: "Saved spoiler horizon no longer matches book text; reset for safety." }
+}
+
+priv fn is_unconfirmed(horizon: core.ReadingHorizon) -> bool {
+    (horizon.confirmed == core.ReadingPos {}) && horizon.anchor.is_empty()
+}
+
+priv fn db_error(action: str, e: bsqlite.Error) -> StoreError {
+    let detail = bsqlite.error_text(e)
+    StoreError.Db { message: "$action: $detail" }
+}
+
+/// Run one statement. Values travel only as `?` bindings.
+priv fn execute(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        let _ = db.exec_params(sql, params)?
+    } catch {
+        e => fail db_error("write", e)
+    }
+}
+
+priv fn select(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { StoreError } {
+    try {
+        db.query_params(sql, params)?
+    } catch {
+        e => fail db_error("read", e)
+    }
+}
+
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn int_u32(n: u32) -> bsqlite.OwnedVal { .Int(n.to_i64()) }
+
+/// SQLite integers are signed, so an offset past `i64.MAX` cannot be stored.
+priv fn int_u64(n: u64) -> bsqlite.OwnedVal fails { StoreError } {
+    if n > std.i64.MAX.to_u64() { fail StoreError.Db { message: "write: integer too large to store" } }
+    .Int(n.to_i64())
+}
+
+priv fn corrupt(column: str, problem: str) -> StoreError {
+    StoreError.CorruptRow { message: "$column $problem" }
+}
+
+priv fn col_text(row: [bsqlite.OwnedVal], i: u64, column: str) -> str fails { StoreError } {
+    let .Some(s) = row[i].as_str() else { fail corrupt(column, "is not UTF-8 text") }
+    s
+}
+
+priv fn col_i64(row: [bsqlite.OwnedVal], i: u64, column: str) -> i64 fails { StoreError } {
+    let .Some(n) = row[i].as_i64() else { fail corrupt(column, "is not an integer") }
+    n
+}
+
+priv fn col_u64(row: [bsqlite.OwnedVal], i: u64, column: str) -> u64 fails { StoreError } {
+    let n = col_i64(row, i, column)?
+    if n < 0 { fail corrupt(column, "is negative") }
+    n.to_u64()
+}
+
+priv fn col_u32(row: [bsqlite.OwnedVal], i: u64, column: str) -> u32 fails { StoreError } {
+    let n = col_u64(row, i, column)?
+    if n > std.u32.MAX.to_u64() { fail corrupt(column, "is out of range") }
+    n.to_u32()
+}
