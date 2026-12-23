@@ -301,10 +301,190 @@ const isNavKey = key => typeof key === 'string' && (
   key === 'Tab' || key === 'Enter' || key === ' ' ||
   key.startsWith('Arrow') || key === 'Home' || key === 'End' || key === 'PageUp' || key === 'PageDown'
 )
-const keyCode = key => key === 'Enter' ? 13
-  : key === 'Escape' ? 27
+
+// Host key codes matching `ui.engine.HOST_KEY_*` in `pkg/ui`.
+export const HOST_KEY = Object.freeze({
+  Enter: 13,
+  Escape: 27,
+  ' ': 32,
+  ArrowUp: 63232,
+  ArrowDown: 63233,
+  ArrowLeft: 63234,
+  ArrowRight: 63235,
+  Home: 63273,
+  End: 63275,
+  PageUp: 63276,
+  PageDown: 63277,
+})
+
+const NAV_KEY_CODES = Object.freeze({
+  ' ': HOST_KEY[' '],
+  ArrowUp: HOST_KEY.ArrowUp,
+  ArrowDown: HOST_KEY.ArrowDown,
+  ArrowLeft: HOST_KEY.ArrowLeft,
+  ArrowRight: HOST_KEY.ArrowRight,
+  Home: HOST_KEY.Home,
+  End: HOST_KEY.End,
+  PageUp: HOST_KEY.PageUp,
+  PageDown: HOST_KEY.PageDown,
+})
+
+export const navKeyCode = key => (typeof key === 'string' && Object.hasOwn(NAV_KEY_CODES, key))
+  ? NAV_KEY_CODES[key]
+  : 0
+
+export const keyCode = key => {
+  if (typeof key !== 'string') return 0
+  if (Object.hasOwn(HOST_KEY, key)) return HOST_KEY[key]
+  return key.length === 1 ? key.codePointAt(0) : 0
+}
+
+// Keys consumed directly by the `#access`/`#access-overlay` container before bubbling to `window`.
+// Arrow/Page/Home/End bubble to `window` so legacy `Next`/`Prev` fallback and `dispatchScroll`
+// run first, and unconsumed navigation keys still forward via `ev.key`.
+const accessKeyCode = key => key === 'Enter' ? HOST_KEY.Enter
+  : key === 'Escape' ? HOST_KEY.Escape
   : typeof key === 'string' && key.length === 1 ? key.codePointAt(0)
   : 0
+
+function hasFocusedTextField(frame) {
+  if (!frame) return false
+  if (frame.focusValue != null) return true
+  if (frame.focus && frame.controls) {
+    for (let i = 0; i < frame.controls.length; i++) {
+      if (frame.controls[i].id === frame.focus) return frame.controls[i].role === ROLE.textField
+    }
+  }
+  return false
+}
+
+export function createWindowKeyHandler({
+  surface,
+  access,
+  accessOverlay,
+  captureScroll = false,
+  isAlive = () => true,
+  getLastInputWasPointer = () => false,
+  setLastInputWasPointer = () => {},
+  getLastFrame = () => null,
+  getSize = () => [0, 0],
+  getActiveElement = () => (typeof document !== 'undefined' ? document.activeElement : null),
+  getWindow = () => (typeof window !== 'undefined' ? window : null),
+  getDocument = () => (typeof document !== 'undefined' ? document : null),
+  send,
+  dispatchScroll = () => false,
+}) {
+  const isRootTarget = node => {
+    const win = getWindow()
+    const doc = getDocument()
+    return !node || (win != null && node === win) || (doc != null && node === doc)
+      || (doc?.body != null && node === doc.body)
+      || (doc?.documentElement != null && node === doc.documentElement)
+  }
+  const inSurface = node => !!node && (
+    !!surface?.contains?.(node) || !!access?.contains?.(node) || !!accessOverlay?.contains?.(node)
+  )
+  const inAccess = node => !!node && (!!access?.contains?.(node) || !!accessOverlay?.contains?.(node))
+
+  return e => {
+    if (!isAlive()) return
+    const noMod = !e.metaKey && !e.ctrlKey && !e.altKey
+    const active = getActiveElement()
+    const textActive = isTextTarget(e.target) || isTextTarget(active)
+    let needKeyModeSync = false
+    if (noMod && !e.isComposing && !e.defaultPrevented && (e.key === 'Tab' || (!textActive && isNavKey(e.key)))) {
+      needKeyModeSync = !!getLastInputWasPointer()
+      setLastInputWasPointer(false)
+      access?.classList?.remove('pointer-focus')
+      accessOverlay?.classList?.remove('pointer-focus')
+    }
+    const syncKeyMode = () => {
+      if (needKeyModeSync && isAlive()) {
+        needKeyModeSync = false
+        send(ev.key, 0, 0)
+      }
+    }
+    if (e.defaultPrevented || !noMod || e.isComposing) return
+    if (textActive) { syncKeyMode(); return }
+    const lastFrame = getLastFrame()
+    if (hasFocusedTextField(lastFrame) && e.key !== 'Escape') { syncKeyMode(); return }
+
+    const targetIn = inSurface(e.target)
+    const activeIn = inSurface(active)
+    const ownsKeys = (targetIn || (captureScroll && isRootTarget(e.target)))
+      && (!active || activeIn || (captureScroll && isRootTarget(active)))
+      && (targetIn || !isInteractiveOutside(e.target))
+      && (!active || activeIn || !isInteractiveOutside(active))
+    const canPageOrScroll = (!active || isRootTarget(active) || activeIn)
+      && (targetIn || (captureScroll && isRootTarget(e.target)))
+      && (targetIn || !isInteractiveOutside(e.target))
+      && (!active || activeIn || !isInteractiveOutside(active))
+
+    const isPageKey = e.key === 'ArrowRight' || e.key === 'ArrowLeft'
+      || e.key === 'PageDown' || e.key === 'PageUp'
+      || (e.key === ' ' && !isInteractiveOutside(e.target) && !inAccess(e.target))
+    if (isPageKey && lastFrame?.controls && (!e.shiftKey || e.key === ' ')) {
+      const forward = e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)
+      const wantName = forward ? 'Next' : 'Prev'
+      const btn = lastFrame.controls.find(c => c.name === wantName && !(c.flags & A11Y_FLAG.disabled))
+      if (btn && canPageOrScroll) {
+        syncKeyMode()
+        e.preventDefault()
+        send(ev.access, press, Number(btn.id & 0xffffffffn), Number(btn.id >> 32n))
+        return
+      }
+    }
+
+    const isScrollKey = e.key === 'PageDown' || e.key === 'PageUp'
+      || e.key === 'ArrowDown' || e.key === 'ArrowUp'
+      || e.key === 'Home' || e.key === 'End'
+      || (e.key === ' ' && !isInteractiveOutside(e.target) && !inAccess(e.target))
+    if (isScrollKey && (!e.shiftKey || e.key === ' ') && canPageOrScroll) {
+      const [width, height] = getSize()
+      // Negative EV_SCROLL dy scrolls viewport down; positive scrolls up.
+      const pageStep = Math.round((height || 600) * 0.85)
+      let delta = 0
+      if (e.key === 'PageDown') delta = -pageStep
+      else if (e.key === 'PageUp') delta = pageStep
+      else if (e.key === 'ArrowDown') delta = -72
+      else if (e.key === 'ArrowUp') delta = 72
+      else if (e.key === ' ') delta = e.shiftKey ? pageStep : -pageStep
+      else if (e.key === 'Home') delta = 1_000_000
+      else if (e.key === 'End') delta = -1_000_000
+      const sy = clampI32(delta * 16)
+      if (sy !== 0 && dispatchScroll([Math.round(width * 5), Math.round(height * 8)], 0, sy, true)) {
+        syncKeyMode()
+        e.preventDefault()
+        return
+      }
+      if (!isAlive()) return
+    }
+
+    const navCode = navKeyCode(e.key)
+    if (navCode && ownsKeys) {
+      if (e.key !== ' ' || !inAccess(e.target)) {
+        e.preventDefault()
+        if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, navCode)
+        else syncKeyMode()
+        return
+      }
+    }
+
+    if (inAccess(e.target)) { syncKeyMode(); return }
+    if (!ownsKeys) { syncKeyMode(); return }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, HOST_KEY.Escape)
+      else syncKeyMode()
+    } else if (typeof e.key === 'string' && e.key.length === 1) {
+      e.preventDefault()
+      if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, e.key.codePointAt(0))
+      else syncKeyMode()
+    } else {
+      syncKeyMode()
+    }
+  }
+}
 
 // The DOM is a keyboard and accessibility surface split between base (`#access`) and overlay
 // (`#access-overlay`) containers. Pointer hits are resolved inside Window.input, even when
@@ -535,7 +715,7 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
       }
       return
     }
-    const code = keyCode(e.key)
+    const code = accessKeyCode(e.key)
     if (code || isNavKey(e.key)) setClass('pointer-focus', false)
     if (!code) {
       // Emit zero-key sentinel when switching from pointer to keyboard so Blood clears
@@ -1020,13 +1200,17 @@ export async function start(opts = {}) {
 
   // Reuses the same timestamp for the preceding `EV.move` and `EV.scroll` so `route_event_tick`
   // never injects a `Tick` between them; an unconsumed scroll leaves `FrameBuffers` untouched.
-  function dispatchScroll(movePt, sx, sy) {
+  // When `requireChange` is true, returns whether Blood actually consumed the scroll regardless
+  // of `captureScroll`, so unconsumed scroll keys can fall through to real `EV.key` delivery.
+  function dispatchScroll(movePt, sx, sy, requireChange = false) {
     const now = movePt ? performance.now() : lastStepNow
     if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now)) return false
     if (tornDown || ui.dead) return false
-    const before = !captureScroll && lastFrame ? frameDigest(lastFrame) : null
+    const trackChange = requireChange || !captureScroll
+    const before = trackChange && lastFrame ? frameDigest(lastFrame) : null
     const after = send(ev.scroll, 0, sx, sy, now)
     if (!after) return false
+    if (requireChange) return before !== null && frameDigest(after) !== before
     return captureScroll || (before !== null && frameDigest(after) !== before)
   }
 
@@ -1172,94 +1356,19 @@ export async function start(opts = {}) {
       if ((dx === 0 && dy === 0) || (sx === 0 && sy === 0)) return
       if (dispatchScroll(readPoint(e), sx, sy)) e.preventDefault()
     }, { passive: false })
-    const isRootTarget = node => !node || node === window || node === document
-      || (document.body != null && node === document.body)
-      || (document.documentElement != null && node === document.documentElement)
-    const inSurface = node => !!node && (surface.contains(node) || access.contains(node) || accessOverlay.contains(node))
-    listen(window, 'keydown', e => {
-      if (tornDown || ui.dead) return
-      const noMod = !e.metaKey && !e.ctrlKey && !e.altKey
-      let needKeyModeSync = false
-      if (noMod && !e.isComposing && !e.defaultPrevented && (e.key === 'Tab' || (!isTextTarget(e.target) && isNavKey(e.key)))) {
-        needKeyModeSync = lastInputWasPointer
-        lastInputWasPointer = false
-        access.classList.remove('pointer-focus')
-        accessOverlay.classList.remove('pointer-focus')
-      }
-      const syncKeyMode = () => {
-        if (needKeyModeSync && !tornDown && !ui.dead) {
-          needKeyModeSync = false
-          send(ev.key, 0, 0)
-        }
-      }
-      if (e.defaultPrevented || !noMod || e.isComposing) return
-      if (isTextTarget(e.target)) { syncKeyMode(); return }
-      const isPageKey = e.key === 'ArrowRight' || e.key === 'ArrowLeft'
-        || e.key === 'PageDown' || e.key === 'PageUp'
-        || (e.key === ' ' && !isInteractiveOutside(e.target) && !access.contains(e.target) && !accessOverlay.contains(e.target))
-      if (isPageKey && lastFrame?.controls) {
-        const forward = e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)
-        const wantName = forward ? 'Next' : 'Prev'
-        const btn = lastFrame.controls.find(c => c.name === wantName && !(c.flags & A11Y_FLAG.disabled))
-        if (btn && (!e.shiftKey || e.key === ' ')) {
-          syncKeyMode()
-          const active = document.activeElement
-          if ((!active || isRootTarget(active) || inSurface(active))
-              && (inSurface(e.target) || (captureScroll && isRootTarget(e.target)))) {
-            e.preventDefault()
-            send(ev.access, press, Number(btn.id & 0xffffffffn), Number(btn.id >> 32n))
-            return
-          }
-        }
-      }
-      const isScrollKey = e.key === 'PageDown' || e.key === 'PageUp'
-        || e.key === 'ArrowDown' || e.key === 'ArrowUp'
-        || e.key === 'Home' || e.key === 'End'
-        || (e.key === ' ' && !isInteractiveOutside(e.target) && !access.contains(e.target) && !accessOverlay.contains(e.target))
-      if (isScrollKey) {
-        syncKeyMode()
-        if (e.shiftKey && e.key !== ' ') return
-        const active = document.activeElement
-        if (active && !isRootTarget(active) && !inSurface(active)) return
-        if (!inSurface(e.target) && !(captureScroll && isRootTarget(e.target))) return
-        // Negative EV_SCROLL dy scrolls viewport down; positive scrolls up.
-        const pageStep = Math.round((height || 600) * 0.85)
-        let delta = 0
-        if (e.key === 'PageDown') delta = -pageStep
-        else if (e.key === 'PageUp') delta = pageStep
-        else if (e.key === 'ArrowDown') delta = -72
-        else if (e.key === 'ArrowUp') delta = 72
-        else if (e.key === ' ') delta = e.shiftKey ? pageStep : -pageStep
-        else if (e.key === 'Home') delta = 1_000_000
-        else if (e.key === 'End') delta = -1_000_000
-        const sy = clampI32(delta * 16)
-        if (sy === 0) return
-        if (dispatchScroll([Math.round(width * 5), Math.round(height * 8)], 0, sy)) {
-          e.preventDefault()
-        }
-        return
-      }
-      if (access.contains(e.target) || accessOverlay.contains(e.target)) { syncKeyMode(); return }
-      const active = document.activeElement
-      const targetIn = inSurface(e.target)
-      const activeIn = inSurface(active)
-      const ownsKeys = (targetIn || (captureScroll && isRootTarget(e.target)))
-        && (!active || activeIn || (captureScroll && isRootTarget(active)))
-        && (targetIn || !isInteractiveOutside(e.target))
-        && (!active || activeIn || !isInteractiveOutside(active))
-      if (!ownsKeys) { syncKeyMode(); return }
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, 27)
-        else syncKeyMode()
-      } else if (typeof e.key === 'string' && e.key.length === 1) {
-        e.preventDefault()
-        if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, e.key.codePointAt(0))
-        else syncKeyMode()
-      } else {
-        syncKeyMode()
-      }
-    })
+    listen(window, 'keydown', createWindowKeyHandler({
+      surface,
+      access,
+      accessOverlay,
+      captureScroll,
+      isAlive: () => !tornDown && !ui.dead,
+      getLastInputWasPointer: () => lastInputWasPointer,
+      setLastInputWasPointer: v => { lastInputWasPointer = v },
+      getLastFrame: () => lastFrame,
+      getSize: () => [width, height],
+      send,
+      dispatchScroll,
+    }))
     listen(window, 'blur', () => { releasePointer(); send(ev.cancel) })
     observer = new ResizeObserver(resize)
     observer.observe(surface)

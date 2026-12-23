@@ -17,6 +17,13 @@ const FACES = {
   [FACE.mono]: '400 {s}px ui-monospace,SFMono-Regular,Menlo,monospace',
   [FACE.light]: '300 {s}px system-ui,sans-serif',
   [FACE.tabularMono]: '400 {s}px ui-monospace,SFMono-Regular,Menlo,monospace',
+  [FACE.user]: '400 {s}px Charter, Georgia, "Iowan Old Style", "Liberation Serif", serif',
+  [FACE.user + 1]: '600 {s}px Charter, Georgia, "Iowan Old Style", "Liberation Serif", serif',
+  [FACE.user + 2]: 'italic 400 {s}px Charter, Georgia, "Iowan Old Style", "Liberation Serif", serif',
+}
+
+export function fontForFace(face, size) {
+  return (FACES[face] ?? FACES[FACE.regular]).replace('{s}', String(size))
 }
 
 export const load = async path => {
@@ -797,7 +804,7 @@ function paintRun(ink, r, scale) {
   try {
     reset2dPaintState(ink)
     clip(ink, bounds, radii)
-    ink.font = (FACES[face] ?? FACES[0]).replace('{s}', String(size))
+    ink.font = fontForFace(face, size)
     ink.textAlign = ['left', 'center', 'right'][align] ?? 'left'
     ink.fillStyle = fill
     const { lines, clipBox } = cachedLayout(ink, r)
@@ -890,7 +897,7 @@ export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
       bounds, radii, band,
       size: data.getUint16(p + RUN.sizeMilli, true) / 16,
       face,
-      weight: face === 1 ? 500 : face === 2 ? 600 : face === 3 ? 700 : face === 5 ? 300 : 400,
+      weight: face === 1 ? 500 : (face === 2 || face === FACE.user + 1) ? 600 : face === 3 ? 700 : face === 5 ? 300 : 400,
       align: rawAlign & 3,
       overlay: (rawAlign & RUN_OVERLAY) !== 0,
       trimCap: (rawAlign & RUN_TRIM_CAP) !== 0,

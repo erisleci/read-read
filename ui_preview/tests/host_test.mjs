@@ -3,8 +3,10 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { EV, A11Y_ACT, A11Y_FLAG, FACE, ROLE, RUN, STRIDE } from '../host/abi.js'
 import { layoutRun, wrapText, truncateText } from '../host/text.js'
-import { labels } from '../host/render.js'
+import { labels, fontForFace, readRuns } from '../host/render.js'
+import { HOST_KEY, keyCode, navKeyCode, createWindowKeyHandler } from '../host/host.js'
 import { openWindow } from '../host/window.js'
 
 const mono = adv => s => Array.from(s).length * adv
@@ -40,6 +42,257 @@ const run = { x: 10, y: 20, w: 70, h: 32, size: 13, face: 0, align: 1, ink: '#ff
 labels(ink, [run], 400, 300, 2)
 assert.deepEqual(calls, [['the quick', 45, 28], ['brown fox', 45, 44]])
 console.log('ok text layout')
+
+// Serif reading faces (`FACE.user`, `FACE.user + 1`, `FACE.user + 2`) resolve to serif stacks, never `system-ui`.
+assert.equal(FACE.user, 16)
+assert.equal(fontForFace(FACE.user, 19), '400 19px Charter, Georgia, "Iowan Old Style", "Liberation Serif", serif')
+assert.equal(fontForFace(FACE.user + 1, 16), '600 16px Charter, Georgia, "Iowan Old Style", "Liberation Serif", serif')
+assert.equal(fontForFace(FACE.user + 2, 19), 'italic 400 19px Charter, Georgia, "Iowan Old Style", "Liberation Serif", serif')
+for (const face of [FACE.user, FACE.user + 1, FACE.user + 2]) {
+  const font = fontForFace(face, 18)
+  assert.ok(font.includes('serif') && !font.includes('system-ui'), `expected serif font for face ${face}, got: ${font}`)
+}
+
+const paintedFonts = []
+const serifInk = new Proxy({
+  font: '',
+  measureText: s => ({ width: seven(s) }),
+  fillText() { paintedFonts.push(this.font) },
+}, {
+  get: (t, k) => k in t ? t[k] : () => {},
+  set: (t, k, v) => { t[k] = v; return true },
+})
+labels(serifInk, [
+  { ...run, h: 16, size: 19, face: FACE.user, text: 'Regular serif' },
+  { ...run, h: 16, size: 16, face: FACE.user + 1, text: 'Semibold serif' },
+  { ...run, h: 16, size: 19, face: FACE.user + 2, text: 'Italic serif' },
+], 400, 300, 1)
+assert.deepEqual(paintedFonts, [
+  '400 19px Charter, Georgia, "Iowan Old Style", "Liberation Serif", serif',
+  '600 16px Charter, Georgia, "Iowan Old Style", "Liberation Serif", serif',
+  'italic 400 19px Charter, Georgia, "Iowan Old Style", "Liberation Serif", serif',
+])
+
+// `readRuns` preserves face IDs and assigns semibold weight (600) to `FACE.user + 1`.
+{
+  const enc = new TextEncoder()
+  const txt = enc.encode('abc')
+  const runBase = 16
+  const textOff = runBase + STRIDE.run * 3
+  const buf = new ArrayBuffer(textOff + 16)
+  const dv = new DataView(buf)
+  new Uint8Array(buf, textOff, txt.length).set(txt)
+  for (let i = 0; i < 3; i++) {
+    const p = runBase + i * STRIDE.run
+    dv.setFloat32(p + RUN.rect + 8, 40, true)
+    dv.setFloat32(p + RUN.rect + 12, 20, true)
+    dv.setUint32(p + RUN.byteOff, 0, true)
+    dv.setUint32(p + RUN.byteLen, txt.length, true)
+    dv.setUint16(p + RUN.sizeMilli, 19 * 16, true)
+    dv.setUint8(p + RUN.face, FACE.user + i)
+  }
+  const decoded = readRuns(buf, runBase, 3, textOff, txt.length)
+  assert.deepEqual(decoded.map(r => [r.face, r.weight]), [[16, 400], [17, 600], [18, 400]])
+}
+console.log('ok serif faces')
+
+// Navigation key codes match `ui.engine.HOST_KEY_*` in `pkg/ui`.
+assert.equal(HOST_KEY.ArrowLeft, 63234)
+assert.equal(HOST_KEY.ArrowRight, 63235)
+assert.equal(HOST_KEY.ArrowUp, 63232)
+assert.equal(HOST_KEY.ArrowDown, 63233)
+assert.equal(HOST_KEY.PageUp, 63276)
+assert.equal(HOST_KEY.PageDown, 63277)
+assert.equal(HOST_KEY.Home, 63273)
+assert.equal(HOST_KEY.End, 63275)
+assert.equal(HOST_KEY[' '], 32)
+assert.equal(HOST_KEY.Escape, 27)
+assert.equal(HOST_KEY.Enter, 13)
+assert.equal(keyCode('ArrowLeft'), 63234)
+assert.equal(keyCode('ArrowRight'), 63235)
+assert.equal(keyCode('PageUp'), 63276)
+assert.equal(keyCode('PageDown'), 63277)
+assert.equal(keyCode('Home'), 63273)
+assert.equal(keyCode('End'), 63275)
+assert.equal(keyCode(' '), 32)
+assert.equal(keyCode('Escape'), 27)
+assert.equal(keyCode('Tab'), 0)
+assert.equal(navKeyCode('Tab'), 0)
+assert.equal(navKeyCode('ArrowLeft'), 63234)
+assert.equal(navKeyCode(' '), 32)
+
+// Window key routing: real key forwarding, legacy Next/Prev fallback, scroll consumption, and text guards.
+{
+  const makeNode = (tagName, parent = null) => {
+    const node = {
+      tagName,
+      parentNode: parent,
+      children: [],
+      classList: { remove() {}, add() {}, toggle() {} },
+      contains(target) {
+        for (let cur = target; cur; cur = cur.parentNode) if (cur === node) return true
+        return false
+      },
+    }
+    if (parent) parent.children.push(node)
+    return node
+  }
+  const doc = { body: makeNode('BODY'), documentElement: makeNode('HTML') }
+  const win = {}
+  const surface = makeNode('DIV', doc.body)
+  const access = makeNode('DIV', surface)
+  const accessOverlay = makeNode('DIV', surface)
+  const focusedBtn = makeNode('BUTTON', access)
+  const textInput = makeNode('INPUT', access)
+  const outsideBtn = makeNode('BUTTON', doc.body)
+
+  let active = surface
+  let lastFrame = { controls: [], focus: 0n, focusValue: null }
+  let scrollConsumes = false
+  let scrollRequireChanges = []
+  const sent = []
+
+  const handler = createWindowKeyHandler({
+    surface,
+    access,
+    accessOverlay,
+    captureScroll: true,
+    getLastFrame: () => lastFrame,
+    getSize: () => [1100, 760],
+    getActiveElement: () => active,
+    getWindow: () => win,
+    getDocument: () => doc,
+    send: (...args) => sent.push(args),
+    dispatchScroll: (_pt, _sx, _sy, requireChange) => {
+      scrollRequireChanges.push(requireChange)
+      return scrollConsumes
+    },
+  })
+
+  const fire = (key, opts = {}) => {
+    const e = {
+      key,
+      target: opts.target ?? active,
+      shiftKey: !!opts.shiftKey,
+      ctrlKey: !!opts.ctrlKey,
+      metaKey: !!opts.metaKey,
+      altKey: !!opts.altKey,
+      isComposing: !!opts.isComposing,
+      repeat: !!opts.repeat,
+      defaultPrevented: !!opts.defaultPrevented,
+      preventDefault() { this.defaultPrevented = true },
+    }
+    handler(e)
+    return e
+  }
+
+  // 1. Paginated reader mode (no Next/Prev button, no scrollable container): real nav keys forward.
+  for (const [key, expectedMods, expectedCode, shiftKey = false] of [
+    ['ArrowLeft', 0, 63234],
+    ['ArrowRight', 0, 63235],
+    ['ArrowUp', 0, 63232],
+    ['ArrowDown', 0, 63233],
+    ['PageUp', 0, 63276],
+    ['PageDown', 0, 63277],
+    ['Home', 0, 63273],
+    ['End', 0, 63275],
+    [' ', 0, 32, false],
+    [' ', 2, 32, true],
+    ['ArrowRight', 2, 63235, true],
+    ['Escape', 0, 27],
+  ]) {
+    sent.length = 0
+    const e = fire(key, { shiftKey })
+    assert.equal(e.defaultPrevented, true, `expected preventDefault for ${key}`)
+    assert.deepEqual(sent, [[EV.key, expectedMods, expectedCode]], `expected EV.key for ${key}`)
+  }
+  assert.ok(scrollRequireChanges.length > 0 && scrollRequireChanges.every(v => v === true), 'scroll keys must require actual frame change')
+
+  // 2. Focused button inside `#access` still receives Arrow/Page/Home/End without double-firing Space or intercepting Tab.
+  active = focusedBtn
+  sent.length = 0
+  let evRes = fire('ArrowLeft')
+  assert.equal(evRes.defaultPrevented, true)
+  assert.deepEqual(sent, [[EV.key, 0, 63234]])
+  sent.length = 0
+  evRes = fire('Tab')
+  assert.equal(evRes.defaultPrevented, false)
+  assert.deepEqual(sent, [])
+
+  // 3. Scrollable view consumes PageDown without double-firing EV.key.
+  active = surface
+  scrollConsumes = true
+  sent.length = 0
+  evRes = fire('PageDown')
+  assert.equal(evRes.defaultPrevented, true)
+  assert.deepEqual(sent, [])
+  scrollConsumes = false
+
+  // 4. Legacy Next/Prev button fallback works when present & enabled, with zero double-firing.
+  lastFrame = {
+    focus: 0n,
+    focusValue: null,
+    controls: [
+      { id: 101n, name: 'Prev', role: ROLE.button, flags: 0 },
+      { id: 102n, name: 'Next', role: ROLE.button, flags: 0 },
+    ],
+  }
+  sent.length = 0
+  evRes = fire('ArrowRight')
+  assert.equal(evRes.defaultPrevented, true)
+  assert.deepEqual(sent, [[EV.a11yAction, A11Y_ACT.press, 102, 0]])
+  sent.length = 0
+  evRes = fire(' ', { shiftKey: true })
+  assert.equal(evRes.defaultPrevented, true)
+  assert.deepEqual(sent, [[EV.a11yAction, A11Y_ACT.press, 101, 0]])
+
+  // Disabled Next button falls through to real EV.key.
+  lastFrame = {
+    focus: 0n,
+    focusValue: null,
+    controls: [{ id: 102n, name: 'Next', role: ROLE.button, flags: A11Y_FLAG.disabled }],
+  }
+  sent.length = 0
+  evRes = fire('ArrowRight')
+  assert.equal(evRes.defaultPrevented, true)
+  assert.deepEqual(sent, [[EV.key, 0, 63235]])
+
+  // 5. Text input / focused Blood textField / IME / modifiers / external controls are never stolen.
+  lastFrame = { controls: [], focus: 0n, focusValue: null }
+  active = textInput
+  for (const key of ['ArrowLeft', 'ArrowRight', ' ', 'PageDown', 'Home', 'End']) {
+    sent.length = 0
+    evRes = fire(key, { target: textInput })
+    assert.equal(evRes.defaultPrevented, false, `must not steal ${key} from <input>`)
+    assert.deepEqual(sent, [])
+  }
+  // Even if event targets surface while Blood reports FLAG_HAS_FOCUS_VALUE (`focusValue !== null`), never steal nav keys.
+  active = surface
+  lastFrame = { controls: [], focus: 55n, focusValue: 'typing' }
+  sent.length = 0
+  evRes = fire('ArrowLeft', { target: surface })
+  assert.equal(evRes.defaultPrevented, false)
+  assert.deepEqual(sent, [])
+  // Same when focused control has `ROLE.textField`.
+  lastFrame = { controls: [{ id: 55n, name: 'Ask', role: ROLE.textField, flags: 0 }], focus: 55n, focusValue: null }
+  sent.length = 0
+  evRes = fire(' ', { target: surface })
+  assert.equal(evRes.defaultPrevented, false)
+  assert.deepEqual(sent, [])
+
+  // IME composing, ctrl/meta/alt modifiers, and external interactive button are never stolen.
+  lastFrame = { controls: [], focus: 0n, focusValue: null }
+  sent.length = 0
+  assert.equal(fire('ArrowRight', { isComposing: true }).defaultPrevented, false)
+  assert.equal(fire('ArrowRight', { ctrlKey: true }).defaultPrevented, false)
+  assert.equal(fire('ArrowRight', { metaKey: true }).defaultPrevented, false)
+  assert.equal(fire('ArrowLeft', { altKey: true }).defaultPrevented, false)
+  active = outsideBtn
+  assert.equal(fire('ArrowRight', { target: outsideBtn }).defaultPrevented, false)
+  assert.equal(fire(' ', { target: outsideBtn }).defaultPrevented, false)
+  assert.deepEqual(sent, [])
+}
+console.log('ok navigation key forwarding')
 
 const dir = process.argv[2]
 if (dir) {
