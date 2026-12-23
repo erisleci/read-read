@@ -1,0 +1,6 @@
+namespace ui_preview
+
+/// Reusable Wasm browser preview surface helpers over `ui.web`.
+pub fn protocol_version() -> u32 {
+    ui.web.ABI_VERSION
+}

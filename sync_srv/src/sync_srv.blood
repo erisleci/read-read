@@ -1,0 +1,6 @@
+namespace sync_srv
+
+pub fn main() -> u8 {
+    let _ = core.version()
+    0u8
+}

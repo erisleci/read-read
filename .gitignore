@@ -1,0 +1,9 @@
+.blood/
+target/
+dist/
+*.wasm
+*.o
+*.dylib
+*.so
+*.a
+.ui_preview_build/

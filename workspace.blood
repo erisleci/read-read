@@ -1,0 +1,14 @@
+Workspace {
+    members: [
+        "core",
+        "app_ui",
+        "desktop",
+        "ui_preview",
+        "sync_srv",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

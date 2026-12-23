@@ -1,0 +1,7 @@
+namespace desktop
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.app.run("read-read", 1100.0, 760.0, app_ui.State.default(), app_ui.draw, app_ui.on)
+    }
+}
