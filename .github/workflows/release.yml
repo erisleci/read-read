@@ -162,6 +162,7 @@ jobs:
       - name: Verify workspace on macOS
         run: |
           set -euo pipefail
+          blood pkg fetch
           blood check
           blood lint core storage app_ui desktop ui_preview sync_srv
           blood test

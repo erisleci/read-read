@@ -94,6 +94,9 @@ Then open <http://127.0.0.1:8790/> (or forward port `8790` over SSH). See [ui_pr
 ### Common Commands
 
 ```sh
+# Fetch locked Blood packages (once after cloning)
+blood pkg fetch
+
 # Typecheck the full workspace
 blood check
 
