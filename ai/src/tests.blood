@@ -1,4 +1,4 @@
-namespace sync_srv
+namespace ai
 
 priv fn feed_sse_chunked(provider: AiProviderKind, wire: str, step: u64) -> Vec<AiStreamEvent> {
     let dec: AiSseDecoder = AiSseDecoder.new(provider)
@@ -126,6 +126,7 @@ test "gemini SSE streaming handles fragmented chunks, CRLF/LF, comments, multi-l
         .concat("data: {\"candidates\":[\n")
         .concat("data:   {\"content\":{\"parts\":[{\"text\":\"revealed \"},{\"text\":\"yet.\"}]}}\n")
         .concat("data: ]}\n\n")
+        .concat("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"STOP\"}]}\n\n")
         .concat("data: {\"usageMetadata\":{\"totalTokenCount\":12}}\n\n")
 
     let whole: Vec<AiStreamEvent> = feed_sse_chunked(.Gemini, wire, wire.len())
@@ -191,6 +192,44 @@ test "SSE decoder rejects incomplete OpenAI stream and empty Gemini stream on EO
     let empty_gem: Vec<AiStreamEvent> = feed_sse_chunked(.Gemini, "", 4u64)
     assert empty_gem.len() == 1u64
     assert empty_gem[0] is .Error { .. }
+}
+
+test "a reply that did not end normally is an error, with its cause" {
+    let part: str = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n"
+    let cases: Vec<(AiProviderKind, str, AiStreamFault)> = [
+        (.Gemini, part.clone(), .CutShort),
+        (.Gemini, part.concat("data: {\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}\n\n"), .TooLong),
+        (.Gemini, part.concat("data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n"), .Blocked),
+        (.OpenAi, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n", .TooLong),
+        (.OpenAi, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n", .Blocked),
+        (.OpenAi, "data: nonsense\n\n", .Malformed),
+        (.OpenAi, "data: {\"error\":{\"message\":\"overloaded\"}}\n\n", .Provider),
+    ]
+    for c in cases {
+        let (provider, wire, fault) = c
+        let dec: AiSseDecoder = AiSseDecoder.new(provider)
+        let done: bool = false
+        let errors: u64 = 0u64
+        let _ = dec.feed_bytes(wire, |ev: AiStreamEvent| -> bool {
+            if ev is .Done { done = true }
+            if ev is .Error { .. } { errors += 1u64 }
+            true
+        })
+        dec.finish(|ev: AiStreamEvent| -> bool {
+            if ev is .Done { done = true }
+            if ev is .Error { .. } { errors += 1u64 }
+            true
+        })
+        assert dec.failed && !dec.saw_done && dec.fault == fault
+        assert !done && errors == 1u64
+    }
+}
+
+test "a base URL replaces the provider's origin and nothing else" {
+    let oai: AiRequest = AiRequest.new(.OpenAi, "k", "s", "u").with_base_url("http://127.0.0.1:9")
+    assert oai.endpoint_url() == "http://127.0.0.1:9/v1/chat/completions"
+    let gem: AiRequest = AiRequest.new(.Gemini, "k", "s", "u").with_base_url("http://127.0.0.1:9")
+    assert gem.endpoint_url() == "http://127.0.0.1:9/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
 }
 
 test "SSE decoder respects early callback cancellation" {

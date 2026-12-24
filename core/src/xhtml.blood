@@ -139,23 +139,56 @@ pub struct XhtmlHeading {
     text: str
 }
 
+/// Where an image found while parsing a chapter comes from.
+priv enum RawImageSource {
+    Href { href: str }
+    InlineSvg { bytes: Vec<u8> }
+}
+
+/// One raw image occurrence recorded at paragraph `para` before archive resolution.
+priv struct RawImage {
+    para: u32
+    source: RawImageSource
+    alt: str
+}
+
 /// The readable part of one content document.
 priv struct ChapterText {
     /// The first `h1`, `h2` or `h3`, else the document's `<title>`, else `""`.
     title: str
+    /// The heading promoted to `title`, if any (used as fallback text if all image refs fail to resolve).
+    heading: str
     paragraphs: Vec<str>
     /// The paragraph each `id` (or `<a name>`) is in or, between paragraphs, comes before.
     anchors: std.SecureMap<str, u32>
     /// The `h1` to `h3` headings that are paragraphs, except those in asides and navs.
     headings: Vec<XhtmlHeading>
+    /// All in-body headings (`h1`–`h6`) and explicit subtitles, for reader typography.
+    para_headings: Vec<ChapterHeading>
+    /// Inline style spans (italic, bold, monospace) across paragraphs.
+    para_styles: Vec<TextStyleSpan>
+    /// Semantic block roles (callouts, quotes, code blocks, definition terms).
+    para_blocks: Vec<ChapterBlock>
+    images: Vec<RawImage>
     kind: TocKind
+}
+
+@derive(Copy)
+priv struct RawBlockEntry {
+    para: u32
+    kind: BlockKind
+    group_id: u32
 }
 
 /// What the walk over a chapter is collecting. The `_at` fields hold the depth outside the
 /// element they are about, so the element is over once the walk is back at that depth.
 priv struct ChapterReader {
     text: std.bytes.Bytes
+    text_spans: Vec<RawStyleSpan>
+    inline_stack: Vec<(u64, u8)>
+    active_style: u8
     paragraphs: Vec<str>
+    has_text_para: bool
     heading: str
     doc_title: str
     skip_at: Option<u64>
@@ -164,7 +197,32 @@ priv struct ChapterReader {
     heading_at: Option<u64>
     /// 1 to 6 for the open heading. Levels up to 3 may become the chapter title.
     heading_level: u8
+    /// Set inside an element explicitly marked as a subtitle or bridgehead.
+    subtitle_at: Option<u64>
+    callout_at: Option<u64>
+    callout_group: u32
+    quote_at: Option<u64>
+    quote_group: u32
+    pre_at: Option<u64>
+    pre_group: u32
+    dt_at: Option<u64>
+    next_group: u32
     headings: Vec<XhtmlHeading>
+    para_headings: Vec<ChapterHeading>
+    para_styles: Vec<TextStyleSpan>
+    raw_blocks: Vec<RawBlockEntry>
+    images: Vec<RawImage>
+    deferred_images: Vec<RawImage>
+    svg_at: Option<u64>
+    svg_start: u64
+    svg_has_dims: bool
+    svg_title_at: Option<u64>
+    svg_title_buf: std.bytes.Bytes
+    svg_title: str
+    svg_alt: str
+    svg_image_href: str
+    svg_has_drawing: bool
+    svg_has_text: bool
     /// Set inside an `aside` or `nav`, whose headings are not part of the outline.
     aside_at: Option<u64>
     kind: Option<TocKind>
@@ -177,9 +235,17 @@ priv struct ChapterReader {
 priv fn read_chapter(data: [u8], markup: Markup, key: std.crypto.SipKey) -> ChapterText fails { BadXml } {
     let w = xml_walk(data, markup)
     let r = ChapterReader {
-        text: std.bytes.Bytes.new(), paragraphs: [], heading: "", doc_title: "",
+        text: std.bytes.Bytes.new(), text_spans: [], inline_stack: [], active_style: 0u8,
+        paragraphs: [], has_text_para: false, heading: "", doc_title: "",
         skip_at: .None, head_at: .None, title_at: .None, heading_at: .None, heading_level: 0,
-        headings: [], aside_at: .None, kind: .None,
+        subtitle_at: .None, callout_at: .None, callout_group: 0u32,
+        quote_at: .None, quote_group: 0u32, pre_at: .None, pre_group: 0u32,
+        dt_at: .None, next_group: 1u32,
+        headings: [], para_headings: [], para_styles: [], raw_blocks: [], images: [], deferred_images: [],
+        svg_at: .None, svg_start: 0u64, svg_has_dims: false,
+        svg_title_at: .None, svg_title_buf: std.bytes.Bytes.new(), svg_title: "",
+        svg_alt: "", svg_image_href: "", svg_has_drawing: false, svg_has_text: false,
+        aside_at: .None, kind: .None,
     }
     let anchors = std.SecureMap.with_key<str, u32>(key)
     while xml_next(mut w)? is .Some(t) {
@@ -189,7 +255,12 @@ priv fn read_chapter(data: [u8], markup: Markup, key: std.crypto.SipKey) -> Chap
             .StartTag | .EmptyTag => {
                 let name = local_name(t, buf)
                 let starts = t.kind is .StartTag
-                chapter_open(mut r, name, starts && t.attr(buf, "hidden").is_some(), if starts { .Some(depth - 1) } else { .None })
+                let hidden = starts && t.attr(buf, "hidden").is_some()
+                if r.svg_at.is_some() {
+                    svg_child_open(mut r, name, t, buf, starts, depth)
+                    continue
+                }
+                chapter_open(mut r, name, hidden, if starts { .Some(depth - 1) } else { .None })
                 // The element's own text is still to come, so what ended before it is filed.
                 if r.head_at.is_none() {
                     note_anchor(mut anchors, attr_value(t, buf, "id"), r.paragraphs.len())
@@ -198,18 +269,100 @@ priv fn read_chapter(data: [u8], markup: Markup, key: std.crypto.SipKey) -> Chap
                     if r.kind.is_none() && r.paragraphs.is_empty() && (name == "body" || name == "section" || name == "div") {
                         r.kind = kind_of_type(epub_type(t, buf))
                     }
+                    if r.skip_at.is_none() {
+                        if starts {
+                            let outside = depth - 1
+                            if r.callout_at.is_none() && is_callout_element(name, t, buf) {
+                                r.callout_at = .Some(outside)
+                                r.callout_group = r.next_group
+                                r.next_group += 1u32
+                            }
+                            if r.quote_at.is_none() && name == "blockquote" {
+                                r.quote_at = .Some(outside)
+                                r.quote_group = r.next_group
+                                r.next_group += 1u32
+                            }
+                            if r.pre_at.is_none() && name == "pre" {
+                                r.pre_at = .Some(outside)
+                                r.pre_group = r.next_group
+                                r.next_group += 1u32
+                            }
+                            if r.dt_at.is_none() && name == "dt" {
+                                r.dt_at = .Some(outside)
+                            }
+                            if r.subtitle_at.is_none() && (name == "p" || name == "div") && is_subtitle_element(t, buf) {
+                                r.subtitle_at = .Some(outside)
+                            }
+                            let style_bits = inline_style_bits(name, t, buf)
+                            if style_bits != 0u8 {
+                                r.inline_stack.push((outside, style_bits))
+                                r.active_style = recompute_active_style(r.inline_stack.view_of())
+                            }
+                        }
+                        if name == "img" {
+                            let src = attr_value(t, buf, "src")
+                            if !src.is_empty() { emit_or_defer_image(mut r, .Href { href: src }, attr_value(t, buf, "alt")) }
+                        } else if name == "object" {
+                            let data_href = attr_value(t, buf, "data")
+                            let obj_type = std.text.lower(attr_value(t, buf, "type"))
+                            if !data_href.is_empty() && obj_type.starts_with("image/") {
+                                emit_or_defer_image(mut r, .Href { href: data_href }, attr_value(t, buf, "aria-label"))
+                            }
+                        } else if name == "svg" && starts && !hidden {
+                            svg_begin(mut r, t, buf, depth - 1)
+                        }
+                    }
                 }
             }
             .EndTag => {
+                if r.svg_at.is_some() {
+                    svg_close(mut r, t, buf, depth)
+                    continue
+                }
                 chapter_close(mut r, local_name(t, buf), depth)
+                if r.subtitle_at is .Some(at) && depth <= at { r.subtitle_at = .None }
+                if r.callout_at is .Some(at) && depth <= at { r.callout_at = .None }
+                if r.quote_at is .Some(at) && depth <= at { r.quote_at = .None }
+                if r.pre_at is .Some(at) && depth <= at { r.pre_at = .None }
+                if r.dt_at is .Some(at) && depth <= at { r.dt_at = .None }
                 if r.aside_at is .Some(at) && depth <= at { r.aside_at = .None }
+                if !r.inline_stack.is_empty() {
+                    let shrunk = false
+                    while !r.inline_stack.is_empty() {
+                        let (at, _) = r.inline_stack[r.inline_stack.len() - 1u64]
+                        if depth <= at {
+                            r.inline_stack.truncate(r.inline_stack.len() - 1u64)
+                            shrunk = true
+                        } else {
+                            break
+                        }
+                    }
+                    if shrunk { r.active_style = recompute_active_style(r.inline_stack.view_of()) }
+                }
             }
-            .Text => if collects_text(r) { push_decoded(mut r.text, t.content(buf)) }
-            .Cdata => if collects_text(r) { r.text.push_bytes(t.content(buf)) }
+            .Text => {
+                if r.svg_title_at.is_some() {
+                    push_decoded(mut r.svg_title_buf, t.content(buf))
+                } else if collects_text(r) {
+                    let s0 = r.text.len()
+                    push_decoded(mut r.text, t.content(buf))
+                    note_text_style(mut r, s0, r.text.len())
+                }
+            }
+            .Cdata => {
+                if r.svg_title_at.is_some() {
+                    r.svg_title_buf.push_bytes(t.content(buf))
+                } else if collects_text(r) {
+                    let s0 = r.text.len()
+                    r.text.push_bytes(t.content(buf))
+                    note_text_style(mut r, s0, r.text.len())
+                }
+            }
             .Comment | .Pi | .Declaration => {}
         }
     }
     end_text(mut r)
+    flush_deferred_images(mut r)
     if r.paragraphs.is_empty() && !r.heading.is_empty() { r.paragraphs.push(r.heading.clone()) }
     let count = r.paragraphs.len()
     let places = anchors.values_view_mut()
@@ -217,8 +370,119 @@ priv fn read_chapter(data: [u8], markup: Markup, key: std.crypto.SipKey) -> Chap
         if para.to_u64() >= count { para = if count == 0 { 0 } else { (count - 1).to_u32() } }
     }
     ChapterText {
-        title: if r.heading.is_empty() { r.doc_title } else { r.heading }, paragraphs: r.paragraphs,
-        anchors, headings: r.headings, kind: r.kind ?? .Section,
+        title: if r.heading.is_empty() { r.doc_title } else { r.heading.clone() }, heading: r.heading,
+        paragraphs: r.paragraphs, anchors, headings: r.headings, para_headings: r.para_headings,
+        para_styles: r.para_styles, para_blocks: finalize_blocks(r.raw_blocks.view_of()),
+        images: r.images, kind: r.kind ?? .Section,
+    }
+}
+
+priv fn svg_begin(mut r: ChapterReader, t: xml.Token, buf: [u8], outside: u64) {
+    r.svg_at = .Some(outside)
+    r.svg_start = t.start
+    let vb = attr_value(t, buf, "viewBox")
+    if vb.is_empty() { vb = attr_value(t, buf, "viewbox") }
+    let has_wh = !attr_value(t, buf, "width").is_empty() && !attr_value(t, buf, "height").is_empty()
+    r.svg_has_dims = !vb.is_empty() || has_wh
+    r.svg_title_at = .None
+    r.svg_title_buf.clear()
+    r.svg_title = ""
+    r.svg_alt = attr_value(t, buf, "aria-label")
+    r.svg_image_href = ""
+    r.svg_has_drawing = false
+    r.svg_has_text = false
+}
+
+priv fn svg_child_open(mut r: ChapterReader, name: str, t: xml.Token, buf: [u8], starts: bool, depth: u64) {
+    if name == "title" && starts && r.svg_title.is_empty() && r.svg_title_at.is_none() {
+        r.svg_title_at = .Some(depth - 1)
+        r.svg_title_buf.clear()
+        return
+    }
+    if name == "image" {
+        let href = attr_value(t, buf, "href")
+        if href.is_empty() {
+            if t.attr_qualified(buf, "xlink:href") is .Some(a) { href = decode_entities(a.raw_value(buf)).trim() }
+        }
+        if !href.is_empty() {
+            if r.svg_image_href.is_empty() { r.svg_image_href = href } else { r.svg_has_drawing = true }
+        }
+        return
+    }
+    if is_svg_shape_element(name) {
+        r.svg_has_drawing = true
+    } else if name == "text" || name == "tspan" {
+        r.svg_has_text = true
+    }
+}
+
+priv fn svg_close(mut r: ChapterReader, t: xml.Token, buf: [u8], depth: u64) {
+    if r.svg_title_at is .Some(tat) && depth <= tat {
+        let raw = std.mem.replace(mut r.svg_title_buf, std.bytes.Bytes.new())
+        r.svg_title = clean_text(raw.into_str_lossy())
+        r.svg_title_at = .None
+    }
+    if r.svg_at is .Some(sat) && depth <= sat {
+        r.svg_at = .None
+        r.svg_title_at = .None
+        let alt = if !r.svg_alt.is_empty() { r.svg_alt.clone() } else { r.svg_title.clone() }
+        if !r.svg_image_href.is_empty() && !r.svg_has_drawing && !r.svg_has_text {
+            emit_or_defer_image(mut r, .Href { href: r.svg_image_href.clone() }, alt)
+        } else if r.svg_has_drawing || (r.svg_has_text && r.svg_has_dims) {
+            if t.end > r.svg_start && t.end <= buf.len() {
+                emit_or_defer_image(mut r, .InlineSvg { bytes: ensure_svg_xmlns(buf[r.svg_start..t.end]) }, alt)
+            }
+        }
+    }
+}
+
+priv fn is_svg_shape_element(name: str) -> bool {
+    match name {
+        "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "use" => true
+        _ => false
+    }
+}
+
+/// Ensures an extracted inline `<svg>` snippet carries `xmlns` (and `xmlns:xlink` when used)
+/// so standalone SVG rasterizers render it cleanly outside its XHTML host document.
+priv fn ensure_svg_xmlns(raw: [u8]) -> Vec<u8> {
+    let gt = std.bytes.find_byte(raw, 0u64, raw.len(), '>')
+    if gt >= raw.len() { return raw.to_vec() }
+    let open_str = std.text.lower(std.text.from_utf8_lossy(raw[..gt]))
+    let need_svg = !open_str.contains("xmlns=")
+    let need_xlink = !open_str.contains("xmlns:xlink=") && std.text.from_utf8_lossy(raw).contains("xlink:")
+    if !need_svg && !need_xlink { return raw.to_vec() }
+    let insert_at = if gt > 0u64 && raw[gt - 1u64] == '/' { gt - 1u64 } else { gt }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 80u64)
+    out.push_bytes(raw[..insert_at])
+    if need_svg { out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"") }
+    if need_xlink { out.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"") }
+    out.push_bytes(raw[insert_at..])
+    out.into_vec()
+}
+
+priv fn has_visible_text(buf: std.bytes.Bytes) -> bool {
+    !clean_text(std.text.from_utf8_lossy(buf.view_of())).is_empty()
+}
+
+priv fn emit_or_defer_image(mut r: ChapterReader, move source: RawImageSource, alt: str) {
+    if r.heading_at.is_some() || has_visible_text(r.text) {
+        r.deferred_images.push(RawImage { para: 0u32, source, alt: alt.clone() })
+        return
+    }
+    r.text.clear()
+    let para = r.paragraphs.len().to_u32()
+    r.paragraphs.push("")
+    r.images.push(RawImage { para, source, alt: alt.clone() })
+}
+
+priv fn flush_deferred_images(mut r: ChapterReader) {
+    if r.deferred_images.is_empty() { return }
+    let pending = std.mem.replace(mut r.deferred_images, [])
+    for img in pending {
+        let para = r.paragraphs.len().to_u32()
+        r.paragraphs.push("")
+        r.images.push(RawImage { para, source: img.source.clone(), alt: img.alt.clone() })
     }
 }
 
@@ -228,7 +492,7 @@ priv fn note_anchor(mut anchors: std.SecureMap<str, u32>, id: str, para: u64) {
 }
 
 priv fn collects_text(r: ChapterReader) -> bool {
-    r.skip_at.is_none() && (r.head_at.is_none() || r.title_at.is_some())
+    r.skip_at.is_none() && r.svg_at.is_none() && (r.head_at.is_none() || r.title_at.is_some())
 }
 
 /// `outside` is the depth around the element, or `.None` when it has no content.
@@ -293,18 +557,28 @@ priv fn chapter_break(mut r: ChapterReader, name: str) {
 
 priv fn end_heading(mut r: ChapterReader) {
     r.heading_at = .None
-    let text = take_text(mut r)
-    if text.is_empty() { return }
-    // Only promote a heading before the first readable paragraph: a later heading
-    // could spoil unread text if lifted into `chapter.title`.
-    if r.heading_level <= 3 && r.heading.is_empty() && r.paragraphs.is_empty() {
-        r.heading = text.clone()
+    let (text, spans) = take_text_and_spans(mut r)
+    if text.is_empty() {
+        flush_deferred_images(mut r)
         return
     }
-    if r.heading_level <= 3 && r.aside_at.is_none() {
-        r.headings.push(XhtmlHeading { level: r.heading_level, para: r.paragraphs.len().to_u32(), text: text.clone() })
+    // Only promote a heading before the first readable paragraph: a later heading
+    // could spoil unread text if lifted into `chapter.title`.
+    if r.heading_level <= 3 && r.heading.is_empty() && !r.has_text_para && r.callout_at.is_none() {
+        r.heading = text.clone()
+        flush_deferred_images(mut r)
+        return
     }
+    let para = r.paragraphs.len().to_u32()
+    if r.heading_level <= 3 && r.aside_at.is_none() && r.callout_at.is_none() {
+        r.headings.push(XhtmlHeading { level: r.heading_level, para, text: text.clone() })
+    }
+    r.para_headings.push(ChapterHeading { para, level: r.heading_level })
+    record_active_block(mut r, para)
+    push_para_spans(mut r.para_styles, para, spans.view_of())
     r.paragraphs.push(text)
+    r.has_text_para = true
+    flush_deferred_images(mut r)
 }
 
 priv fn end_text(mut r: ChapterReader) {
@@ -312,18 +586,137 @@ priv fn end_text(mut r: ChapterReader) {
         end_heading(mut r)
         return
     }
-    let text = take_text(mut r)
-    if !text.is_empty() { r.paragraphs.push(text) }
+    let (text, spans) = take_text_and_spans(mut r)
+    if !text.is_empty() {
+        let para = r.paragraphs.len().to_u32()
+        if r.subtitle_at.is_some() {
+            r.para_headings.push(ChapterHeading { para, level: 3u8 })
+        }
+        record_active_block(mut r, para)
+        push_para_spans(mut r.para_styles, para, spans.view_of())
+        r.paragraphs.push(text)
+        r.has_text_para = true
+    }
+    flush_deferred_images(mut r)
+}
+
+priv fn recompute_active_style(stack: [(u64, u8)]) -> u8 {
+    let bits: u8 = 0u8
+    for (_, b) in stack { bits = bits | b }
+    bits
+}
+
+priv fn note_text_style(mut r: ChapterReader, start: u64, end: u64) {
+    if r.active_style == 0u8 || end <= start || r.head_at.is_some() { return }
+    if !r.text_spans.is_empty() {
+        let last_ix = r.text_spans.len() - 1u64
+        let last = r.text_spans[last_ix]
+        if last.style == r.active_style && last.end == start {
+            r.text_spans[last_ix] = RawStyleSpan { start: last.start, end, style: last.style }
+            return
+        }
+    }
+    r.text_spans.push(RawStyleSpan { start, end, style: r.active_style })
+}
+
+priv fn record_active_block(mut r: ChapterReader, para: u32) {
+    if r.pre_at.is_some() {
+        r.raw_blocks.push(RawBlockEntry { para, kind: .CodeBlock, group_id: r.pre_group })
+    } else if r.callout_at.is_some() {
+        r.raw_blocks.push(RawBlockEntry { para, kind: .Callout, group_id: r.callout_group })
+    } else if r.quote_at.is_some() {
+        r.raw_blocks.push(RawBlockEntry { para, kind: .Quote, group_id: r.quote_group })
+    } else if r.dt_at.is_some() {
+        r.raw_blocks.push(RawBlockEntry { para, kind: .DefTerm, group_id: 0u32 })
+    }
+}
+
+priv fn push_para_spans(mut out: Vec<TextStyleSpan>, para: u32, spans: [(u64, u64, u8)]) {
+    for (start, end, style) in spans {
+        out.push(TextStyleSpan { para, start, end, style })
+    }
+}
+
+priv fn finalize_blocks(raw: [RawBlockEntry]) -> Vec<ChapterBlock> {
+    let out = Vec.with_capacity<ChapterBlock>(raw.len())
+    for i in 0..raw.len() {
+        let cur = raw[i]
+        let starts = i == 0u64 || cur.group_id == 0u32 || raw[i - 1u64].group_id != cur.group_id || raw[i - 1u64].para + 1u32 != cur.para
+        let ends = i + 1u64 == raw.len() || cur.group_id == 0u32 || raw[i + 1u64].group_id != cur.group_id || raw[i + 1u64].para != cur.para + 1u32
+        out.push(ChapterBlock { para: cur.para, kind: cur.kind, starts_group: starts, ends_group: ends })
+    }
+    out
+}
+
+priv fn inline_style_bits(name: str, t: xml.Token, buf: [u8]) -> u8 {
+    let bits: u8 = match name {
+        "em" | "i" | "cite" | "var" | "dfn" => STYLE_ITALIC
+        "strong" | "b" => STYLE_BOLD
+        "code" | "tt" | "kbd" | "samp" => STYLE_CODE
+        _ => 0u8
+    }
+    for word in attr_value(t, buf, "class").split_whitespace() {
+        match std.text.lower(word) {
+            "italic" | "italics" | "em" | "emphasis" | "replaceable" => bits = bits | STYLE_ITALIC
+            "bold" | "strong" | "userinput" => bits = bits | STYLE_BOLD
+            "code" | "literal" | "mono" | "monospace" | "constant" | "constant-width" | "tt" => bits = bits | STYLE_CODE
+            _ => {}
+        }
+    }
+    bits
+}
+
+priv fn is_callout_element(name: str, t: xml.Token, buf: [u8]) -> bool {
+    if name == "aside" { return true }
+    if name != "div" && name != "section" { return false }
+    match std.text.lower(attr_value(t, buf, "data-type")) {
+        "tip" | "note" | "warning" | "caution" | "important" | "sidebar" | "admonition" => return true
+        _ => {}
+    }
+    for word in epub_type(t, buf).split_whitespace() {
+        match std.text.lower(word) {
+            "tip" | "note" | "warning" | "caution" | "important" | "sidebar" | "notice" | "footnote" => return true
+            _ => {}
+        }
+    }
+    for word in attr_value(t, buf, "class").split_whitespace() {
+        match std.text.lower(word) {
+            "tip" | "note" | "warning" | "caution" | "important" | "sidebar" | "callout" | "admonition" => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn is_subtitle_element(t: xml.Token, buf: [u8]) -> bool {
+    for word in epub_type(t, buf).split_whitespace() {
+        let low = std.text.lower(word)
+        if low == "subtitle" || low == "bridgehead" { return true }
+    }
+    for word in attr_value(t, buf, "class").split_whitespace() {
+        match std.text.lower(word) {
+            "subtitle" | "sub-title" | "subhead" | "subheading" | "chapter-subtitle" | "section-title" | "bridgehead" => return true
+            _ => {}
+        }
+    }
+    false
 }
 
 priv fn take_text(mut r: ChapterReader) -> str {
+    r.text_spans.clear()
     let raw = std.mem.replace(mut r.text, std.bytes.Bytes.new())
     clean_text(raw.into_str_lossy())
 }
 
+priv fn take_text_and_spans(mut r: ChapterReader) -> (str, Vec<(u64, u64, u8)>) {
+    let raw = std.mem.replace(mut r.text, std.bytes.Bytes.new())
+    let spans = std.mem.replace(mut r.text_spans, [])
+    clean_text_with_spans(raw.into_str_lossy(), spans.view_of())
+}
+
 priv fn is_skipped_element(name: str) -> bool {
     match name {
-        "script" | "style" | "svg" | "noscript" | "template" => true
+        "script" | "style" | "noscript" | "template" => true
         _ => false
     }
 }

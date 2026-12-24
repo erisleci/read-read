@@ -1,0 +1,228 @@
+namespace core
+
+/// Maximum size in bytes of one embedded image extracted from an EPUB (16 MiB).
+pub const MAX_IMAGE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Maximum total bytes of embedded images kept for one loaded book (48 MiB).
+pub const MAX_TOTAL_IMAGE_BYTES: u64 = 48u64 * 1024u64 * 1024u64
+
+/// Maximum number of distinct embedded images kept for one loaded book.
+pub const MAX_BOOK_IMAGES: u64 = 512u64
+
+/// Sniffs a standard image MIME type from raw file bytes, falling back to `fallback`
+/// or the file path extension when the magic bytes are unrecognized.
+pub fn sniff_image_media_type(bytes: [u8], fallback: str, path: str) -> str {
+    if bytes.len() >= 8u64 && bytes.starts_with(b"\x89PNG\r\n\x1A\n") { return "image/png" }
+    if bytes.len() >= 3u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8 { return "image/jpeg" }
+    if bytes.len() >= 6u64 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) { return "image/gif" }
+    if bytes.len() >= 12u64 && bytes.starts_with(b"RIFF") && bytes[8..12] == b"WEBP" { return "image/webp" }
+    if bytes.len() >= 2u64 && bytes[0] == 'B' && bytes[1] == 'M' { return "image/bmp" }
+    if bytes.len() >= 4u64 && (bytes.starts_with(b"II\x2A\x00") || bytes.starts_with(b"MM\x00\x2A")) { return "image/tiff" }
+    if looks_like_svg(bytes) { return "image/svg+xml" }
+    let clean = normalize_media_type(fallback)
+    if clean.starts_with("image/") { return clean }
+    media_type_from_path(path)
+}
+
+/// Pure header-only dimension parser for PNG, JPEG, GIF, WebP, BMP and SVG.
+/// Returns `(0, 0)` when dimensions cannot be determined from headers alone.
+pub fn sniff_image_dimensions(bytes: [u8], media_type: str) -> (u32, u32) {
+    if bytes.len() >= 24u64 && bytes.starts_with(b"\x89PNG\r\n\x1A\n") {
+        return png_dimensions(bytes)
+    }
+    if bytes.len() >= 10u64 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return (std.bytes.load_u16_le(bytes, 6u64).to_u32(), std.bytes.load_u16_le(bytes, 8u64).to_u32())
+    }
+    if bytes.len() >= 4u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 {
+        return jpeg_dimensions(bytes)
+    }
+    if bytes.len() >= 30u64 && bytes.starts_with(b"RIFF") && bytes[8..12] == b"WEBP" {
+        return webp_dimensions(bytes)
+    }
+    if bytes.len() >= 26u64 && bytes[0] == 'B' && bytes[1] == 'M' {
+        return bmp_dimensions(bytes)
+    }
+    if normalize_media_type(media_type) == "image/svg+xml" || looks_like_svg(bytes) {
+        return svg_dimensions(bytes)
+    }
+    (0u32, 0u32)
+}
+
+priv fn normalize_media_type(mt: str) -> str {
+    let semi = mt.find(";") ?? mt.len()
+    std.text.lower(mt[..semi].trim())
+}
+
+priv fn media_type_from_path(path: str) -> str {
+    let hash = path.find("#") ?? path.len()
+    let clean = std.text.lower(path[..hash])
+    if clean.ends_with(".png") { return "image/png" }
+    if clean.ends_with(".jpg") || clean.ends_with(".jpeg") { return "image/jpeg" }
+    if clean.ends_with(".gif") { return "image/gif" }
+    if clean.ends_with(".webp") { return "image/webp" }
+    if clean.ends_with(".svg") || clean.ends_with(".svgz") { return "image/svg+xml" }
+    if clean.ends_with(".bmp") { return "image/bmp" }
+    if clean.ends_with(".tif") || clean.ends_with(".tiff") { return "image/tiff" }
+    if clean.ends_with(".heic") || clean.ends_with(".heif") { return "image/heic" }
+    ""
+}
+
+priv fn looks_like_svg(bytes: [u8]) -> bool {
+    let trimmed = std.bytes.trim_ascii_start(without_bom(bytes))
+    if trimmed.is_empty() || trimmed[0] != '<' { return false }
+    let limit = std.num.min(trimmed.len(), 512u64)
+    let head = std.text.lower(std.text.from_utf8_lossy(trimmed[..limit]))
+    head.contains("<svg")
+}
+
+priv fn png_dimensions(bytes: [u8]) -> (u32, u32) {
+    if bytes.len() < 24u64 || bytes[12..16] != b"IHDR" { return (0u32, 0u32) }
+    (std.bytes.load_u32_be(bytes, 16u64), std.bytes.load_u32_be(bytes, 20u64))
+}
+
+priv fn bmp_dimensions(bytes: [u8]) -> (u32, u32) {
+    if bytes.len() < 26u64 { return (0u32, 0u32) }
+    let dib = std.bytes.load_u32_le(bytes, 14u64)
+    if dib < 40u32 { return (0u32, 0u32) }
+    let w_raw = std.bytes.load_u32_le(bytes, 18u64).to_i32()
+    let h_raw = std.bytes.load_u32_le(bytes, 22u64).to_i32()
+    if w_raw <= 0i32 || h_raw == 0i32 { return (0u32, 0u32) }
+    let h_abs: u32 = if h_raw < 0i32 { (0i64 - h_raw.to_i64()).to_u32() } else { h_raw.to_u32() }
+    (w_raw.to_u32(), h_abs)
+}
+
+priv fn jpeg_dimensions(bytes: [u8]) -> (u32, u32) {
+    let i: u64 = 2u64
+    let n = bytes.len()
+    while i + 1u64 < n {
+        if bytes[i] != 0xFFu8 {
+            i += 1u64
+            continue
+        }
+        while i < n && bytes[i] == 0xFFu8 { i += 1u64 }
+        if i >= n { break }
+        let marker = bytes[i]
+        i += 1u64
+        if marker == 0xD9u8 || marker == 0xDAu8 { break }
+        if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD8u8) { continue }
+        if i + 2u64 > n { break }
+        let seg_len = std.bytes.load_u16_be(bytes, i).to_u64()
+        if seg_len < 2u64 || i + seg_len > n { break }
+        if is_jpeg_sof(marker) && seg_len >= 7u64 {
+            let h = std.bytes.load_u16_be(bytes, i + 3u64).to_u32()
+            let w = std.bytes.load_u16_be(bytes, i + 5u64).to_u32()
+            return (w, h)
+        }
+        i += seg_len
+    }
+    (0u32, 0u32)
+}
+
+priv fn is_jpeg_sof(m: u8) -> bool {
+    (m >= 0xC0u8 && m <= 0xC3u8) || (m >= 0xC5u8 && m <= 0xC7u8) || (m >= 0xC9u8 && m <= 0xCBu8) || (m >= 0xCDu8 && m <= 0xCFu8)
+}
+
+priv fn webp_dimensions(bytes: [u8]) -> (u32, u32) {
+    if bytes.len() < 30u64 { return (0u32, 0u32) }
+    let chunk = bytes[12..16]
+    if chunk == b"VP8 " {
+        if bytes[23] != 0x9Du8 || bytes[24] != 0x01u8 || bytes[25] != 0x2Au8 { return (0u32, 0u32) }
+        let w = (std.bytes.load_u16_le(bytes, 26u64) & 0x3FFFu16).to_u32()
+        let h = (std.bytes.load_u16_le(bytes, 28u64) & 0x3FFFu16).to_u32()
+        return (w, h)
+    }
+    if chunk == b"VP8L" {
+        if bytes[20] != 0x2Fu8 { return (0u32, 0u32) }
+        let bits = std.bytes.load_u32_le(bytes, 21u64)
+        let w = (bits & 0x3FFFu32) + 1u32
+        let h = ((bits >> 14u32) & 0x3FFFu32) + 1u32
+        return (w, h)
+    }
+    if chunk == b"VP8X" {
+        let w = bytes[24].to_u32() | (bytes[25].to_u32() << 8u32) | (bytes[26].to_u32() << 16u32)
+        let h = bytes[27].to_u32() | (bytes[28].to_u32() << 8u32) | (bytes[29].to_u32() << 16u32)
+        return (w + 1u32, h + 1u32)
+    }
+    (0u32, 0u32)
+}
+
+priv fn svg_dimensions(bytes: [u8]) -> (u32, u32) {
+    let scan = xml.Scanner.new()
+    scan.push(without_bom(bytes))
+    scan.finish()
+    while (try scan.next()) is .Ok(.Token(t)) {
+        if !(t.kind is .StartTag | .EmptyTag) { continue }
+        let buf = scan.buffer()
+        if local_name(t, buf) != "svg" { continue }
+        let vb = attr_value(t, buf, "viewBox")
+        if vb.is_empty() { vb = attr_value(t, buf, "viewbox") }
+        let (vw, vh) = parse_svg_viewbox(vb)
+        let aw = parse_svg_length(attr_value(t, buf, "width"))
+        let ah = parse_svg_length(attr_value(t, buf, "height"))
+        if aw > 0u32 && ah > 0u32 { return (aw, ah) }
+        if vw > 0u32 && vh > 0u32 { return (vw, vh) }
+        return (0u32, 0u32)
+    }
+    (0u32, 0u32)
+}
+
+priv fn parse_svg_viewbox(vb: str) -> (u32, u32) {
+    if vb.is_empty() { return (0u32, 0u32) }
+    let normalized = vb.replace(",", " ")
+    let parts: Vec<str> = normalized.split_whitespace()
+    if parts.len() < 4u64 { return (0u32, 0u32) }
+    let w = parse_svg_positive_num(parts[2])
+    let h = parse_svg_positive_num(parts[3])
+    if w > 0.0 && h > 0.0 {
+        (std.num.max(std.f64.round(w).to_u32(), 1u32), std.num.max(std.f64.round(h).to_u32(), 1u32))
+    } else {
+        (0u32, 0u32)
+    }
+}
+
+priv fn parse_svg_length(raw: str) -> u32 {
+    let s = raw.trim()
+    if s.is_empty() || s.ends_with("%") { return 0u32 }
+    let v = parse_svg_positive_num(s)
+    if v <= 0.0 { return 0u32 }
+    let lower = std.text.lower(s)
+    let scale: f64 = if lower.ends_with("pt") {
+        4.0 / 3.0
+    } else if lower.ends_with("in") {
+        96.0
+    } else if lower.ends_with("cm") {
+        96.0 / 2.54
+    } else if lower.ends_with("mm") {
+        96.0 / 25.4
+    } else {
+        1.0
+    }
+    std.num.max(std.f64.round(v * scale).to_u32(), 1u32)
+}
+
+/// Parses a leading non-negative decimal number (with optional fractional part) from `s`.
+priv fn parse_svg_positive_num(s: str) -> f64 {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '+') { i += 1u64 }
+    if i >= n || s.byte(i) == '-' { return 0.0 }
+    let whole: f64 = 0.0
+    let digits: u64 = 0u64
+    while i < n && is_ascii_digit(s.byte(i)) {
+        whole = whole * 10.0 + (s.byte(i) - '0').to_f64()
+        digits += 1u64
+        i += 1u64
+    }
+    let frac: f64 = 0.0
+    let div: f64 = 1.0
+    if i < n && s.byte(i) == '.' {
+        i += 1u64
+        while i < n && is_ascii_digit(s.byte(i)) {
+            div *= 10.0
+            frac += (s.byte(i) - '0').to_f64() / div
+            digits += 1u64
+            i += 1u64
+        }
+    }
+    if digits == 0u64 { 0.0 } else { whole + frac }
+}

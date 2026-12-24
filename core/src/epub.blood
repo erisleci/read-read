@@ -49,24 +49,39 @@ pub fn load_epub_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadErr
     let docs = reading_order(archive, pkg, opf_path)?
     verify_obfuscated_fonts(archive, pkg, opf_path, docs.view_of(), obfuscated_uris.view_of())?
     let chapters: Vec<Chapter> = []
+    let book_images: Vec<BookImage> = []
+    let manifest_media = manifest_media_by_entry(archive, pkg, opf_path)
+    let image_by_entry: Vec<i64> = [-1i64 for _ in archive.entries()]
     let spine = SpineMap { docs: [], by_entry: [NO_DOC for _ in archive.entries()] }
     let extracted_bytes: u64 = 0u64
+    let extracted_image_bytes: u64 = 0u64
     for doc in docs {
         let data = read_entry(archive, doc.entry, opts)?
         let text = read_chapter(data, doc.markup, sip) catch { BadXml { .. } => fail not_well_formed(doc.path) }
+        let (paragraphs, chapter_images) = resolve_chapter_images(
+            archive, opts, doc.path, manifest_media.view_of(),
+            mut text, mut book_images, mut image_by_entry, mut extracted_image_bytes,
+        )
         spine.by_entry[doc.entry] = spine.docs.len().to_u32()
         spine.docs.push(SpineDoc {
-            chapter: chapters.len().to_u32(), has_text: !text.paragraphs.is_empty(), kind: text.kind,
+            chapter: chapters.len().to_u32(), has_text: !paragraphs.is_empty(), kind: text.kind,
             anchors: text.anchors, headings: text.headings,
         })
-        if text.paragraphs.is_empty() { continue }
-        for p in text.paragraphs {
+        if paragraphs.is_empty() { continue }
+        for p in paragraphs {
             extracted_bytes += p.len()
             if extracted_bytes > MAX_TEXT_BYTES { fail .FileTooLarge { limit_bytes: MAX_TEXT_BYTES } }
         }
         let number = chapters.len() + 1
         let title = if text.title.is_empty() { "Chapter $number" } else { text.title.clone() }
-        chapters.push(Chapter { title, paragraphs: text.paragraphs.clone() })
+        chapters.push(Chapter {
+            title
+            paragraphs
+            images: chapter_images
+            headings: text.para_headings
+            styles: text.para_styles
+            blocks: text.para_blocks
+        })
     }
     if chapters.is_empty() { fail .MalformedEpub { reason: "it has no readable text" } }
     // Documents without text after the last chapter count as part of it.
@@ -75,7 +90,124 @@ pub fn load_epub_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadErr
     }
     let toc = epub_toc(archive, opts, pkg, opf_path, spine, chapters, sip)
     let title = if pkg.title.is_empty() { title_or_untitled(fallback_title) } else { pkg.title.clone() }
-    Book { id: content_book_id(bytes), title, author: std.text.join(pkg.authors, ", "), chapters, toc }
+    Book { id: content_book_id(bytes), title, author: std.text.join(pkg.authors, ", "), chapters, toc, images: book_images }
+}
+
+priv fn manifest_media_by_entry(archive: zip.Archive, pkg: Package, opf_path: str) -> Vec<str> {
+    let base = directory_of(opf_path)
+    let media: Vec<str> = ["" for _ in archive.entries()]
+    pkg.items.for_each(|_id: str, item: ManifestItem| {
+        if item.media_type.is_empty() { return }
+        if (try locate(archive, base, item.href)) is .Ok((entry, _)) {
+            if media[entry].is_empty() { media[entry] = item.media_type.clone() }
+        }
+    })
+    media
+}
+
+priv fn is_external_href(href: str) -> bool {
+    let low = std.text.lower(href)
+    low.starts_with("http://") || low.starts_with("https://") || low.starts_with("data:") || low.starts_with("//")
+}
+
+/// Resolves raw chapter images against the EPUB archive, deduplicating shared image entries
+/// into `book_images`, dropping unresolved image slots, and remapping anchors and headings.
+priv fn resolve_chapter_images(
+    archive: zip.Archive,
+    opts: zip.Options,
+    doc_path: str,
+    manifest_media: [str],
+    mut text: ChapterText,
+    mut book_images: Vec<BookImage>,
+    mut image_by_entry: Vec<i64>,
+    mut extracted_image_bytes: u64,
+) -> (Vec<str>, Vec<ChapterImage>) {
+    if text.images.is_empty() {
+        return (text.paragraphs.clone(), [])
+    }
+    let base = directory_of(doc_path)
+    let resolved_by_para: Vec<Option<ChapterImage>> = [.None for _ in text.paragraphs]
+    for raw_img in text.images {
+        let p_ix = raw_img.para.to_u64()
+        if p_ix >= resolved_by_para.len() { continue }
+        match raw_img.source {
+            .Href { href } => {
+                if href.is_empty() || is_external_href(href) { continue }
+                let .Ok((entry, path)) = (try locate(archive, base, href)) else { continue }
+                let idx: u32 = if image_by_entry[entry] >= 0i64 {
+                    image_by_entry[entry].to_u32()
+                } else {
+                    if book_images.len() >= MAX_BOOK_IMAGES { continue }
+                    let .Ok(raw) = (try archive.bytes_at(entry, opts)) else { continue }
+                    if raw.is_empty() || raw.len() > MAX_IMAGE_BYTES || extracted_image_bytes + raw.len() > MAX_TOTAL_IMAGE_BYTES { continue }
+                    let media_type = sniff_image_media_type(raw.view_of(), manifest_media[entry], path)
+                    if !media_type.starts_with("image/") { continue }
+                    let (w, h) = sniff_image_dimensions(raw.view_of(), media_type)
+                    if w == 1u32 && h == 1u32 { continue }
+                    let next_ix = book_images.len().to_u32()
+                    extracted_image_bytes += raw.len()
+                    image_by_entry[entry] = next_ix.to_i64()
+                    book_images.push(BookImage { key: path, media_type, bytes: raw, width: w, height: h })
+                    next_ix
+                }
+                resolved_by_para[p_ix] = .Some(ChapterImage { para: raw_img.para, image_index: idx, alt: raw_img.alt.clone() })
+            }
+            .InlineSvg { bytes } => {
+                if book_images.len() >= MAX_BOOK_IMAGES { continue }
+                if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES || extracted_image_bytes + bytes.len() > MAX_TOTAL_IMAGE_BYTES { continue }
+                let (w, h) = sniff_image_dimensions(bytes.view_of(), "image/svg+xml")
+                let next_ix = book_images.len().to_u32()
+                extracted_image_bytes += bytes.len()
+                book_images.push(BookImage {
+                    key: "$doc_path#svg-$next_ix",
+                    media_type: "image/svg+xml",
+                    bytes: bytes.clone(),
+                    width: w,
+                    height: h,
+                })
+                resolved_by_para[p_ix] = .Some(ChapterImage { para: raw_img.para, image_index: next_ix, alt: raw_img.alt.clone() })
+            }
+        }
+    }
+
+    let paragraphs: Vec<str> = []
+    let chapter_images: Vec<ChapterImage> = []
+    let remap: Vec<u32> = Vec.with_capacity(text.paragraphs.len())
+    for p in 0..text.paragraphs.len() {
+        remap.push(paragraphs.len().to_u32())
+        if !text.paragraphs[p].is_empty() {
+            paragraphs.push(text.paragraphs[p].clone())
+        } else if resolved_by_para[p] is .Some(img) {
+            chapter_images.push(ChapterImage { para: paragraphs.len().to_u32(), image_index: img.image_index, alt: img.alt.clone() })
+            paragraphs.push("")
+        }
+    }
+    if paragraphs.is_empty() && !text.heading.is_empty() {
+        paragraphs.push(text.heading.clone())
+    }
+    let count = paragraphs.len()
+    let places = text.anchors.values_view_mut()
+    for para in mut places {
+        para = remap_para(remap.view_of(), count, para)
+    }
+    for h in mut text.headings {
+        h.para = remap_para(remap.view_of(), count, h.para)
+    }
+    for h in mut text.para_headings {
+        h.para = remap_para(remap.view_of(), count, h.para)
+    }
+    for sp in mut text.para_styles {
+        sp.para = remap_para(remap.view_of(), count, sp.para)
+    }
+    for blk in mut text.para_blocks {
+        blk.para = remap_para(remap.view_of(), count, blk.para)
+    }
+    (paragraphs, chapter_images)
+}
+
+priv fn remap_para(remap: [u32], count: u64, old: u32) -> u32 {
+    let mapped = if old.to_u64() < remap.len() { remap[old.to_u64()].to_u64() } else { count }
+    if count == 0u64 { 0u32 } else if mapped >= count { (count - 1u64).to_u32() } else { mapped.to_u32() }
 }
 
 priv fn malformed(reason: str) -> LoadError { LoadError.MalformedEpub { reason: reason.clone() } }

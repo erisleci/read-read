@@ -62,16 +62,20 @@ priv fn horizon_elsewhere(s: State, turn: PageTurn) -> bool {
 pub fn companion_panel(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, width: f32, um: UiMetrics, look: Look) {
     let sheet = l.companion is .Sheet
     let inner = width - 32.0
+    let head_left: f32 = if s.macos_chrome && sheet { MACOS_TRAFFIC_LIGHT_INSET } else { 16.0 }
     v.col("companion", ui.Box { w: fixed(width), h: .Fill, style: look.panel }) { mut v =>
-        panel_head(mut v, "✦ Companion", "Close companion", look, .SetCompanion { open: false, solo: l.solo })
+        panel_head(mut v, "✦ Companion", "Close companion", head_left, look, .SetCompanion { open: false, solo: l.solo })
         horizon_card(s, mut v, turn, sheet, inner, um, look)
         v.col(s.book.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.scroll("chat_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.col("log", ui.Box { w: .Fill, gap: 18.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
                     let shown: u64 = 0u64
                     for x in s.history { if !exchange_hidden(s, x) { shown += 1u64 } }
-                    if shown == 0u64 { empty_chat(s, mut v, turn, inner, um, look) }
+                    let live = false
+                    if s.live is .Some(reply) { live = !exchange_hidden(s, reply.exchange) }
+                    if shown == 0u64 && !live { empty_chat(s, mut v, turn, inner, um, look) }
                     // Newest first, so a reply is visible without scrolling.
+                    if live && s.live is .Some(reply) { live_reply(mut v, reply, inner, um, look) }
                     let i = s.history.len()
                     while i > 0u64 {
                         i -= 1u64
@@ -122,22 +126,67 @@ priv fn empty_chat(s: State, mut v: ui.View<Msg>, turn: PageTurn, inner: f32, um
 
 priv fn exchange(mut v: ui.View<Msg>, ix: u64, x: Exchange, inner: f32, um: UiMetrics, look: Look) {
     v.col_ix(ix, ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-        let bubble_max = inner * 0.86 - 24.0
-        let asked = core.wrap_paragraph_spans(x.question, bubble_max, |c: u32| -> f32 { um.prose.char_width(c) })
-        let widest: f32 = 0.0
-        for a in asked {
-            let line: view str = x.question[a.start_byte..a.end_byte]
-            widest = std.num.max(widest, um.prose.width(line))
-        }
-        v.row("asked", ui.Box { w: .Fill, justify: .End }) { mut v =>
-            v.col("bubble", ui.Box { w: fixed(widest + 26.0), pad: ui.Insets.xy(12.0, 8.0), style: look.bubble }) { mut v =>
-                text_lines(mut v, "text", x.question, bubble_max, 21.0, um.prose, look.prose)
-            }
-        }
-        text_lines(mut v, "answer", x.answer, inner, 21.0, um.prose, look.prose)
+        question_bubble(mut v, x.question, inner, um, look)
+        reply_text(mut v, "answer", x.answer, inner, um, look)
         if x.chapter != 0u32 || x.para != 0u32 || !x.selection.is_empty() {
             let place = place_label(core.ReadingPos { chapter: x.chapter, para: x.para })
             v.text_box("source", place, .Fill, fixed(16.0), look.meta)
+        }
+    }
+}
+
+priv fn question_bubble(mut v: ui.View<Msg>, question: str, inner: f32, um: UiMetrics, look: Look) {
+    let bubble_max = inner * 0.86 - 24.0
+    let asked = core.wrap_paragraph_spans(question, bubble_max, |c: u32| -> f32 { um.prose.char_width(c) })
+    let widest: f32 = 0.0
+    for a in asked {
+        let line: view str = question[a.start_byte..a.end_byte]
+        widest = std.num.max(widest, um.prose.width(line))
+    }
+    v.row("asked", ui.Box { w: .Fill, justify: .End }) { mut v =>
+        v.col("bubble", ui.Box { w: fixed(widest + 26.0), pad: ui.Insets.xy(12.0, 8.0), style: look.bubble }) { mut v =>
+            text_lines(mut v, "text", question, bubble_max, 21.0, um.prose, look.prose)
+        }
+    }
+}
+
+/// A reply, whose own line breaks separate paragraphs.
+priv fn reply_text(mut v: ui.View<Msg>, key: str, text: str, inner: f32, um: UiMetrics, look: Look) {
+    v.col(key, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        let ix: u64 = 0u64
+        let start: u64 = 0u64
+        for at in 0u64..text.len() + 1u64 {
+            if at < text.len() && text.byte(at) != 10u8 { continue }
+            let line: view str = text[start..at]
+            if !line.trim().is_empty() {
+                v.col_ix(ix, ui.Box { w: .Fill }) { mut v => text_lines(mut v, "p", line, inner, 21.0, um.prose, look.prose) }
+                ix += 1u64
+            }
+            start = at + 1u64
+        }
+    }
+}
+
+/// The reply that is arriving, or the last one that stopped short.
+priv fn live_reply(mut v: ui.View<Msg>, r: LiveReply, inner: f32, um: UiMetrics, look: Look) {
+    v.col("live", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        question_bubble(mut v, r.exchange.question, inner, um, look)
+        let partial = !r.exchange.answer.trim().is_empty()
+        if partial { reply_text(mut v, "answer", r.exchange.answer, inner, um, look) }
+        let problem = match r.phase {
+            .Waiting | .Streaming => {
+                if !partial { v.text_box("waiting", "Waiting for a reply…", .Fill, fixed(18.0), look.meta) }
+                return
+            }
+            .Stopped => "Stopped."
+            .Failed { message } => message.clone()
+        }
+        let note = if partial { "$problem The part above is not saved." } else { problem }
+        text_lines(mut v, "problem", note, inner, 18.0, um.label, look.label)
+        v.row("actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            v.button_box("retry", "Try again", fixed(button_w(um, "Try again")), fixed(34.0), look.button, .RetryReply)
+            if r.phase is .Failed { .. } { v.button_box("setup", "Settings", fixed(button_w(um, "Settings")), fixed(34.0), look.button, .OpenSettings { tab: .Companion }) }
+            v.button_box("dismiss", "Dismiss", fixed(button_w(um, "Dismiss")), fixed(34.0), look.button, .DismissReply)
         }
     }
 }
@@ -161,11 +210,15 @@ priv fn composer(s: State, mut v: ui.View<Msg>, inner: f32, um: UiMetrics, look:
                 v.on_key(.Enter, ui.Mods {}, .Send)
                 field_hint(mut v, s.input, "Ask about the book", look)
             }
-            if s.input.trim().is_empty() {
+            if s.awaited_reply() != 0u64 {
+                v.button_box("stop", "Stop", fixed(60.0), fixed(40.0), look.button, .StopReply)
+            } else if s.input.trim().is_empty() {
                 off_button(mut v, "send", "Send", 60.0, 40.0, look)
             } else {
                 v.button_box("send", "Send", fixed(60.0), fixed(40.0), look.primary, .Send)
             }
         }
+        // Outside the scroll area nothing clips the slack `text_lines` draws with.
+        text_lines(mut v, "receiver", assistant_note(s), inner - 20.0, 16.0, um.meta, look.meta)
     }
 }

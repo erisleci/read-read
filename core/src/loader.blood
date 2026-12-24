@@ -189,3 +189,67 @@ priv fn is_space_char(c: std.text.Char) -> bool {
     if c < 0x80 { return c == 0x20 || (c >= 9 && c <= 13) }
     std.text.is_whitespace(c)
 }
+
+@derive(Copy)
+priv struct RawStyleSpan {
+    start: u64
+    end: u64
+    style: u8
+}
+
+/// Like `clean_text`, while remapping raw inline style spans onto exact byte offsets
+/// in the cleaned output string and merging adjacent spans with identical style bits.
+priv fn clean_text_with_spans(s: str, raw_spans: [RawStyleSpan]) -> (str, Vec<(u64, u64, u8)>) {
+    if raw_spans.is_empty() {
+        return (clean_text(s), [])
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let raw_to_out: Vec<u64> = [0u64 for _ in 0u64..(s.len() + 1u64)]
+    let gap: u32 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        let n = d.len
+        if c == 0xAD || c == 0xFEFF {
+            let cur = out.len()
+            for k in i..(i + n) { raw_to_out[k] = cur }
+            i += n
+            continue
+        }
+        if is_space_char(c) {
+            let cur = out.len()
+            for k in i..(i + n) { raw_to_out[k] = cur }
+            let keep = gap == 0 && (c == 0xA0 || c == 0x202F || c == 0x2007)
+            gap = if keep { c } else { 0x20 }
+        } else {
+            if gap != 0 && !out.is_empty() { let _ = out.push_scalar(gap) }
+            gap = 0
+            let cur = out.len()
+            for k in i..(i + n) { raw_to_out[k] = cur }
+            out.push_str_range(s, i, n)
+        }
+        i += n
+    }
+    raw_to_out[s.len()] = out.len()
+    let cleaned = out.into_str_lossy()
+    let mapped: Vec<(u64, u64, u8)> = []
+    for sp in raw_spans {
+        if sp.style == 0u8 || sp.start >= sp.end { continue }
+        let rs = std.num.min(sp.start, s.len())
+        let re = std.num.min(sp.end, s.len())
+        let os = raw_to_out[rs]
+        let oe = raw_to_out[re]
+        if oe <= os { continue }
+        if !mapped.is_empty() {
+            let last_ix = mapped.len() - 1u64
+            let (ls, le, lst) = mapped[last_ix]
+            if lst == sp.style && os <= le {
+                mapped[last_ix] = (ls, std.num.max(le, oe), lst)
+                continue
+            }
+        }
+        mapped.push((os, oe, sp.style))
+    }
+    (cleaned, mapped)
+}

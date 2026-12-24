@@ -1,0 +1,425 @@
+namespace app_ui
+
+/// A section of the settings screen.
+@derive(Copy, Eq)
+pub enum SettingsTab {
+    Appearance
+    Companion
+    General
+}
+
+pub const SETTINGS_TABS: [SettingsTab; 3] = [.Appearance, .Companion, .General]
+
+pub fn SettingsTab.label(t: SettingsTab) -> str {
+    match t {
+        .Appearance => "Appearance"
+        .Companion => "AI companion"
+        .General => "General"
+    }
+}
+
+/// Who answers questions, as chosen in settings.
+@derive(Copy, Eq)
+pub enum AiProvider {
+    Off
+    OpenAi
+    Gemini
+}
+
+pub const AI_PROVIDERS: [AiProvider; 3] = [.Off, .OpenAi, .Gemini]
+
+/// The name a host stores the choice and its key under.
+pub fn AiProvider.as_str(p: AiProvider) -> str {
+    match p {
+        .Off => "off"
+        .OpenAi => "openai"
+        .Gemini => "gemini"
+    }
+}
+
+pub fn AiProvider.from_str(name: str) -> Option<AiProvider> {
+    for p in AI_PROVIDERS { if p.as_str() == name { return .Some(p) } }
+    .None
+}
+
+pub fn AiProvider.label(p: AiProvider) -> str {
+    match p {
+        .Off => "Off"
+        .OpenAi => "OpenAI"
+        .Gemini => "Google Gemini"
+    }
+}
+
+/// What is kept for one provider. The key itself is with the host and never here.
+@derive(Eq)
+pub struct ProviderSettings {
+    /// Empty for the provider's default.
+    model: str = ""
+    /// Empty for the provider's own server.
+    base_url: str = ""
+    key_saved: bool = false
+}
+
+@derive(Eq)
+pub struct AiSettings {
+    provider: AiProvider = .Off
+    openai: ProviderSettings = ProviderSettings {}
+    gemini: ProviderSettings = ProviderSettings {}
+}
+
+/// The settings of the chosen provider, or empty ones when it is off.
+pub fn AiSettings.chosen(a: AiSettings) -> ProviderSettings {
+    match a.provider {
+        .Off => ProviderSettings {}
+        .OpenAi => a.openai.clone()
+        .Gemini => a.gemini.clone()
+    }
+}
+
+priv fn AiSettings.set_chosen(mut a: AiSettings, move p: ProviderSettings) {
+    match a.provider {
+        .Off => ()
+        .OpenAi => a.openai = p
+        .Gemini => a.gemini = p
+    }
+}
+
+/// A key the host has to store, or to delete when `key` is empty.
+@derive(Eq)
+pub struct KeyChange {
+    provider: AiProvider
+    key: str
+}
+
+/// Most characters a key may have. Real ones are far shorter.
+pub const MAX_KEY_CHARS: u64 = 512u64
+
+/// One edit of the key field. Positions count characters.
+@derive(Eq)
+pub struct SecretEdit {
+    op: SecretOp
+    anchor: u64
+    caret: u64
+    text: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum SecretOp {
+    Select
+    Insert
+    Backspace
+    Delete
+    Cut
+}
+
+/// A key being typed. Only `shown`, which is all dots, is ever drawn, announced or copied.
+pub struct SecretField {
+    text: str = ""
+    shown: ui.TextField = ui.TextField {}
+}
+
+priv const DOT: str = "•"
+priv const DOT_BYTES: u64 = 3u64
+
+/// The edit a change to the dots stands for, or `.None` for one with no meaning here, such as undo.
+priv fn secret_edit(change: ui.FieldChange) -> SecretEdit {
+    let op: SecretOp = match change.operation {
+        .Select | .Undo | .Redo => .Select
+        .Type | .Commit | .Paste => .Insert
+        .Backspace => .Backspace
+        .ForwardDelete => .Delete
+        .Cut => .Cut
+    }
+    SecretEdit { op, anchor: change.selection.anchor / DOT_BYTES, caret: change.selection.caret / DOT_BYTES, text: change.text.clone() }
+}
+
+/// Applies `e`. Spaces and anything else no key holds are left out, so a careless paste still works.
+pub fn SecretField.apply(mut f: SecretField, e: SecretEdit) {
+    let n = f.text.len()
+    let (anchor, caret) = (std.num.min(e.anchor, n), std.num.min(e.caret, n))
+    if e.op is .Select {
+        f.shown.select(anchor * DOT_BYTES, caret * DOT_BYTES)
+        return
+    }
+    let (from, to) = (std.num.min(anchor, caret), std.num.max(anchor, caret))
+    if from == to && e.op is .Backspace && from > 0u64 { from -= 1u64 }
+    if from == to && e.op is .Delete && to < n { to += 1u64 }
+    let added = ""
+    if e.op is .Insert {
+        for c in e.text.chars() {
+            if c > 32u32 && c < 127u32 && n - (to - from) + added.len() < MAX_KEY_CHARS { added.push_char(c) }
+        }
+    }
+    let (head, tail) = (f.text[0u64..from].clone(), f.text[to..].clone())
+    f.text = "$head$added$tail"
+    let dots = ""
+    for _ in 0u64..f.text.len() { dots.push(DOT) }
+    f.shown.set(dots)
+    let at = (from + added.len()) * DOT_BYTES
+    f.shown.select(at, at)
+}
+
+/// Whether `text` starts like a provider key. The model and address are stored in the open, so
+/// a key pasted there by mistake is turned away.
+priv fn looks_like_key(text: str) -> bool {
+    let t = text.trim()
+    t.starts_with("sk-") || t.starts_with("AIza")
+}
+
+/// Records a change to the companion settings, for the host to apply and store.
+priv fn touch_ai(mut s: State) {
+    s.ai_dirty = true
+    s.touch()
+}
+
+priv fn open_settings(mut s: State, tab: SettingsTab, mut cmds: ui.Cmds<Msg>) {
+    s.settings_open = false
+    s.catch_up = .None
+    show_tab(mut s, tab)
+    cmds.focus(settings_screen_id("close"))
+}
+
+/// Shows a section, dropping a key that was typed but not saved.
+priv fn show_tab(mut s: State, tab: SettingsTab) {
+    s.settings_tab = .Some(tab)
+    s.key_field = SecretField {}
+    s.key_note = ""
+}
+
+priv fn close_settings_screen(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.settings_tab = .None
+    s.key_field = SecretField {}
+    s.key_note = ""
+    if s.screen is .Reader { cmds.focus(page_id()) }
+}
+
+priv fn choose_provider(mut s: State, provider: AiProvider) {
+    if s.ai_from_env || provider == s.ai.provider { return }
+    // The reader has just said that the old provider should get no more.
+    if s.awaited_reply() != 0u64 { set_phase(mut s, .Stopped) }
+    s.ai.provider = provider
+    s.key_field = SecretField {}
+    s.key_note = ""
+    touch_ai(mut s)
+}
+
+priv fn set_provider_text(mut s: State, move value: str, address: bool) {
+    if s.ai_from_env { return }
+    if looks_like_key(value) {
+        s.key_note = "That looks like an API key. Paste it into the key field instead."
+        return
+    }
+    let p = s.ai.chosen()
+    if address { p.base_url = value } else { p.model = value }
+    s.ai.set_chosen(move p)
+    s.key_note = ""
+    touch_ai(mut s)
+}
+
+/// Asks the host to store the typed key. The field is emptied at once.
+priv fn save_key(mut s: State) {
+    if s.ai_from_env || s.ai.provider is .Off || s.key_field.text.is_empty() { return }
+    s.pending_key = .Some(KeyChange { provider: s.ai.provider, key: s.key_field.text.clone() })
+    s.key_field = SecretField {}
+    s.key_note = ""
+}
+
+priv fn remove_key(mut s: State) {
+    if s.ai_from_env || s.ai.provider is .Off { return }
+    if s.awaited_reply() != 0u64 { set_phase(mut s, .Stopped) }
+    s.pending_key = .Some(KeyChange { provider: s.ai.provider, key: "" })
+    s.key_note = ""
+}
+
+/// Hands the host the key change that is waiting, once.
+pub fn State.take_key_change(mut s: State) -> Option<KeyChange> {
+    let change = s.pending_key.clone()
+    s.pending_key = .None
+    change
+}
+
+/// Records whether `provider` has a stored key now, with something to tell the reader.
+pub fn State.set_key_saved(mut s: State, provider: AiProvider, saved: bool, note: str) {
+    match provider {
+        .Off => return
+        .OpenAi => s.ai.openai.key_saved = saved
+        .Gemini => s.ai.gemini.key_saved = saved
+    }
+    s.key_note = note.clone()
+    touch_ai(mut s)
+}
+
+// ---- Drawing ------------------------------------------------------------------------------------
+
+/// `close`, or `appearance`, `companion` or `general` for the sections.
+pub fn settings_screen_id(name: str) -> ui.Id {
+    let card = ui.key("root").child("settings_screen").child("center").child("middle").child("card")
+    if name == "close" { card.child("head").child("close").child("hit") } else { card.child("main").child("tabs").child(name).child("hit") }
+}
+
+/// Something inside the section on screen, by the keys that lead to it.
+pub fn settings_body_id() -> ui.Id {
+    ui.key("root").child("settings_screen").child("center").child("middle").child("card").child("main").child("body").child("rows")
+}
+
+priv fn tab_key(t: SettingsTab) -> str {
+    match t {
+        .Appearance => "appearance"
+        .Companion => "companion"
+        .General => "general"
+    }
+}
+
+/// The settings screen, over whatever else is on screen.
+priv fn settings_screen(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32, um: UiMetrics, look: Look) {
+    let .Some(tab) = s.settings_tab else { return }
+    let narrow = vw < 640.0
+    let top: f32 = if s.macos_chrome { 40.0 } else { 16.0 }
+    let w = std.num.min(vw - 24.0, 820.0)
+    let h = std.num.min(vh - top * 2.0, 580.0)
+    let rail_w: f32 = 184.0
+    let inner = std.num.min(if narrow { w - 32.0 } else { w - rail_w - 48.0 }, 560.0)
+    v.stack("settings_screen", ui.Box { w: .Fill, h: .Fill, style: look.scrim }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseSettingsScreen)
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: look.clear })
+        v.on_click(.CloseSettingsScreen)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            v.row("middle", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                v.col("card", ui.Box { w: fixed(w), h: fixed(h), style: look.floating }) { mut v =>
+                    v.describe_dialog()
+                    v.row("head", ui.Box { w: .Fill, h: fixed(48.0), align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                        v.text_box("title", "Settings", .Fill, fixed(20.0), look.heading)
+                        icon_button(mut v, "close", "Close settings", "×", 36.0, 36.0, look.glyph, look, .CloseSettingsScreen)
+                    }
+                    rule(mut v, "head_rule", look)
+                    if narrow {
+                        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            v.row("tabs", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(16.0, 10.0) }) { mut v => tab_buttons(mut v, tab, (w - 44.0) / 3.0, look) }
+                            tab_body(s, mut v, tab, inner, um, look)
+                        }
+                    } else {
+                        v.row("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            v.col("tabs", ui.Box { w: fixed(rail_w), h: .Fill, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v => tab_buttons(mut v, tab, rail_w - 20.0, look) }
+                            v.rect("rail_rule", ui.Box { w: fixed(1.0), h: .Fill, style: look.rule })
+                            tab_body(s, mut v, tab, inner, um, look)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn tab_buttons(mut v: ui.View<Msg>, current: SettingsTab, w: f32, look: Look) {
+    for t in SETTINGS_TABS {
+        let on = t == current
+        v.stack(tab_key(t), ui.Box { w: fixed(w), h: fixed(36.0), style: if on { look.selected_row } else { look.clear } }) { mut v =>
+            v.button_box("hit", t.label(), .Fill, .Fill, look.hit, .OpenSettings { tab: t })
+            if on { v.describe(ui.SELECTED, "") }
+            v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(if w < 120.0 { 4.0 } else { 10.0 }, 0.0) }) { mut v =>
+                v.decorative()
+                v.text_box("label", t.label(), .Fill, fixed(18.0), if on { look.accent } else { look.label })
+            }
+        }
+    }
+}
+
+priv fn tab_body(s: State, mut v: ui.View<Msg>, tab: SettingsTab, inner: f32, um: UiMetrics, look: Look) {
+    v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("rows", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+            match tab {
+                .Appearance => appearance_rows(s, mut v, std.num.min(inner, 440.0), look)
+                .Companion => companion_rows(s, mut v, inner, um, look)
+                .General => general_rows(s, mut v, inner, um, look)
+            }
+        }
+    }
+}
+
+priv fn general_rows(s: State, mut v: ui.View<Msg>, inner: f32, um: UiMetrics, look: Look) {
+    let version = core.version()
+    v.text_box("version_title", "read-read $version", .Fill, fixed(18.0), look.label_strong)
+    if s.desktop_mode {
+        text_lines(mut v, "updates_note", "The app looks for a new version when it starts, and installs one only when you ask.", inner, 18.0, um.label, look.label)
+        library_update_button(s, mut v, um, look)
+        if s.update_status is .Available { version: next, .. } {
+            v.button_box("install", "Update to v$next", fixed(button_w(um, "Update to v$next")), fixed(34.0), look.primary, .RequestInstallUpdate)
+        }
+        if !s.status_notice.is_empty() { text_lines(mut v, "status", s.status_notice, inner, 16.0, um.meta, look.meta) }
+    }
+}
+
+/// What the companion does now, as one line under the choice of provider.
+priv fn companion_state_line(s: State) -> str {
+    match s.assistant {
+        .Unconfigured { problem } => if s.ai_from_env {
+            problem.clone()
+        } else if s.ai.provider is .Off {
+            "Nothing is sent while the companion is off."
+        } else if !s.ai.chosen().key_saved {
+            "Nothing is sent until you add an API key."
+        } else {
+            problem.clone()
+        }
+        .Offline | .Ready { .. } => assistant_note(s)
+    }
+}
+
+priv fn companion_rows(s: State, mut v: ui.View<Msg>, inner: f32, um: UiMetrics, look: Look) {
+    if s.assistant is .Offline {
+        text_lines(mut v, "offline", "The AI companion needs the desktop app. Replies here are canned, and nothing is sent.", inner, 18.0, um.label, look.label)
+        return
+    }
+    if s.ai_from_env {
+        text_lines(mut v, "env", "The companion is set up by environment variables, which replace the settings here. Start the app without READ_READ_AI_PROVIDER to use this screen.", inner, 18.0, um.label, look.label)
+        text_lines(mut v, "state", companion_state_line(s), inner, 16.0, um.meta, look.meta)
+        return
+    }
+    v.text_box("provider_title", "Provider", .Fill, fixed(18.0), look.label_strong)
+    text_lines(mut v, "provider_note", "Receives your questions, with recent text from before your spoiler horizon.", inner, 16.0, um.meta, look.meta)
+    v.row("provider", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        let third = std.num.min((inner - 16.0) / 3.0, 150.0)
+        for p in AI_PROVIDERS {
+            v.button_box(p.as_str(), p.label(), fixed(third), fixed(34.0), if p == s.ai.provider { look.button_on } else { look.button }, .ChooseProvider { provider: p })
+            if p == s.ai.provider { v.describe(ui.SELECTED, "") }
+        }
+    }
+    text_lines(mut v, "state", companion_state_line(s), inner, 16.0, um.meta, look.meta)
+    if s.ai.provider is .Off { return }
+    let chosen = s.ai.chosen()
+    let who = s.ai.provider.label()
+    v.spacer("key_gap", fixed(1.0), fixed(4.0))
+    v.text_box("key_title", "API key", .Fill, fixed(18.0), look.label_strong)
+    key_row(s, mut v, chosen.key_saved, inner, um, look)
+    if !s.key_note.is_empty() { text_lines(mut v, "key_note", s.key_note, inner, 16.0, um.strong, look.copper) }
+    v.spacer("model_gap", fixed(1.0), fixed(4.0))
+    v.text_box("model_title", "Model", .Fill, fixed(18.0), look.label_strong)
+    v.stack("model", ui.Box { w: fixed(inner), h: fixed(36.0) }) { mut v =>
+        // Native fields draw their name while they are empty.
+        v.field("value", "Model, or empty for the default", chosen.model, ui.FieldSpec { h: fixed(36.0), style: look.field }, |move value: str| -> Msg { .ModelChanged { value } })
+    }
+    v.spacer("server_gap", fixed(1.0), fixed(4.0))
+    v.text_box("server_title", "Server address", .Fill, fixed(18.0), look.label_strong)
+    text_lines(mut v, "server_note", "Leave this empty unless you run another server that speaks the $who protocol. It then receives the key and the text.", inner, 16.0, um.meta, look.meta)
+    v.stack("server", ui.Box { w: fixed(inner), h: fixed(36.0) }) { mut v =>
+        v.field("value", "Server address, or empty for $who", chosen.base_url, ui.FieldSpec { h: fixed(36.0), style: look.field }, |move value: str| -> Msg { .ServerChanged { value } })
+    }
+}
+
+priv fn key_row(s: State, mut v: ui.View<Msg>, saved: bool, inner: f32, um: UiMetrics, look: Look) {
+    let note = if saved { "A key is saved in your keychain. Type a new one to replace it." } else { "The key is saved in your keychain and shown as dots." }
+    text_lines(mut v, "key_hint", note, inner, 16.0, um.meta, look.meta)
+    v.row("key", ui.Box { w: fixed(inner), gap: 8.0, align: .Center }) { mut v =>
+        v.stack("entry", ui.Box { w: .Fill, h: fixed(36.0) }) { mut v =>
+            v.text_field("value", if saved { "API key, saved" } else { "API key" }, s.key_field.shown, ui.FieldSpec { h: fixed(36.0), style: look.field }, |move change: ui.FieldChange| -> Msg { .KeyEdited { edit: secret_edit(change) } })
+            v.on_key(.Enter, ui.Mods {}, .SaveKey)
+        }
+        if s.key_field.text.is_empty() {
+            off_button(mut v, "save", "Save", 64.0, 36.0, look)
+        } else {
+            v.button_box("save", "Save", fixed(64.0), fixed(36.0), look.primary, .SaveKey)
+        }
+        if saved { v.button_box("remove", "Remove", fixed(76.0), fixed(36.0), look.button, .RemoveKey) }
+    }
+}

@@ -77,12 +77,29 @@ priv fn rule(mut v: ui.View<Msg>, key: str, look: Look) {
     v.rect(key, ui.Box { w: .Fill, h: fixed(1.0), style: look.rule })
 }
 
-/// A title bar with a close button, shared by both side panels.
-priv fn panel_head(mut v: ui.View<Msg>, title: str, close_name: str, look: Look, move close: Msg) {
-    v.row("head", ui.Box { w: .Fill, h: fixed(HEADER_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+/// Triggers window titlebar double-click when empty header space is double-clicked.
+priv fn on_titlebar_double_click(mut v: ui.View<Msg>) {
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        match e.kind {
+            .Down { button: .Left, clicks } => if clicks == 2u32 { .Send(.TitlebarDoubleClick) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+/// A title bar with a close button, shared by side panels.
+priv fn panel_head(mut v: ui.View<Msg>, title: str, close_name: str, left_pad: f32, look: Look, move close: Msg) {
+    v.row("head", ui.Box {
+        w: .Fill
+        h: fixed(HEADER_H)
+        gap: 8.0
+        align: .Center
+        pad: ui.Insets { left: left_pad, top: 0.0, right: 12.0, bottom: 0.0 }
+    }) { mut v =>
         v.text_box("title", title, .Fill, fixed(20.0), look.heading)
         icon_button(mut v, "close", close_name, "×", 36.0, 36.0, look.glyph, look, move close)
     }
+    on_titlebar_double_click(mut v)
 }
 
 /// Simple case folding, for searching. It keeps one character for each.

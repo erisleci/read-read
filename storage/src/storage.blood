@@ -73,6 +73,25 @@ pub struct PreferencesRecord {
     updated_at: i64
 }
 
+/// What is kept for one AI provider. Its key is never stored here.
+@derive(Eq)
+pub struct ProviderRecord {
+    model: str = ""
+    base_url: str = ""
+    /// The key is in the system's credential store.
+    key_saved: bool = false
+}
+
+/// The companion settings, kept as one local row.
+@derive(Eq)
+pub struct AiSettingsRecord {
+    /// "off", "openai" or "gemini".
+    provider: str
+    openai: ProviderRecord
+    gemini: ProviderRecord
+    updated_at: i64
+}
+
 @derive(Eq)
 pub struct BookmarkRecord {
     /// Assigned by the database; ignored when adding.
@@ -177,6 +196,20 @@ CREATE TABLE IF NOT EXISTS preferences (
 )
 """
 
+priv const CREATE_AI_SETTINGS: str = """
+CREATE TABLE IF NOT EXISTS ai_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    provider TEXT NOT NULL,
+    openai_model TEXT NOT NULL,
+    openai_base_url TEXT NOT NULL,
+    openai_key_saved INTEGER NOT NULL,
+    gemini_model TEXT NOT NULL,
+    gemini_base_url TEXT NOT NULL,
+    gemini_key_saved INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+)
+"""
+
 priv const CREATE_BOOKMARKS: str = """
 CREATE TABLE IF NOT EXISTS bookmarks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -231,6 +264,7 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Store
     execute(mut db, CREATE_CHAT_INDEX, [])?
     upgrade_chat(mut db)?
     execute(mut db, CREATE_PREFERENCES, [])?
+    execute(mut db, CREATE_AI_SETTINGS, [])?
     execute(mut db, CREATE_BOOKMARKS, [])?
     execute(mut db, CREATE_BOOKMARKS_INDEX, [])?
 }
@@ -516,6 +550,49 @@ ON CONFLICT(id) DO UPDATE SET
         text(rec.measure),
         int_bool(rec.nav_open),
         int_bool(rec.panel_open),
+        .Int(rec.updated_at),
+    ])?
+}
+
+/// The saved companion settings, or `.None` before any were saved.
+pub fn Store.load_ai_settings(mut s: Store) -> Option<AiSettingsRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rows = select(mut s.db, """
+SELECT provider, openai_model, openai_base_url, openai_key_saved, gemini_model, gemini_base_url, gemini_key_saved, updated_at
+FROM ai_settings WHERE id = 1
+""", [])?
+    if rows.rows.len() == 0 { return .None }
+    let row = rows.rows[0].vals.view_of()
+    .Some(AiSettingsRecord {
+        provider: col_word(row, 0, "provider")?
+        openai: ProviderRecord { model: col_text(row, 1, "openai_model")?, base_url: col_text(row, 2, "openai_base_url")?, key_saved: col_bool(row, 3, "openai_key_saved")? }
+        gemini: ProviderRecord { model: col_text(row, 4, "gemini_model")?, base_url: col_text(row, 5, "gemini_base_url")?, key_saved: col_bool(row, 6, "gemini_key_saved")? }
+        updated_at: col_i64(row, 7, "updated_at")?
+    })
+}
+
+/// Save the companion settings, replacing any earlier ones.
+pub fn Store.save_ai_settings(mut s: Store, rec: AiSettingsRecord) needs { std.sys.Fs } fails { StoreError } {
+    if rec.provider.is_empty() { fail StoreError.Db { message: "save companion settings: empty provider" } }
+    execute(mut s.db, """
+INSERT INTO ai_settings (id, provider, openai_model, openai_base_url, openai_key_saved, gemini_model, gemini_base_url, gemini_key_saved, updated_at)
+VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    provider = excluded.provider,
+    openai_model = excluded.openai_model,
+    openai_base_url = excluded.openai_base_url,
+    openai_key_saved = excluded.openai_key_saved,
+    gemini_model = excluded.gemini_model,
+    gemini_base_url = excluded.gemini_base_url,
+    gemini_key_saved = excluded.gemini_key_saved,
+    updated_at = excluded.updated_at
+""", [
+        text(rec.provider),
+        text(rec.openai.model),
+        text(rec.openai.base_url),
+        int_bool(rec.openai.key_saved),
+        text(rec.gemini.model),
+        text(rec.gemini.base_url),
+        int_bool(rec.gemini.key_saved),
         .Int(rec.updated_at),
     ])?
 }

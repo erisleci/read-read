@@ -1,8 +1,10 @@
 namespace app_ui
 
-pub const HEADER_H: f32 = 56.0
+pub const HEADER_H: f32 = 52.0
 pub const NAV_W: f32 = 280.0
 pub const COMPANION_W: f32 = 340.0
+/// Horizontal clearance on macOS for the unified titlebar traffic-light buttons.
+pub const MACOS_TRAFFIC_LIGHT_INSET: f32 = 84.0
 
 /// How a side panel is on screen for the current window size.
 @derive(Copy, Eq)
@@ -63,13 +65,13 @@ pub fn ReaderLayout.of(s: State, vw: f32, vh: f32) -> ReaderLayout {
     let right: f32 = if companion is .Docked { COMPANION_W } else { 0.0 }
     let center_w = std.num.max(vw - left - right, 1.0)
     let corner_edges = center_w < 600.0
-    let room = std.num.max(center_w - (if corner_edges { 44.0 } else { 108.0 }), 120.0)
+    let room = std.num.max(center_w - (if corner_edges { 40.0 } else { 96.0 }), 120.0)
     let wanted = s.measure.em() * s.font_pt
-    let pad_y: f32 = if short { 6.0 } else if compact { 12.0 } else { 24.0 }
+    let pad_y: f32 = if short { 6.0 } else if compact { 10.0 } else { 14.0 }
     let footer_h: f32 = if compact { 82.0 } else { 64.0 }
     let line_h = s.font_pt * s.leading.ratio()
     let page_h = std.num.max(vh - HEADER_H - footer_h - pad_y * 2.0, line_h)
-    let opener_h: f32 = if short { 70.0 } else if compact { 94.0 } else { 130.0 }
+    let opener_h: f32 = if short { 64.0 } else if compact { 84.0 } else { 108.0 }
     ReaderLayout {
         vw
         vh
@@ -85,7 +87,14 @@ pub fn ReaderLayout.of(s: State, vw: f32, vh: f32) -> ReaderLayout {
         column_limited: wanted > room
         pad_y
         title_pt: if short { 24.0 } else if compact { 28.0 } else { 36.0 }
-        size: PageBox { wrap_width: std.num.min(wanted, room), page_h, line_h, opener_h: opener_room(opener_h, page_h, line_h) }
+        size: PageBox {
+            wrap_width: std.num.min(wanted, room)
+            page_h
+            line_h
+            opener_h: opener_room(opener_h, page_h, line_h)
+            h1_line_h: subhead_line_h(s.font_pt, 1u8, line_h)
+            h2_line_h: subhead_line_h(s.font_pt, 2u8, line_h)
+        }
     }
 }
 

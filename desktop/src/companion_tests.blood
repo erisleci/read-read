@@ -1,0 +1,525 @@
+namespace desktop.tests
+
+// ---- Helpers ------------------------------------------------------------------------------------
+
+priv const TEST_KEY: str = "sk-test-SECRET-0123456789"
+
+priv fn ready_config(provider: str, base_url: str) -> desktop.ProviderConfig {
+    let setup = desktop.companion_setup(desktop.CompanionSettings { provider: provider.clone(), api_key: TEST_KEY, base_url: base_url.clone() })
+    if move setup is .Ready { config } { return config }
+    assert false
+    desktop.ProviderConfig { provider: .OpenAi, name: "", model: "", api_key: "" }
+}
+
+/// Every chapter title and paragraph carries its own marker, so any of them can be looked for.
+priv fn marked_book(id: str) -> core.Book {
+    let chapters: Vec<core.Chapter> = []
+    for c in 0u64..3u64 {
+        let paragraphs: Vec<str> = []
+        for p in 0u64..4u64 { paragraphs.push("start${c}x${p} middle words here end${c}x${p}") }
+        chapters.push(core.Chapter { title: "TITLE$c", paragraphs })
+    }
+    core.Book { id: id.clone(), title: "Marked", author: "", chapters }
+}
+
+/// The marked book, read to the middle of chapter 2, paragraph 2: past `start1x1`, before `end1x1`.
+priv fn marked_state(config: desktop.ProviderConfig) -> app_ui.State {
+    let state = app_ui.State.for_desktop()
+    state.assistant = .Ready { provider: config.name.clone(), model: config.model.clone() }
+    let book = marked_book("marked")
+    let horizon = core.ReadingHorizon.at(book, core.ReadingPos { chapter: 1u32, para: 1u32, byte_offset: 15u64 })
+    state.open_loaded_book(move book, "txt", "", core.ReadingPos { chapter: 1u32, para: 1u32 }, move horizon, [])
+    state
+}
+
+/// Everything that would go over the wire for the question now waiting: address, headers and body.
+priv fn wire_text(mut state: app_ui.State, config: desktop.ProviderConfig) -> str {
+    let .Some(r) = state.take_reply_request() else { assert false; return "" }
+    let built = try ai.build_http_request(desktop.provider_request(config, r), desktop.reply_timeout())
+    let .Ok(req) = built else { assert false; return "" }
+    let .Json { data } = req.body else { assert false; return "" }
+    let accept = req.headers.get("Accept") ?? ""
+    "${req.url} $accept $data"
+}
+
+priv fn assert_only_read_text(wire: str) {
+    for seen in ["start0x0", "end0x3", "start1x0", "end1x0", "start1x1"] { assert wire.contains(seen) }
+    for unseen in ["end1x1", "start1x2", "end1x2", "start1x3", "start2x0", "end2x3", "TITLE1", "TITLE2", TEST_KEY] {
+        assert "$unseen in ${wire.contains(unseen)}" == "$unseen in false"
+    }
+}
+
+/// Answers one HTTP request with `wire`, and returns that request. With `hold` it then waits for
+/// the client to hang up, as a provider does that has more to say.
+priv fn serve_once(listener: std.os.Fd, wire: str, hold: bool) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let _ = try {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        // The JSON body ends the request, and nothing else in it ends this way.
+        while std.sys.Net.recv(peer, mut got)? > 0u64 {
+            let text = got.clone().into_str_lossy()
+            if text.contains("\r\n\r\n") && (text.ends_with("}]}") || text.ends_with("}]}]}")) { break }
+        }
+        std.sys.Net.send(peer, std.bytes.of_str(wire).view_of())?
+        if hold { while std.sys.Net.recv(peer, mut std.bytes.Bytes.new())? > 0u64 {} }
+        true
+    }
+    got.into_str_lossy()
+}
+
+priv fn sse(events: str) -> str { "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n$events" }
+
+priv fn delta(text: str) -> str { "data: {\"choices\":[{\"delta\":{\"content\":\"$text\"}}]}\n\n" }
+
+priv fn refusal(status: str, body: str) -> str { "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body" }
+
+/// What to do as soon as part of the reply is on screen.
+@derive(Copy, Eq)
+priv enum Midway {
+    Wait
+    Stop
+    SwitchBook
+    /// The window closes, so nothing is delivered any more.
+    Quit
+}
+
+priv fn quick_timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 2_000u64, headers_ms: 2_000u64, total_ms: 5_000u64, idle_ms: 400u64 }
+}
+
+/// Asks for a recap from a local server that answers with `wire`, driving the app the way
+/// the window loop does. Returns the request the server saw.
+priv fn converse(mut state: app_ui.State, wire: str, hold: bool, midway: Midway, timeout: http.ClientTimeout, provider: str = "openai") -> str
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let listening = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })
+    let .Ok(listener) = move listening else { assert false; return "" }
+    let port = std.sys.Net.local_port(listener) ?? 0u16
+    let config = ready_config(provider, "http://127.0.0.1:$port")
+    state.assistant = .Ready { provider: config.name.clone(), model: config.model.clone() }
+    let seen = ""
+    let settled = false
+    scope {
+        let server = fork { serve_once(listener, wire, hold) }
+        let jobs = std.sync.Channel.unbounded<desktop.ReplyJob>()
+        let events = std.sync.Channel.unbounded<desktop.ReplyEvent>()
+        let worker = fork { desktop.reply_worker(jobs, events) }
+        let desk = desktop.ReplyDesk.new(.Ready { config }, timeout)
+        send(mut state, .Recap)
+        let acted = false
+        let turns: u64 = 0u64
+        while state.awaited_reply() != 0u64 && turns < 2000u64 {
+            let _ = desk.dispatch(mut state, jobs)
+            let _ = try std.tasks.sleep(std.time.millis(5i64))
+            let _ = desktop.deliver_replies(mut state, events)
+            let partial = false
+            if state.live is .Some(live) { partial = !live.exchange.answer.is_empty() }
+            if partial && !acted {
+                acted = true
+                if midway is .Quit { break }
+                if midway is .Stop { send(mut state, .StopReply) }
+                if midway is .SwitchBook { send(mut state, .SelectBook { index: 0u64 }) }
+            }
+            turns += 1u64
+        }
+        settled = turns < 2000u64
+        // One more turn stops whatever the app no longer waits for.
+        let _ = desk.dispatch(mut state, jobs)
+        desk.close()
+        jobs.close()
+        worker.join_ok()
+        seen = server.join_ok()
+        // Whatever still arrived finds nobody waiting.
+        if midway != .Quit { settled = settled && !desktop.deliver_replies(mut state, events) }
+        std.sync.Channel.close_drain(move jobs, |move job: desktop.ReplyJob| desktop.discard_job(move job))
+        std.sync.Channel.release(move events)
+    }
+    std.sys.Net.close_quiet(move listener)
+    assert settled
+    seen
+}
+
+priv fn failure(state: app_ui.State) -> str {
+    let .Some(live) = state.live else { return "" }
+    match live.phase {
+        .Failed { message } => message.clone()
+        _ => ""
+    }
+}
+
+// ---- Settings -----------------------------------------------------------------------------------
+
+test "nothing is ready until a provider is chosen for read-read" {
+    // A key that is there for other programs is not consent.
+    let setup = desktop.companion_setup(desktop.CompanionSettings { api_key: TEST_KEY })
+    assert setup is .NotReady { .. }
+    assert setup.assistant() is .Unconfigured { .. }
+
+    for bad in [("bard", TEST_KEY, "", ""), ("openai", " ", "", ""), ("openai", "sk bad\nkey", "", ""), ("gemini", TEST_KEY, "../x?y", ""),
+        ("openai", TEST_KEY, "", "http://example.com"), ("openai", TEST_KEY, "", "https://example.com/v1"), ("openai", TEST_KEY, "", "ftp://127.0.0.1"),
+        ("openai", TEST_KEY, "", "http://127.0.0.1.example.com"), ("openai", TEST_KEY, "", "http://127.0.0.1@example.com"), (TEST_KEY, "openai", "", "")] {
+        let (provider, key, model, base) = bad.clone()
+        let .NotReady { problem } = desktop.companion_setup(desktop.CompanionSettings { provider, api_key: key, model, base_url: base }) else { assert false; return }
+        assert !problem.is_empty() && !problem.contains("sk")
+    }
+
+    let gemini = ready_config(" Gemini ", "")
+    assert gemini.name == "Google Gemini" && gemini.model == "gemini-2.5-flash" && gemini.base_url.is_empty()
+    let local = ready_config("openai", "http://127.0.0.1:8080/")
+    assert local.name == "127.0.0.1:8080" && local.base_url == "http://127.0.0.1:8080"
+    assert ready_config("openai", "https://llm.example.com").name == "llm.example.com:443"
+}
+
+test "failures read as advice and never repeat the key or the provider's words" {
+    let leak = "boom $TEST_KEY start2x0"
+    let cases: Vec<(ai.AiError, str)> = [
+        (.HttpStatus { status: 401u16, detail: leak.clone() }, "rejected the API key"),
+        (.HttpStatus { status: 400u16, detail: "INVALID_ARGUMENT/400: API key not valid. $leak" }, "rejected the API key"),
+        (.HttpStatus { status: 400u16, detail: leak.clone() }, "refused the request (HTTP 400)"),
+        (.HttpStatus { status: 404u16, detail: leak.clone() }, "does not offer the model m1"),
+        (.HttpStatus { status: 429u16, detail: leak.clone() }, "rate limit"),
+        (.HttpStatus { status: 503u16, detail: leak.clone() }, "HTTP 503"),
+        (.Transport { fault: .Offline, detail: leak.clone() }, "Could not reach"),
+        (.Transport { fault: .Timeout, detail: leak.clone() }, "too long"),
+        (.Transport { fault: .Tls, detail: leak.clone() }, "secure connection"),
+        (.Transport { fault: .Other, detail: leak.clone() }, "broke off"),
+        (.Stream { fault: .Malformed, detail: leak.clone() }, "could not be read"),
+        (.Stream { fault: .CutShort, detail: leak.clone() }, "broke off"),
+        (.Stream { fault: .Provider, detail: "RESOURCE_EXHAUSTED/429 $leak" }, "rate limit"),
+        (.Stream { fault: .Provider, detail: leak.clone() }, "partway"),
+        (.InvalidRequest { detail: leak.clone() }, "Check the key"),
+    ]
+    for c in cases {
+        let (err, want) = c
+        let text = desktop.reply_problem(err, "OpenAI", "m1")
+        assert text.contains(want) && text.contains("OpenAI") && text.len() < 120u64
+        assert !text.contains(TEST_KEY) && !text.contains("start2x0") && !text.contains("boom")
+    }
+}
+
+// ---- What is sent -------------------------------------------------------------------------------
+
+test "the request holds read text and the question, and nothing past the horizon" {
+    for provider in ["openai", "gemini"] {
+        let config = ready_config(provider, "")
+        // Every action, with nothing selected, a read passage, one across the horizon, and one past it.
+        let selections: Vec<Option<core.TextSelection>> = [
+            .None,
+            .Some(core.TextSelection { chapter: 0u32, para: 2u32, start: 0u64, end: 8u64 }),
+            .Some(core.TextSelection { chapter: 1u32, para: 1u32, start: 0u64, end: 32u64 }),
+            .Some(core.TextSelection { chapter: 2u32, para: 0u32, start: 0u64, end: 8u64 }),
+        ]
+        for i in 0..selections.len() {
+            for act in [app_ui.Msg.Define, app_ui.Msg.WhoIs, app_ui.Msg.Recap, app_ui.Msg.KeyIdeas, app_ui.Msg.Send] {
+                let state = marked_state(config)
+                // Reading on does not confirm anything.
+                state.current_pos = core.ReadingPos { chapter: 2u32, para: 3u32 }
+                state.selection = selections[i]
+                state.input = "Why now?"
+                let about = act is .Define || act is .WhoIs
+                send(mut state, act.clone())
+                if about && i == 0u64 { assert state.live.is_none(); continue }
+                if about && i >= 2u64 {
+                    // Without its passage the question is pointless, so it stays here.
+                    assert state.take_reply_request().is_none() && failure(state).contains("past your horizon")
+                    continue
+                }
+                let wire = wire_text(mut state, config)
+                assert_only_read_text(wire)
+                assert wire.contains("start0x2") && wire.contains(config.provider.endpoint_url(config.model))
+                assert wire.contains("<selection>") == (i == 1u64)
+                assert wire.contains("It was left out") == (i >= 2u64)
+                if act is .Send { assert wire.contains("Why now?") }
+                // It is handed over once.
+                assert state.take_reply_request().is_none()
+            }
+        }
+    }
+}
+
+test "nothing is sent before anything is read, without a provider, or offline" {
+    let config = ready_config("openai", "")
+    let state = marked_state(config)
+    state.horizon = core.ReadingHorizon { book_id: "marked", parser_version: core.PARSER_VERSION }
+    send(mut state, .Recap)
+    assert state.take_reply_request().is_none() && failure(state).contains("Nothing is marked read")
+
+    // A horizon that belongs to another version of the book opens nothing either.
+    let stale = marked_state(config)
+    stale.horizon = core.ReadingHorizon { book_id: "someone-else", parser_version: core.PARSER_VERSION, confirmed: core.ReadingPos { chapter: 1u32 } }
+    send(mut stale, .Recap)
+    assert stale.take_reply_request().is_none()
+
+    let off = marked_state(config)
+    off.assistant = desktop.companion_setup(desktop.CompanionSettings {}).assistant()
+    send(mut off, .Recap)
+    assert off.take_reply_request().is_none() && failure(off).contains("Choose one in Settings") && off.history.is_empty()
+    send(mut off, .RetryReply)
+    assert off.take_reply_request().is_none() && !failure(off).is_empty()
+
+    let offline = marked_state(config)
+    offline.assistant = .Offline
+    send(mut offline, .Recap)
+    assert offline.take_reply_request().is_none() && offline.live.is_none()
+    assert offline.history.len() == 1u64 && offline.history[0].answer.contains("Offline reply, not from an AI")
+}
+
+// ---- Over a socket ------------------------------------------------------------------------------
+
+test "a streamed reply arrives, is kept, and was asked with read text only" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let state = marked_state(ready_config("openai", ""))
+        let wire = sse("${delta("Hello ")}${delta("reader")}data: [DONE]\n\n")
+        let seen = converse(mut state, wire, false, .Wait, quick_timeout())
+        assert state.live.is_none() && state.history.len() == 1u64 && state.history[0].answer == "Hello reader"
+        assert state.history[0].required_horizon == state.horizon.confirmed
+        assert seen.starts_with("POST /v1/chat/completions ") && seen.contains("Bearer $TEST_KEY")
+        let at = seen.find("\r\n\r\n")?
+        assert_only_read_text(seen[at..].clone())
+
+        let gemini = marked_state(ready_config("gemini", ""))
+        let part = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi reader\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+        let asked = converse(mut gemini, sse(part), false, .Wait, quick_timeout(), "gemini")
+        assert gemini.history.len() == 1u64 && gemini.history[0].answer == "Hi reader"
+        assert asked.starts_with("POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse ") && !asked.contains("Bearer")
+        assert_only_read_text(asked[asked.find("\r\n\r\n")?..].clone())
+    }
+}
+
+test "a reply that goes wrong says so and is not kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let cases: Vec<(str, bool, str)> = [
+            (refusal("401 Unauthorized", "{\"error\":{\"message\":\"bad $TEST_KEY\"}}"), false, "rejected the API key"),
+            (refusal("429 Too Many Requests", "{}"), false, "rate limit"),
+            (refusal("302 Found", ""), false, "HTTP 302"),
+            (sse("${delta("part")}data: {oops\n\n"), false, "could not be read"),
+            (sse(delta("part")), false, "broke off"),
+            (sse("data: [DONE]\n\n"), false, "empty"),
+            ("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<p>hi", false, "could not be read"),
+            // It goes quiet in the middle.
+            (sse(delta("part")), true, "too long"),
+        ]
+        for c in cases {
+            let (wire, hold, want) = c
+            let state = marked_state(ready_config("openai", ""))
+            let _ = converse(mut state, wire, hold, .Wait, quick_timeout())
+            let said = failure(state)
+            assert "$want: ${said.contains(want)} $said" == "$want: true $said"
+            assert state.history.is_empty() && !said.contains(TEST_KEY)
+            // The same question goes out again, still within the horizon.
+            send(mut state, .RetryReply)
+            assert_only_read_text(wire_text(mut state, ready_config("openai", "")))
+        }
+    }
+}
+
+test "an unreachable provider is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        // The port was free a moment ago, and nothing listens on it now.
+        let port: u16 = 0u16
+        {
+            let listening = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })
+            let .Ok(l) = move listening else { assert false; return }
+            port = std.sys.Net.local_port(l) ?? 0u16
+            std.sys.Net.close_quiet(move l)
+        }
+        let config = ready_config("openai", "http://127.0.0.1:$port")
+        let state = marked_state(config)
+        send(mut state, .Recap)
+        let .Some(r) = state.take_reply_request() else { assert false; return }
+        let cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, ..http.StreamConfig.default() }
+        let res = try ai.stream_chat_with_config(desktop.provider_request(config, r), cfg, quick_timeout(), |_ev: ai.AiStreamEvent| -> bool { true })
+        let .Err(err) = res else { assert false; return }
+        assert desktop.reply_problem(err, config.name, config.model).contains("Could not reach")
+    }
+}
+
+test "stopping, switching books and quitting all end the stream at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        // The server never finishes, and these timeouts would outlast the test.
+        let patient = http.ClientTimeout { connect_ms: 2_000u64, headers_ms: 60_000u64, total_ms: 60_000u64, idle_ms: 60_000u64 }
+        for midway in [Midway.Stop, Midway.SwitchBook, Midway.Quit] {
+            let state = marked_state(ready_config("openai", ""))
+            let began = std.time.wall_ns()
+            let _ = converse(mut state, sse(delta("part")), true, midway, patient)
+            assert std.time.wall_ns() - began < 5_000_000_000i64
+            assert state.history.is_empty()
+            for entry in state.library { assert entry.history.is_empty() }
+            if midway is .SwitchBook { assert state.book.id != "marked" && state.live.is_none() }
+            if midway is .Stop {
+                let .Some(live) = state.live else { assert false; return }
+                assert live.phase is .Stopped && live.exchange.answer == "part"
+            }
+        }
+    }
+}
+
+test "only complete replies reach the database" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("live_reply")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            let config = ready_config("openai", "")
+            state.assistant = desktop.CompanionSetup.Ready { config }.assistant()
+            mark_read_through(mut state, 1u32)
+            for question in ["Kept?", "Stopped?", "Failed?", "Unfinished?"] {
+                state.input = question.clone()
+                send(mut state, .Send)
+                let id = state.awaited_reply()
+                assert state.append_reply(id, "Reply to $question")
+                match question {
+                    "Kept?" => assert state.finish_reply(id)
+                    "Stopped?" => send(mut state, .StopReply)
+                    "Failed?" => assert state.fail_reply(id, "No.")
+                    _ => ()
+                }
+                assert !session.flush_dirty(mut store, mut state).had_error
+            }
+        }
+        let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+        assert state.live.is_none() && state.history.len() == 1u64 && state.history[0].answer == "Reply to Kept?"
+    }
+}
+
+// ---- Settings and the keychain ------------------------------------------------------------------
+
+priv fn pasted(text: str) -> app_ui.Msg { .KeyEdited { edit: app_ui.SecretEdit { op: .Insert, anchor: 0u64, caret: 0u64, text: text.clone() } } }
+
+test "a key goes to the keychain, is read back only when needed, and can be removed" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        let state = marked_state(ready_config("openai", ""))
+        let acc = desktop.CompanionAccount.new(.None, "svc")
+        assert acc.show(mut state) && state.assistant is .Unconfigured { .. }
+        send(mut state, .ChooseProvider { provider: .Gemini })
+        let _ = acc.show(mut state)
+        send(mut state, .Recap)
+        assert failure(state).contains("Add it in Settings")
+
+        send(mut state, pasted(" $TEST_KEY\n"))
+        send(mut state, .SaveKey)
+        assert acc.apply_key_change(mut state) && acc.show(mut state)
+        assert state.ai.gemini.key_saved && !state.ai.openai.key_saved && state.assistant is .Ready { .. }
+        assert ui.desktop.MemoryCredentialCtrl.contains("svc", "gemini") && !acc.apply_key_change(mut state)
+
+        // After a restart the settings say there is a key, and it is not read until a question is asked.
+        let again = desktop.CompanionAccount.new(.None, "svc")
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        assert !again.show(mut state)
+        send(mut state, .RetryReply)
+        assert state.has_reply_request()
+        assert again.resolve(mut state) is .NotReady { .. } && state.ai.gemini.key_saved
+        let .Ready { config } = again.resolve(mut state) else { assert false; return }
+        assert config.api_key == TEST_KEY && config.name == "Google Gemini"
+        assert_only_read_text(wire_text(mut state, config))
+
+        // Removing it stops the reply that is due.
+        send(mut state, .Recap)
+        send(mut state, .RemoveKey)
+        assert state.awaited_reply() == 0u64 && again.apply_key_change(mut state) && again.show(mut state)
+        assert ui.desktop.MemoryCredentialCtrl.count() == 0u64 && !state.ai.gemini.key_saved
+        assert again.resolve(mut state) is .NotReady { .. }
+    }
+}
+
+test "a refused or missing key is explained and never sent as something else" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        let state = marked_state(ready_config("openai", ""))
+        let acc = desktop.CompanionAccount.new(.None, "svc")
+        send(mut state, .ChooseProvider { provider: .OpenAi })
+        send(mut state, pasted(TEST_KEY))
+        send(mut state, .SaveKey)
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.Unsupported))
+        assert acc.apply_key_change(mut state) && !state.ai.openai.key_saved && state.key_note.contains("environment variables")
+
+        // Deleted behind the app's back.
+        state.ai.openai.key_saved = true
+        let _ = acc.show(mut state)
+        let .NotReady { problem } = acc.resolve(mut state) else { assert false; return }
+        assert problem.contains("no longer") && !state.ai.openai.key_saved
+        // The question that needed it fails, and says that there is something to draw.
+        send(mut state, .Recap)
+        let desk = desktop.ReplyDesk.new(.NotReady { problem }, quick_timeout())
+        let jobs = std.sync.Channel.unbounded<desktop.ReplyJob>()
+        let redraw = desk.dispatch(mut state, jobs)
+        desk.close()
+        std.sync.Channel.close_drain(move jobs, |move job: desktop.ReplyJob| desktop.discard_job(move job))
+        assert redraw && failure(state).contains("no longer")
+    }
+}
+
+test "the environment replaces the settings" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        let state = marked_state(ready_config("openai", ""))
+        state.ai.provider = .Gemini
+        let setup = desktop.companion_setup(desktop.CompanionSettings { provider: "openai", api_key: TEST_KEY, from_env: true })
+        let acc = desktop.CompanionAccount.new(.Some(setup), "svc")
+        let _ = acc.show(mut state)
+        assert state.ai_from_env && (state.assistant == app_ui.Assistant.Ready { provider: "OpenAI", model: "gpt-4o-mini" })
+        for m in [app_ui.Msg.ChooseProvider { provider: .Off }, app_ui.Msg.ModelChanged { value: "x" }, app_ui.Msg.RemoveKey] { send(mut state, m.clone()) }
+        assert state.ai.provider == .Gemini && state.take_key_change().is_none()
+        let .Ready { config } = acc.resolve(mut state) else { assert false; return }
+        assert config.provider == .OpenAi && config.api_key == TEST_KEY
+    }
+}
+
+test "a library opened with --db keeps its keys apart" {
+    let real = desktop.key_service(.None)
+    let one = desktop.key_service(.Some("/tmp/one.db"))
+    assert real == desktop.MACOS_BUNDLE_ID && one != real && one != desktop.key_service(.Some("/tmp/two.db"))
+    assert one == desktop.key_service(.Some("/tmp/one.db")) && one.len() <= ui.desktop.MAX_CREDENTIAL_KEY_BYTES
+}
+
+test "companion settings survive a restart, without the key" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory } {
+        let dir = temp_dir("ai_settings")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "$dir/library.db"
+        {
+            let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+            defer storage.Store.close(move store)
+            let session = desktop.HostSession.new()
+            let state = session.hydrate(mut store, [])
+            assert state.ai.provider == .Off
+            send(mut state, .ChooseProvider { provider: .OpenAi })
+            send(mut state, .ModelChanged { value: "gpt-x" })
+            send(mut state, .ServerChanged { value: "https://llm.example.com" })
+            // Pasted into the wrong field, a key goes nowhere.
+            send(mut state, .ModelChanged { value: TEST_KEY })
+            send(mut state, .ServerChanged { value: TEST_KEY })
+            assert state.ai.openai.model == "gpt-x" && state.key_note.contains("key field")
+            send(mut state, pasted(TEST_KEY))
+            send(mut state, .SaveKey)
+            let acc = desktop.CompanionAccount.new(.None, "svc")
+            assert acc.apply_key_change(mut state)
+            assert !session.flush_dirty(mut store, mut state).had_error && !state.ai_dirty
+        }
+        let raw = std.bytes.Bytes.new()
+        raw.push_bytes((std.sys.Fs.read(db_path)?).view_of())
+        let stored = raw.into_str_lossy()
+        assert stored.contains("gpt-x") && !stored.contains("SECRET-0123")
+        let store = try { storage.Store.open(db_path)? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let restarted = desktop.HostSession.new()
+        let state = restarted.hydrate(mut store, [])
+        assert state.ai.provider == .OpenAi && !state.ai_dirty
+        assert (state.ai.openai == app_ui.ProviderSettings { model: "gpt-x", base_url: "https://llm.example.com", key_saved: true })
+
+        // A provider this version does not know is left as it is.
+        store.save_ai_settings(storage.AiSettingsRecord { provider: "later", openai: storage.ProviderRecord {}, gemini: storage.ProviderRecord {}, updated_at: 9i64 })?
+        let session = desktop.HostSession.new()
+        let odd = session.hydrate(mut store, [])
+        assert odd.ai.provider == .Off && odd.status_notice.contains("companion settings")
+        send(mut odd, .ChooseProvider { provider: .Gemini })
+        let _ = session.flush_dirty(mut store, mut odd)
+        let .Some(kept) = store.load_ai_settings()? else { assert false; return }
+        assert kept.provider == "later"
+    }
+}

@@ -1,0 +1,322 @@
+namespace desktop
+
+/// Chooses who answers: `openai` or `gemini`. Nothing is ever sent while this is unset, even if a
+/// provider's own key variable is there for other programs.
+pub const AI_PROVIDER_ENV: str = "READ_READ_AI_PROVIDER"
+/// Sends questions to another server that speaks the chosen provider's protocol.
+pub const AI_BASE_URL_ENV: str = "READ_READ_AI_BASE_URL"
+
+/// A provider the reader has set up. It holds the key, so it stays out of `app_ui.State`, and it
+/// has no `Show` so that it cannot be printed.
+pub struct ProviderConfig {
+    provider: ai.AiProviderKind
+    /// Who receives the text, as shown to the reader.
+    name: str
+    model: str
+    api_key: str
+    /// Empty for the provider's own server.
+    base_url: str = ""
+}
+
+pub enum CompanionSetup {
+    /// Nothing can be sent. `problem` says what to do about it.
+    NotReady { problem: str }
+    Ready { config: ProviderConfig }
+}
+
+/// What the app shows about `setup`. The key is not part of it.
+pub fn CompanionSetup.assistant(setup: CompanionSetup) -> app_ui.Assistant {
+    match setup {
+        .NotReady { problem } => .Unconfigured { problem: problem.clone() }
+        .Ready { config } => .Ready { provider: config.name.clone(), model: config.model.clone() }
+    }
+}
+
+priv fn provider_name(provider: ai.AiProviderKind) -> str {
+    match provider {
+        .OpenAi => "OpenAI"
+        .Gemini => "Google Gemini"
+    }
+}
+
+/// `openai` and `gemini` in any case.
+priv fn parse_provider(raw: str) -> Option<ai.AiProviderKind> {
+    match std.text.lower(raw.trim()) {
+        "openai" => .Some(.OpenAi)
+        "gemini" => .Some(.Gemini)
+        _ => .None
+    }
+}
+
+/// The variables `sync_srv --probe-tls` reads too.
+priv fn key_env(provider: ai.AiProviderKind) -> str {
+    match provider {
+        .OpenAi => "OPENAI_API_KEY"
+        .Gemini => "GEMINI_API_KEY"
+    }
+}
+
+priv fn model_env(provider: ai.AiProviderKind) -> str {
+    match provider {
+        .OpenAi => "OPENAI_MODEL"
+        .Gemini => "GEMINI_MODEL"
+    }
+}
+
+/// Whether every byte may appear in a header, so that a bad key is caught before it is used.
+priv fn is_plain_token(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= 32u8 || s.byte(i) >= 127u8 { return false } }
+    true
+}
+
+priv fn is_loopback(host: str) -> bool { host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]" }
+
+/// The origin and `host:port` of a custom server, or `.None` if it cannot be used. Plain HTTP is
+/// only for this computer, because the key and the book text would cross the network in the open.
+priv fn parse_base_url(raw: str) -> Option<(str, str)> {
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == '/' { end -= 1u64 }
+    let base = raw[0u64..end].clone()
+    let url = try { http.parse_url(base)? } catch { http.BadUrl { .. } => return .None }
+    if (url.target != "/" && !url.target.is_empty()) || base.contains("#") { return .None }
+    if !(url.scheme is .Https) && !is_loopback(url.host) { return .None }
+    .Some((base, "${url.host}:${url.port}"))
+}
+
+/// The settings as they were given, unchecked.
+pub struct CompanionSettings {
+    provider: str = ""
+    api_key: str = ""
+    model: str = ""
+    base_url: str = ""
+    /// Where they came from, which decides what to tell the reader to change.
+    from_env: bool = false
+}
+
+/// Checks the settings. A problem never repeats a value, since the wrong variable may hold a key.
+pub fn companion_setup(raw: CompanionSettings) -> CompanionSetup {
+    if raw.provider.trim().is_empty() {
+        return .NotReady { problem: "No AI provider is set up, so nothing was sent. Choose one in Settings." }
+    }
+    let .Some(kind) = parse_provider(raw.provider) else {
+        return .NotReady { problem: "$AI_PROVIDER_ENV must be openai or gemini. Nothing was sent." }
+    }
+    let key = raw.api_key.trim().clone()
+    let who = provider_name(kind)
+    let key_name = if raw.from_env { key_env(kind) } else { "The $who key" }
+    if key.is_empty() {
+        return .NotReady { problem: if raw.from_env {
+            "The API key is missing, so nothing was sent. Set $key_name and reopen read-read."
+        } else {
+            "The API key for $who is missing, so nothing was sent. Add it in Settings."
+        } }
+    }
+    if !is_plain_token(key) { return .NotReady { problem: "$key_name is not a usable API key. Nothing was sent." } }
+    let chosen = if raw.model.trim().is_empty() { kind.default_model() } else { raw.model.trim().clone() }
+    if !ai.is_valid_model_id(chosen) {
+        let name = if raw.from_env { model_env(kind) } else { "The model in Settings" }
+        return .NotReady { problem: "$name is not a usable model name. Nothing was sent." }
+    }
+    let config = ProviderConfig { provider: kind, name: provider_name(kind), model: chosen, api_key: key }
+    if !raw.base_url.trim().is_empty() {
+        let .Some(found) = parse_base_url(raw.base_url.trim()) else {
+            let name = if raw.from_env { AI_BASE_URL_ENV.clone() } else { "The server address" }
+            return .NotReady { problem: "$name must be an https address, or http on this computer, without a path. Nothing was sent." }
+        }
+        let (base, name) = found
+        config.base_url = base
+        config.name = name
+    }
+    .Ready { config }
+}
+
+/// What the environment sets up, or `.None` when it leaves the choice to the app's settings.
+pub fn env_companion_setup() -> Option<CompanionSetup> needs { std.sys.Env } {
+    let provider = std.sys.Env.var(AI_PROVIDER_ENV) ?? ""
+    if provider.trim().is_empty() { return .None }
+    let .Some(kind) = parse_provider(provider) else { return .Some(companion_setup(CompanionSettings { provider, from_env: true })) }
+    .Some(companion_setup(CompanionSettings {
+        provider
+        from_env: true
+        api_key: std.sys.Env.var(key_env(kind)) ?? ""
+        model: std.sys.Env.var(model_env(kind)) ?? ""
+        base_url: std.sys.Env.var(AI_BASE_URL_ENV) ?? ""
+    }))
+}
+
+/// The provider request for one question, exactly as it will be sent.
+pub fn provider_request(config: ProviderConfig, r: app_ui.ReplyRequest) -> ai.AiRequest {
+    // The title comes out of the book file, so it could be any length.
+    let system = ai.spoiler_safe_system_prompt(ai.truncate_utf8(r.book_title, 200u64), r.horizon_label)
+    ai.AiRequest.new(config.provider, config.api_key, system, r.prompt).with_model(config.model).with_base_url(config.base_url)
+}
+
+priv fn is_rate_limit(detail: str) -> bool {
+    detail.contains("rate_limit") || detail.contains("RESOURCE_EXHAUSTED") || detail.contains("insufficient_quota")
+}
+
+/// What to tell the reader. It never quotes the provider, whose words may repeat the key or the
+/// book.
+pub fn reply_problem(err: ai.AiError, name: str, model: str) -> str {
+    let bad_key = "$name rejected the API key. Check the key, then try again."
+    let limited = "$name has reached its rate limit or quota for this key. Wait a little, then try again."
+    match err {
+        .InvalidRequest { .. } => "The request to $name could not be made. Check the key and model settings."
+        .HttpStatus { status, detail } => {
+            if status == 401u16 || status == 403u16 || (status == 400u16 && (detail.contains("API key") || detail.contains("API_KEY"))) {
+                bad_key
+            } else if status == 429u16 {
+                limited
+            } else if status == 404u16 {
+                "$name does not offer the model $model. Check the model setting."
+            } else if status >= 500u16 {
+                "$name is having trouble (HTTP $status). Try again in a moment."
+            } else {
+                "$name refused the request (HTTP $status)."
+            }
+        }
+        .Transport { fault, .. } => match fault {
+            .Offline => "Could not reach $name. Check your connection, then try again."
+            .Timeout => "$name took too long to answer. Try again."
+            .Tls => "A secure connection to $name could not be made."
+            .Cancelled => "Stopped."
+            .Other => "The connection to $name broke off. Try again."
+        }
+        .Stream { fault, detail } => match fault {
+            .Malformed => "$name sent a reply that could not be read. Try again."
+            .CutShort => "The reply from $name broke off. Try again."
+            .TooLong => "The reply from $name reached its length limit. Ask for something shorter."
+            .Blocked => "The content filter at $name stopped the reply."
+            .Provider => if is_rate_limit(detail) { limited } else { "$name reported a problem partway through. Try again." }
+        }
+    }
+}
+
+/// Time allowed for a reply. Connecting cannot be interrupted, so that part is short: it is how
+/// long closing the window may have to wait.
+pub fn reply_timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 60_000u64, total_ms: 300_000u64, idle_ms: 45_000u64 }
+}
+
+/// Most bytes read from the provider for one reply, protocol overhead included.
+priv const MAX_REPLY_STREAM_BYTES: u64 = 4_194_304u64
+
+/// One question on its way to the worker.
+pub linear struct ReplyJob {
+    id: u64
+    request: ai.AiRequest
+    name: str
+    timeout: http.ClientTimeout
+    cancel: std.tasks.CancelSource
+}
+
+pub enum ReplyEvent {
+    Text { id: u64, text: str }
+    Done { id: u64 }
+    Failed { id: u64, message: str }
+}
+
+/// Sends one question and passes the reply on as it arrives. A cancelled one ends silently.
+priv fn run_reply(move job: ReplyJob, events: std.sync.Channel<ReplyEvent>)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let ReplyJob { id, request, name, timeout, cancel } = move job
+    defer std.tasks.CancelSource.close(move cancel)
+    let custom = !request.base_url.is_empty()
+    let config = http.StreamConfig {
+        // `parse_base_url` accepts plain HTTP for this computer only.
+        allow_http: custom && request.base_url.starts_with("http://")
+        allow_private_ips: custom
+        max_body_bytes: .Some(MAX_REPLY_STREAM_BYTES)
+        ..http.StreamConfig.default()
+    }
+    let tok = cancel.token()
+    let res = try ai.stream_chat_with_cancel(request, config, timeout, .Some(tok), |ev: ai.AiStreamEvent| -> bool {
+        if ev is .Delta { text } { let _ = events.try_send(.Text { id, text: text.clone() }) }
+        true
+    })
+    if cancel.is_cancelled() { return }
+    let _ = match res {
+        .Ok(_) => events.try_send(.Done { id })
+        .Err(err) => events.try_send(.Failed { id, message: reply_problem(err, name, request.resolved_model()) })
+    }
+}
+
+/// Answers questions one after another until `jobs` is closed. It runs beside the UI.
+pub fn reply_worker(jobs: std.sync.Channel<ReplyJob>, events: std.sync.Channel<ReplyEvent>)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    while (try jobs.recv()) is .Ok(job) { run_reply(move job, events) }
+}
+
+/// The UI thread's side: which question is out, and the means to stop it.
+pub linear struct ReplyDesk {
+    setup: CompanionSetup
+    timeout: http.ClientTimeout
+    sent: u64
+    cancel: std.tasks.CancelSource
+}
+
+pub fn ReplyDesk.new(move setup: CompanionSetup, timeout: http.ClientTimeout) -> ReplyDesk {
+    ReplyDesk { setup, timeout, sent: 0u64, cancel: std.tasks.CancelSource.new() }
+}
+
+/// Stops the question that is out if the app no longer waits for it, whatever the reason, and
+/// sends the next one. Call it after every UI turn. Returns whether that failed, which has to be
+/// drawn.
+pub fn ReplyDesk.dispatch(mut desk: ReplyDesk, mut state: app_ui.State, jobs: std.sync.Channel<ReplyJob>) -> bool {
+    if desk.sent != 0u64 && state.awaited_reply() != desk.sent {
+        desk.cancel.cancel()
+        desk.sent = 0u64
+    }
+    let .Some(r) = state.take_reply_request() else { return false }
+    let config = match desk.setup {
+        .Ready { config: ready } => ready.clone()
+        .NotReady { problem } => {
+            return state.fail_reply(r.id, problem)
+        }
+    }
+    let fresh = std.tasks.CancelSource.new()
+    let job = ReplyJob {
+        id: r.id
+        request: provider_request(config, r)
+        name: config.name.clone()
+        timeout: desk.timeout
+        cancel: fresh.share()
+    }
+    std.tasks.CancelSource.close(std.mem.replace(mut desk.cancel, move fresh))
+    desk.sent = r.id
+    match jobs.try_send(move job) {
+        .Ok(_) => false
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            discard_job(move item)
+            state.fail_reply(r.id, "The question could not be sent. Try again.")
+        }
+    }
+}
+
+/// Puts what has arrived into the app, which ignores anything it is not waiting for. Returns
+/// whether there is something new to draw.
+pub fn deliver_replies(mut state: app_ui.State, events: std.sync.Channel<ReplyEvent>) -> bool {
+    let changed = false
+    while events.try_recv() is .Ok(ev) {
+        let used = match ev {
+            .Text { id, text } => state.append_reply(id, text)
+            .Done { id } => state.finish_reply(id)
+            .Failed { id, message } => state.fail_reply(id, message)
+        }
+        changed = changed || used
+    }
+    changed
+}
+
+/// Drops a question that was never picked up.
+pub fn discard_job(move job: ReplyJob) {
+    let ReplyJob { cancel, .. } = move job
+    std.tasks.CancelSource.close(move cancel)
+}
+
+/// Stops whatever is out, for good.
+pub fn ReplyDesk.close(move desk: ReplyDesk) {
+    let ReplyDesk { cancel, .. } = move desk
+    cancel.cancel()
+    std.tasks.CancelSource.close(move cancel)
+}

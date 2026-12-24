@@ -113,6 +113,11 @@ priv fn all_text(s: app_ui.State, vw: f32, vh: f32) -> str {
     std.text.from_utf8_lossy(v.decl.bytes.view_of())
 }
 
+/// Everything the scene's last presented frame drew, including hover-revealed chrome.
+priv fn scene_text(w: ui.Scene<app_ui.Msg>) -> str {
+    std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+}
+
 priv fn nothing_confirmed(s: app_ui.State) -> bool { s.horizon.confirmed == core.ReadingPos {} }
 
 priv fn text_of(s: app_ui.State, chapter: u64, para: u64) -> str { s.book.chapters[chapter].paragraphs[para].clone() }
@@ -171,7 +176,7 @@ test "a fresh start shows the page alone in moonrise serif" {
     assert w.rect_of(app_ui.nav_id(false)).is_none() && w.rect_of(app_ui.companion_id(false)).is_none()
     assert line_rects(w).len() > 8u64
     let first = rect(w, line_id(0u64))
-    assert first.w == 31.0 * 19.0 && first.h > 19.0
+    assert first.w == app_ui.Measure.Medium.em() * 19.0 && first.h > 19.0
     assert app_ui.shield_label(s) == "Nothing confirmed yet"
     assert nothing_confirmed(s)
 }
@@ -589,16 +594,16 @@ test "panels dock, share or cover by window width" {
 }
 
 test "opening docked panels keeps the place and a wide window keeps its lines" {
-    let w = open_scene(1440.0, 860.0)
+    let w = open_scene(1600.0, 860.0)
     let s = app_ui.State.default()
     render(mut w, s)
     press(mut w, mut s, app_ui.edge_id("next"))
-    let turn = turn_at(s, 1440.0, 860.0)
+    let turn = turn_at(s, 1600.0, 860.0)
     press(mut w, mut s, app_ui.header_id("menu"))
     press(mut w, mut s, app_ui.header_id("companion"))
     assert s.nav_open && s.panel_open && s.prefs_dirty
     assert w.rect_of(app_ui.nav_id(false)).is_some() && w.rect_of(app_ui.companion_id(false)).is_some()
-    let after = turn_at(s, 1440.0, 860.0)
+    let after = turn_at(s, 1600.0, 860.0)
     assert after.start == turn.start && after.end == turn.end && s.current_pos == turn.start
     press(mut w, mut s, app_ui.header_id("menu"))
     assert !s.nav_open && s.panel_open
@@ -631,11 +636,16 @@ test "calm mode hides the controls but keeps their boxes" {
     assert !s.chrome_visible
     assert line_rects(w) == before && rect(w, app_ui.edge_id("next")) == next
     assert w.control(app_ui.header_id("menu")).is_some() && w.rect_of(app_ui.footer_id("mark")).is_none()
-    // Pointing at the header brings the controls back for as long as it is there.
+    // Moving the pointer anywhere over the reader reveals controls, and idle hides them after CHROME_IDLE_MS.
+    tick(mut w, mut s, 1000u64)
     input(mut w, mut s, .Move { x: 1000.0, y: 20.0 })
-    assert w.rect_of(app_ui.footer_id("mark")).is_some() && !s.chrome_visible
+    assert w.rect_of(app_ui.footer_id("mark")).is_some() && s.chrome_visible
+    // Moving onto the page resets the idle timer; waiting past CHROME_IDLE_MS hides them again.
+    tick(mut w, mut s, 2000u64)
     input(mut w, mut s, .Move { x: 500.0, y: 400.0 })
-    assert w.rect_of(app_ui.footer_id("mark")).is_none()
+    assert w.rect_of(app_ui.footer_id("mark")).is_some() && s.chrome_visible
+    tick(mut w, mut s, 2000u64 + app_ui.CHROME_IDLE_MS.to_u64() + 100u64)
+    assert !s.chrome_visible && w.rect_of(app_ui.footer_id("mark")).is_none()
     input(mut w, mut s, .Focus { id: app_ui.page_id() })
     key(mut w, mut s, .Enter)
     assert s.chrome_visible
@@ -749,8 +759,12 @@ test "pages read in order are confirmed without a question" {
     let s = app_ui.State.default()
     render(mut w, s)
     // Far enough to cross into the next chapter.
-    for _i in 0..5u64 { press(mut w, mut s, app_ui.edge_id("next")) }
-    assert s.current_pos.chapter == 1u32
+    let turns: u64 = 0u64
+    while s.current_pos.chapter == 0u32 && turns < 20u64 {
+        press(mut w, mut s, app_ui.edge_id("next"))
+        turns += 1u64
+    }
+    assert s.current_pos.chapter == 1u32 && turns >= 2u64
     let turn = turn_at(s, 1280.0, 800.0)
     press(mut w, mut s, app_ui.footer_id("mark"))
     assert s.catch_up.is_none() && s.horizon.confirmed == turn.end && s.undo.is_some()
@@ -872,7 +886,7 @@ test "resizing under the catch-up question voids it" {
 }
 
 test "a late confirmation is only taken for the page it was offered on" {
-    let w = open_scene(1100.0, 760.0)
+    let w = open_scene(900.0, 560.0)
     let s = app_ui.State.default()
     render(mut w, s)
     let first = mark_shown(s)
@@ -1633,6 +1647,7 @@ test "every chapter can be reached in a window too short for the contents tools"
     let w = open_scene(667.0, 320.0)
     let s = with_book(nested_book())
     s.nav_open = true
+    s.toc_find_open = true
     render(mut w, s)
     let nav = app_ui.nav_id(true)
     let area = nav.child("nav_scroll")
@@ -1695,6 +1710,7 @@ test "Go to understands pages, percentages and chapters" {
 
     let w = open_scene(1280.0, 800.0)
     s.nav_open = true
+    s.toc_find_open = true
     render(mut w, s)
     let field = app_ui.nav_id(false).child("contents").child("tools").child("go").child("place").child("to")
     input(mut w, mut s, .Focus { id: field })
@@ -1705,6 +1721,33 @@ test "Go to understands pages, percentages and chapters" {
     input(mut w, mut s, .Focus { id: field })
     key(mut w, mut s, .Enter)
     assert s.current_pos == core.ReadingPos { chapter: 2u32 } && s.go_to.is_empty() && s.back.len() == 1u64
+}
+
+test "Find shows the contents tools and hiding them clears the filter" {
+    for window in [(1280.0f32, 800.0f32), (420.0f32, 760.0f32), (667.0f32, 320.0f32)] {
+        let (vw, vh) = window
+        let w = open_scene(vw, vh)
+        let s = with_book(nested_book())
+        s.nav_open = true
+        render(mut w, s)
+        let tools = app_ui.contents_tools_id(app_ui.nav_id(vw < 840.0), vh < 460.0)
+        let toggle = tools.child("place").child("find")
+        let filter = tools.child("find").child("filter")
+        assert w.rect_of(filter).is_none() && w.rect_of(tools.child("go")).is_none() && w.rect_of(tools.child("mask")).is_none()
+        press(mut w, mut s, toggle)
+        // The toolkit draws the placeholder, so nothing else may draw it again.
+        assert w.rect_of(tools.child("find").child("hint")).is_none()
+        assert w.focused() == filter && w.rect_of(tools.child("go")).is_some() && w.rect_of(tools.child("mask")).is_some()
+        input(mut w, mut s, .Commit { text: "depart" })
+        assert row_titles(s) == "Part Two|Departure"
+        press(mut w, mut s, toggle)
+        assert s.toc_filter.is_empty() && w.rect_of(filter).is_none() && w.focused() == toggle
+        // Escape in a field closes the tools and leaves the panel open.
+        press(mut w, mut s, toggle)
+        send(mut w, mut s, .GoToChanged { value: "ch 9" })
+        key(mut w, mut s, .Escape)
+        assert !s.toc_find_open && s.go_to.is_empty() && s.nav_open && w.focused() == toggle
+    }
 }
 
 test "bookmarks are added, jumped to and removed" {
@@ -2281,4 +2324,364 @@ test "desktop update controls and banner stay pure and hidden outside desktop mo
         assert check_rect.x >= 0.0 && check_rect.x + check_rect.w <= vw + 1.0
         assert check_rect.y + check_rect.h <= banner_rect.y
     }
+}
+
+test "moving the mouse anywhere in the reader reveals controls and auto-hides after idle" {
+    let w = open_scene(1100.0, 760.0)
+    let s = app_ui.State.default()
+    tick(mut w, mut s, 1000u64)
+    render(mut w, s)
+    send(mut w, mut s, .ToggleChrome)
+    assert !s.chrome_visible
+    assert !scene_text(w).contains("Aa") && !scene_text(w).contains("✦ Ask")
+    assert w.rect_of(app_ui.footer_id("mark")).is_none()
+
+    // Moving the mouse in the middle of the page (not just top/bottom) reveals all controls immediately.
+    input(mut w, mut s, .Move { x: 550.0, y: 380.0 })
+    let revealed = scene_text(w)
+    assert s.chrome_visible
+    assert revealed.contains("Aa") && revealed.contains("✦ Ask")
+    assert w.rect_of(app_ui.footer_id("mark")).is_some()
+
+    // Moving again before CHROME_IDLE_MS keeps controls visible past the original deadline.
+    tick(mut w, mut s, 3000u64)
+    input(mut w, mut s, .Move { x: 560.0, y: 390.0 })
+    tick(mut w, mut s, 4500u64)
+    assert s.chrome_visible && scene_text(w).contains("Aa")
+
+    // Leaving the mouse still for CHROME_IDLE_MS auto-hides the controls again.
+    tick(mut w, mut s, 3000u64 + app_ui.CHROME_IDLE_MS.to_u64() + 100u64)
+    let hidden = scene_text(w)
+    assert !s.chrome_visible
+    assert !hidden.contains("Aa") && !hidden.contains("✦ Ask")
+    assert w.rect_of(app_ui.footer_id("mark")).is_none()
+
+    // Hovering over the empty top-center of the header reveals controls and keeps them while hovering.
+    let menu_r = rect(w, app_ui.header_id("menu"))
+    let settings_r = rect(w, app_ui.header_id("settings"))
+    let mid_x = (menu_r.x + menu_r.w + settings_r.x) * 0.5
+    let header_y = app_ui.HEADER_H * 0.5
+    input(mut w, mut s, .Move { x: mid_x, y: header_y })
+    assert scene_text(w).contains("Aa") && scene_text(w).contains("✦ Ask")
+    tick(mut w, mut s, 10000u64)
+    // Even after the idle timer fires, hovering the header keeps controls visible.
+    assert !s.chrome_visible
+    assert scene_text(w).contains("Aa") && scene_text(w).contains("✦ Ask")
+    assert w.rect_of(app_ui.footer_id("mark")).is_some()
+}
+
+test "double-clicking the empty header requests window zoom/minimize while single-click does not" {
+    let w = open_scene(1100.0, 760.0)
+    let s = app_ui.State.default()
+    tick(mut w, mut s, 1000u64)
+    render(mut w, s)
+    let menu_r = rect(w, app_ui.header_id("menu"))
+    let settings_r = rect(w, app_ui.header_id("settings"))
+    let mid_x = (menu_r.x + menu_r.w + settings_r.x) * 0.5
+    let header_y = app_ui.HEADER_H * 0.5
+
+    // A single click does not trigger a titlebar double-click.
+    click(mut w, mut s, mid_x, header_y)
+    assert !app_ui.take_titlebar_double_click(mut s)
+
+    // After the double-click window passes (> 400 ms), two rapid clicks trigger it once.
+    tick(mut w, mut s, 1600u64)
+    click(mut w, mut s, mid_x, header_y)
+    assert !app_ui.take_titlebar_double_click(mut s)
+    tick(mut w, mut s, 1750u64)
+    click(mut w, mut s, mid_x, header_y)
+    assert app_ui.take_titlebar_double_click(mut s)
+    assert !app_ui.take_titlebar_double_click(mut s)
+}
+
+test "keyboard page turning works from page and after reader chrome interactions" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    s.panel_open = true
+    render(mut w, s)
+
+    // Text fields still keep arrow, paging, and space keys from turning pages.
+    let field = app_ui.composer_id(false)
+    input(mut w, mut s, .Focus { id: field })
+    for k in [ui.KeyIn.Right, ui.KeyIn.Left, ui.KeyIn.Down, ui.KeyIn.Up, ui.KeyIn.PageDown, ui.KeyIn.PageUp, ui.KeyIn.Space] {
+        key(mut w, mut s, k)
+    }
+    assert s.current_pos == core.ReadingPos {} && w.focused() == field
+
+    // All forward/backward keys work when the page is focused.
+    input(mut w, mut s, .Focus { id: app_ui.page_id() })
+    for pair in [
+        (ui.KeyIn.Right, ui.KeyIn.Left),
+        (ui.KeyIn.Down, ui.KeyIn.Up),
+        (ui.KeyIn.PageDown, ui.KeyIn.PageUp),
+    ] {
+        let (fwd, back) = pair
+        key(mut w, mut s, fwd)
+        assert turn_at(s, 1280.0, 800.0).index == 1u32 && w.focused() == app_ui.page_id()
+        key(mut w, mut s, back)
+        assert turn_at(s, 1280.0, 800.0).index == 0u32 && w.focused() == app_ui.page_id()
+    }
+    key(mut w, mut s, .Space)
+    assert turn_at(s, 1280.0, 800.0).index == 1u32
+    shift_key(mut w, mut s, .Space)
+    assert turn_at(s, 1280.0, 800.0).index == 0u32
+
+    // Closing Aa settings via Escape leaves focus on settings_button_id(), yet arrow/paging keys still turn pages.
+    press(mut w, mut s, app_ui.settings_button_id())
+    assert s.settings_open
+    key(mut w, mut s, .Escape)
+    assert !s.settings_open && w.focused() == app_ui.settings_button_id()
+    key(mut w, mut s, .Down)
+    assert turn_at(s, 1280.0, 800.0).index == 1u32 && w.focused() == app_ui.page_id()
+    input(mut w, mut s, .Focus { id: app_ui.settings_button_id() })
+    key(mut w, mut s, .Up)
+    assert turn_at(s, 1280.0, 800.0).index == 0u32 && w.focused() == app_ui.page_id()
+
+    // Toggling Aa closed returns focus to the page immediately.
+    press(mut w, mut s, app_ui.settings_button_id())
+    assert s.settings_open
+    ui.dispatch_with(mut w, mut s, .ToggleSettings, app_ui.draw, |mut app: app_ui.State, move msg: app_ui.Msg, move cmds: ui.Cmds<app_ui.Msg>| -> ui.Cmds<app_ui.Msg> {
+        app_ui.on(mut app, move msg, mut cmds)
+        cmds
+    })
+    render(mut w, s)
+    assert !s.settings_open && w.focused() == app_ui.page_id()
+    key(mut w, mut s, .PageDown)
+    assert turn_at(s, 1280.0, 800.0).index == 1u32
+    key(mut w, mut s, .PageUp)
+    assert turn_at(s, 1280.0, 800.0).index == 0u32
+
+    // Committing and cancelling the scrubber return focus to the page.
+    let rail = rect(w, app_ui.scrubber_id())
+    let ry = rail.y + rail.h * 0.5
+    drag(mut w, mut s, rail.x + 4.0, ry, rail.x + rail.w * 0.5, ry)
+    assert w.focused() == app_ui.page_id()
+    let before_right = s.current_pos
+    key(mut w, mut s, .Right)
+    assert before_right.is_before(s.current_pos) && w.focused() == app_ui.page_id()
+    input(mut w, mut s, .Down { x: rail.x + 4.0, y: ry })
+    input(mut w, mut s, .Move { x: rail.x + rail.w * 0.25, y: ry })
+    key(mut w, mut s, .Escape)
+    assert s.scrub_preview.is_none() && w.focused() == app_ui.page_id()
+    input(mut w, mut s, .Up { x: rail.x + rail.w * 0.25, y: ry })
+    let after_cancel = s.current_pos
+    key(mut w, mut s, .Left)
+    assert s.current_pos.is_before(after_cancel) && w.focused() == app_ui.page_id()
+
+    // Dismissing a status notice returns focus to the page.
+    s.set_notice("Reader notice")
+    render(mut w, s)
+    press(mut w, mut s, root("notice").child("place").child("card").child("dismiss"))
+    assert s.status_notice.is_empty() && w.focused() == app_ui.page_id()
+    let before_down = s.current_pos
+    key(mut w, mut s, .Down)
+    assert before_down.is_before(s.current_pos) && w.focused() == app_ui.page_id()
+}
+
+test "macOS traffic-light clearance shifts the top-left control cleanly" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    s.macos_chrome = true
+    render(mut w, s)
+
+    // With nav closed, the reader's menu button clears the macOS traffic lights.
+    assert rect(w, app_ui.header_id("menu")).x >= app_ui.MACOS_TRAFFIC_LIGHT_INSET
+
+    // With nav docked, the nav panel's Library button clears the traffic lights while the reader's menu returns to normal padding.
+    s.nav_open = true
+    render(mut w, s)
+    let lib_btn = app_ui.nav_id(false).child("head").child("library").child("hit")
+    assert rect(w, lib_btn).x >= app_ui.MACOS_TRAFFIC_LIGHT_INSET
+    let reader_x = rect(w, root("body").child("reader")).x
+    let menu_pad = rect(w, app_ui.header_id("menu")).x - reader_x
+    assert menu_pad >= 0.0 && menu_pad < 20.0
+}
+
+test "embedded figures paginate cleanly with prose and update line_tops" {
+    let ch = core.Chapter {
+        title: "Diagrams"
+        paragraphs: ["Intro line.", "", "Caption below."]
+        images: [core.ChapterImage { para: 1u32, image_index: 0u32, alt: "Layered architecture" }]
+    }
+    let book_images: Vec<core.BookImage> = [
+        core.BookImage { key: "fig1.png", media_type: "image/png", bytes: [], width: 400u32, height: 200u32 }
+    ]
+    let v = ui.View.new<app_ui.Msg>(64u64, 1100.0, 760.0)
+    let m = app_ui.Metrics.of(mut v, ui.Font.sized(19.0, ui.FACE_USER))
+    let size = app_ui.PageBox { wrap_width: 600.0, page_h: 500.0, line_h: 30.0, opener_h: 80.0 }
+    let pages = app_ui.paginate_chapter_with_images(ch, 0u32, book_images.view_of(), [], size, m)
+    assert pages.len() == 1u64
+    assert pages[0u64].lines.len() == 2u64
+    assert pages[0u64].figures.len() == 1u64
+    assert pages[0u64].slots.len() == 3u64
+    let fig = pages[0u64].figures[0u64]
+    assert fig.draw_w == 400.0 && fig.draw_h == 200.0 && fig.card_h == 200.0 + app_ui.FIGURE_PAD * 2.0
+
+    // line_tops must account for PARA_GAP + figure card_h + PARA_GAP between line 0 and line 1.
+    let tops = app_ui.line_tops(pages[0u64], size)
+    assert tops.len() == 2u64
+    assert tops[0u64] == 80.0
+    assert tops[1u64] == 80.0 + 30.0 + app_ui.PARA_GAP + fig.card_h + app_ui.PARA_GAP
+
+    // When a tall figure does not fit below text on page 0, it moves cleanly to page 1 with its caption.
+    let tight = app_ui.PageBox { wrap_width: 600.0, page_h: 270.0, line_h: 30.0, opener_h: 80.0 }
+    let split = app_ui.paginate_chapter_with_images(ch, 0u32, book_images.view_of(), [], tight, m)
+    assert split.len() == 2u64
+    assert split[0u64].lines.len() == 1u64 && split[0u64].figures.is_empty()
+    assert split[1u64].figures.len() == 1u64 && split[1u64].lines.len() == 1u64
+    assert split[1u64].first_pos == core.ReadingPos { chapter: 0u32, para: 1u32 }
+}
+
+test "figures render as placeholders without GPU handles and as image nodes when uploaded" {
+    let book = core.Book {
+        id: "illustrated-book"
+        title: "Illustrated"
+        author: "Tester"
+        chapters: [
+            core.Chapter {
+                title: "Cover"
+                paragraphs: [""]
+                images: [core.ChapterImage { para: 0u32, image_index: 0u32, alt: "Front Cover" }]
+            },
+            core.Chapter {
+                title: "Chapter 1"
+                paragraphs: ["Before diagram.", "", "After diagram."]
+                images: [core.ChapterImage { para: 1u32, image_index: 1u32, alt: "Service Map" }]
+            },
+        ]
+        images: [
+            core.BookImage { key: "cover.jpg", media_type: "image/jpeg", bytes: [], width: 500u32, height: 700u32 },
+            core.BookImage { key: "map.svg", media_type: "image/svg+xml", bytes: [], width: 320u32, height: 180u32 },
+        ]
+    }
+    let s = with_book(book)
+    let w = open_scene(1100.0, 760.0)
+    render(mut w, s)
+    // Without GPU handles, the placeholder shows the figure's alt label cleanly.
+    assert all_text(s, 1100.0, 760.0).contains("Front Cover")
+    let fig0 = root("body").child("reader").child("frame").child("plane").child("text").child("column").child("lines").child("fig").index(0u64)
+    let r0 = rect(w, fig0)
+    assert r0.w > 100.0 && r0.h > 100.0
+
+    // Turning forward from a figure-only cover chapter moves cleanly into Chapter 1.
+    send(mut w, mut s, .TurnNext {
+        from_start: core.ReadingPos { chapter: 0u32, para: 0u32 }
+        from_end: core.ReadingPos { chapter: 0u32, para: 0u32 }
+        to: core.ReadingPos { chapter: 1u32, para: 0u32 }
+    })
+    assert s.current_pos.chapter == 1u32
+    // Uploading a GPU handle swaps the placeholder for a native image box.
+    s.set_image_texture(1u64, ui.ImageId { raw: 7u32 }, 640u32, 360u32)
+    render(mut w, s)
+    let img_node = fig0.child("card").child("img")
+    let ri = rect(w, img_node)
+    assert ri.w > 100.0 && ri.h > 50.0
+    assert !all_text(s, 1100.0, 760.0).contains("Service Map")
+}
+
+test "in-chapter headings and subtitles get distinct height, spacing, and orphan prevention" {
+    let ch = core.Chapter {
+        title: "Chapter 1"
+        paragraphs: ["Opening body line.", "Major Section", "Body under major.", "Minor Subtitle", "Body under minor."]
+        headings: [
+            core.ChapterHeading { para: 1u32, level: 2u8 },
+            core.ChapterHeading { para: 3u32, level: 3u8 },
+        ]
+    }
+    let book = core.Book { id: "subtitles-book", title: "Subtitles", author: "Tester", chapters: [ch] }
+    let s = with_book(book)
+    let w = open_scene(1100.0, 760.0)
+    render(mut w, s)
+
+    let r_body0 = rect(w, line_id(0u64))
+    let r_major = rect(w, line_id(1u64))
+    let r_body1 = rect(w, line_id(2u64))
+    let r_minor = rect(w, line_id(3u64))
+    let r_body2 = rect(w, line_id(4u64))
+
+    // Major heading is taller than body; extra gap above, tighter gap below so it hugs its section.
+    assert r_major.h > r_body0.h
+    assert r_minor.h >= r_body0.h
+    let gap_above_major = r_major.y - (r_body0.y + r_body0.h)
+    let gap_below_major = r_body1.y - (r_major.y + r_major.h)
+    assert gap_above_major > app_ui.PARA_GAP && gap_below_major < app_ui.PARA_GAP
+    let gap_above_minor = r_minor.y - (r_body1.y + r_body1.h)
+    let gap_below_minor = r_body2.y - (r_minor.y + r_minor.h)
+    assert gap_above_minor > app_ui.PARA_GAP && gap_below_minor < app_ui.PARA_GAP
+
+    // Orphan prevention: if a heading would sit alone at the bottom of a page, it moves with its body line.
+    let v = ui.View.new<app_ui.Msg>(64u64, 1100.0, 760.0)
+    let m = app_ui.Metrics.of(mut v, ui.Font.sized(19.0, ui.FACE_USER))
+    let tight = app_ui.PageBox {
+        wrap_width: 600.0
+        page_h: 165.0
+        line_h: 30.0
+        opener_h: 80.0
+        h1_line_h: 34.0
+        h2_line_h: 31.0
+    }
+    let split = app_ui.paginate_chapter(s.book.chapters[0u64], 0u32, tight, m)
+    assert split.len() >= 2u64
+    // Page 0 holds only the opening body line; "Major Section" moves to page 1 with "Body under major.".
+    assert split[0u64].lines.len() == 1u64 && split[0u64].lines[0u64].para == 0u32
+    assert split[1u64].lines[0u64].para == 1u32 && split[1u64].lines[0u64].heading_tier == 1u8
+    assert split[1u64].lines[1u64].para == 2u32 && split[1u64].lines[1u64].heading_tier == 0u8
+}
+
+test "inline styles, callout boxes, definition terms, and dominant-section TOC behave cleanly" {
+    let ch = core.Chapter {
+        title: "Preface"
+        paragraphs: [
+            "Italic",
+            "Indicates new terms.",
+            "Constant width",
+            "Used for code listings.",
+            "Tip",
+            "Helpful suggestion.",
+            "Note",
+            "General note.",
+        ]
+        headings: [
+            core.ChapterHeading { para: 4u32, level: 6u8 },
+            core.ChapterHeading { para: 6u32, level: 6u8 },
+        ]
+        styles: [
+            core.TextStyleSpan { para: 0u32, start: 0u64, end: 6u64, style: core.STYLE_ITALIC },
+            core.TextStyleSpan { para: 2u32, start: 0u64, end: 14u64, style: core.STYLE_CODE },
+        ]
+        blocks: [
+            core.ChapterBlock { para: 0u32, kind: .DefTerm },
+            core.ChapterBlock { para: 2u32, kind: .DefTerm },
+            core.ChapterBlock { para: 4u32, kind: .Callout, starts_group: true, ends_group: false },
+            core.ChapterBlock { para: 5u32, kind: .Callout, starts_group: false, ends_group: true },
+            core.ChapterBlock { para: 6u32, kind: .Callout, starts_group: true, ends_group: false },
+            core.ChapterBlock { para: 7u32, kind: .Callout, starts_group: false, ends_group: true },
+        ]
+    }
+    let toc: Vec<core.TocEntry> = [
+        core.TocEntry { title: "Conventions", chapter: 0u32, para: 0u32, end_chapter: 0u32, end_para: 2u32, depth: 0u8, parent: core.TOC_ROOT, subtree_end: 1u32, kind: .Section },
+        core.TocEntry { title: "Supplemental", chapter: 0u32, para: 2u32, end_chapter: 1u32, end_para: 0u32, depth: 0u8, parent: core.TOC_ROOT, subtree_end: 2u32, kind: .Section },
+    ]
+    let book = core.Book { id: "styled-book", title: "Styled", author: "Tester", chapters: [ch], toc }
+    let s = with_book(book)
+    let w = open_scene(1100.0, 760.0)
+    render(mut w, s)
+
+    // DefTerm pairs tightly with its description below it.
+    let r_dt = rect(w, line_id(0u64))
+    let r_dd = rect(w, line_id(1u64))
+    assert r_dd.y - (r_dt.y + r_dt.h) == app_ui.DEF_TERM_AFTER_GAP
+
+    // Callout lines carry a backdrop box and top/bottom caps while staying distinct from the next callout.
+    let r_tip_head = rect(w, line_id(4u64))
+    let r_tip_body = rect(w, line_id(5u64))
+    let r_note_head = rect(w, line_id(6u64))
+    assert r_tip_head.h > r_dd.h && r_tip_body.h > r_dd.h
+    assert r_note_head.y - (r_tip_body.y + r_tip_body.h) == app_ui.PARA_GAP
+
+    // Dominant-section TOC highlights "Supplemental" (6 lines) over "Conventions" (2 lines) on page 0,
+    // while an explicit jump to para 0 still highlights "Conventions".
+    let pages = pages_at(s, 1100.0, 760.0)
+    assert app_ui.active_entry_for_page(s.book.toc.view_of(), pages[0u64], core.ReadingPos { chapter: 0u32, para: 0u32 }) == .Some(1u32)
+    assert app_ui.active_entry_for_page(s.book.toc.view_of(), pages[0u64], core.ReadingPos { chapter: 0u32, para: 1u32 }) == .Some(0u32)
 }

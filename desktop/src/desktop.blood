@@ -89,7 +89,7 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
 }
 
 pub fn usage_text() -> str {
-    "Usage: read-read [options] [book.epub | book.txt | book.md ...]\n\nOptions:\n  --db <path>          Path to local SQLite library database\n  --check-update       Check GitHub Releases for a newer version and exit\n  --update             Download, verify, and install the latest macOS update\n  --no-update-check    Disable automatic startup update check\n  -V, --version        Show version information\n  -h, --help           Show this help message\n"
+    "Usage: read-read [options] [book.epub | book.txt | book.md ...]\n\nOptions:\n  --db <path>          Path to local SQLite library database\n  --check-update       Check GitHub Releases for a newer version and exit\n  --update             Download, verify, and install the latest macOS update\n  --no-update-check    Disable automatic startup update check\n  -V, --version        Show version information\n  -h, --help           Show this help message\n\nAI companion (these replace the choices made in Settings):\n  $AI_PROVIDER_ENV    openai or gemini\n  OPENAI_API_KEY, GEMINI_API_KEY    Key for that provider\n  OPENAI_MODEL, GEMINI_MODEL        Model, if not the default\n  $AI_BASE_URL_ENV    Another server that speaks the same protocol\n"
 }
 
 /// Resolves the default local SQLite path.
@@ -309,6 +309,8 @@ pub struct HostSession {
     blocked_bookmark_books: Set<str> = Set.new()
     /// The stored preferences could not be read, so they are left as they are.
     blocked_preferences: bool = false
+    /// The same for the stored companion settings.
+    blocked_ai_settings: bool = false
 }
 
 pub fn HostSession.new() -> HostSession {
@@ -374,6 +376,7 @@ pub fn HostSession.hydrate(
     open_paths: [str],
 ) -> app_ui.State needs { std.sys.Fs, std.sys.Clock } {
     let state = app_ui.State.for_desktop()
+    state.macos_chrome = std.os.macos()
     let prefs_notice = ""
     match (try store.load_preferences()) {
         .Ok(.Some(prefs)) => apply_preferences(mut state, prefs)
@@ -383,6 +386,19 @@ pub fn HostSession.hydrate(
             let msg = e.message()
             prefs_notice = "Saved reading settings could not be read, so changes to them will not be kept: $msg"
         }
+    }
+    match (try store.load_ai_settings()) {
+        .Ok(.Some(rec)) => if app_ui.AiProvider.from_str(rec.provider) is .Some(provider) {
+            state.ai = app_ui.AiSettings { provider, openai: provider_settings(rec.openai), gemini: provider_settings(rec.gemini) }
+        } else {
+            session.blocked_ai_settings = true
+        }
+        .Ok(.None) => ()
+        .Err(_) => session.blocked_ai_settings = true
+    }
+    if session.blocked_ai_settings {
+        let note = "Saved companion settings could not be read, so the companion is off and changes to it will not be kept."
+        prefs_notice = if prefs_notice.is_empty() { note } else { "$prefs_notice $note" }
     }
     let saved_books = try {
         store.list_books()?
@@ -766,6 +782,7 @@ priv fn has_pending_work(session: HostSession, state: app_ui.State) -> bool {
         if entry.history.len() > already || has_unsaved_bookmark(entry.bookmarks) { return true }
     }
     if state.prefs_dirty && !session.blocked_preferences { return true }
+    if state.ai_dirty && !session.blocked_ai_settings { return true }
     if !state.pending_remove_bookmarks.is_empty() { return true }
     has_unsaved_bookmark(state.bookmarks)
 }
@@ -788,6 +805,32 @@ priv fn HostSession.flush_preferences(
     let rec = preferences_record(state, session.next_timestamp())
     if (try store.save_preferences(rec)) is .Err(e) { return .Err(e.message()) }
     state.prefs_dirty = false
+    .Ok(())
+}
+
+priv fn provider_settings(r: storage.ProviderRecord) -> app_ui.ProviderSettings {
+    app_ui.ProviderSettings { model: r.model.clone(), base_url: r.base_url.clone(), key_saved: r.key_saved }
+}
+
+priv fn provider_record(p: app_ui.ProviderSettings) -> storage.ProviderRecord {
+    storage.ProviderRecord { model: p.model.clone(), base_url: p.base_url.clone(), key_saved: p.key_saved }
+}
+
+/// Stores changed companion settings. They stay marked as changed until that worked.
+priv fn HostSession.flush_ai_settings(
+    mut session: HostSession,
+    mut store: storage.Store,
+    mut state: app_ui.State,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    if !state.ai_dirty || session.blocked_ai_settings { return .Ok(()) }
+    let rec = storage.AiSettingsRecord {
+        provider: state.ai.provider.as_str()
+        openai: provider_record(state.ai.openai)
+        gemini: provider_record(state.ai.gemini)
+        updated_at: session.next_timestamp()
+    }
+    if (try store.save_ai_settings(rec)) is .Err(e) { return .Err(e.message()) }
+    state.ai_dirty = false
     .Ok(())
 }
 
@@ -899,6 +942,9 @@ pub fn HostSession.flush_dirty(
     let active_id = state.book.id.clone()
 
     if session.flush_preferences(mut store, mut state) is .Err(msg) { save_err = msg }
+    if session.flush_ai_settings(mut store, mut state) is .Err(msg) {
+        if save_err.is_empty() { save_err = msg }
+    }
     if session.flush_bookmarks(mut store, mut state) is .Err(msg) {
         if save_err.is_empty() { save_err = msg }
     }
@@ -1092,6 +1138,8 @@ pub fn HostSession.step_effects(
             state.set_notice("No local file path is stored for \"$title\".")
         } else if session.open_saved_file_book(mut store, mut state, target_id, path, title, false) is .Err(msg) {
             state.set_notice(move msg)
+        } else if state.screen is .Reader {
+            state.focus_pending = true
         }
         changed = true
     }
@@ -1106,10 +1154,16 @@ pub fn HostSession.step_effects(
         match (try ui.desktop.open_files(opts)) {
             .Ok(.Some(paths)) => {
                 let last_err = ""
+                let opened_any = false
                 for path in paths {
                     if session.import_file(mut store, mut state, path) is .Err(msg) {
                         last_err = msg
+                    } else {
+                        opened_any = true
                     }
+                }
+                if opened_any && state.screen is .Reader {
+                    state.focus_pending = true
                 }
                 if !last_err.is_empty() { state.set_notice(move last_err) }
             }
@@ -1127,37 +1181,204 @@ pub fn HostSession.step_effects(
     changed
 }
 
-/// The face slot `app_ui` draws serif headings in; `ui.FACE_USER` holds the text face.
-priv const SERIF_BOLD_FACE: u8 = ui.FACE_USER + 1u8
 priv const WEIGHT_REGULAR: u8 = 0u8
 priv const WEIGHT_SEMIBOLD: u8 = 2u8
+priv const WEIGHT_BOLD: u8 = 3u8
 
 /// Serif families to read in, best first. The toolkit draws an unknown family as sans.
 priv fn serif_families() -> Vec<str> {
     ["Georgia", "Charter", "Noto Serif", "Liberation Serif", "DejaVu Serif", "Times New Roman"]
 }
 
-priv fn use_serif(mut r: ui.app.Runner<u8, app_ui.Msg>, family: str) needs { ui.WindowHost } {
-    r.font(ui.FACE_USER, family, WEIGHT_REGULAR)
-    r.font(SERIF_BOLD_FACE, family, WEIGHT_SEMIBOLD)
+priv fn italic_for_serif(family: str) -> str {
+    match family {
+        "Georgia" => "Georgia-Italic"
+        "Charter" => "Charter-Italic"
+        "Times New Roman" => "TimesNewRomanPS-ItalicMT"
+        "Liberation Serif" => "LiberationSerif-Italic"
+        "DejaVu Serif" => "DejaVuSerif-Italic"
+        _ => "Georgia-Italic"
+    }
 }
 
-/// Settles on the first serif family that the open window can load.
-priv fn use_installed_serif(mut r: ui.app.Runner<u8, app_ui.Msg>) needs { ui.WindowHost } {
-    let handle = r.window_handle(0u8)
-    for family in serif_families() {
-        let name = std.bytes.of_str(family)
-        if ui.WindowHost.font(handle, ui.FACE_USER.to_u64(), name.view_of(), WEIGHT_REGULAR.to_u64()) == 1u64 {
-            use_serif(mut r, family)
+priv fn bold_italic_for_serif(family: str) -> str {
+    match family {
+        "Georgia" => "Georgia-BoldItalic"
+        "Charter" => "Charter-BoldItalic"
+        "Times New Roman" => "TimesNewRomanPS-BoldItalicMT"
+        "Liberation Serif" => "LiberationSerif-BoldItalic"
+        "DejaVu Serif" => "DejaVuSerif-BoldItalic"
+        _ => "Georgia-BoldItalic"
+    }
+}
+
+priv fn use_serif(mut r: ui.app.Runner<u8, app_ui.Msg>, family: str) needs { ui.WindowHost } {
+    r.font(app_ui.FACE_SERIF_REGULAR, family, WEIGHT_REGULAR)
+    r.font(app_ui.FACE_SERIF_BOLD, family, WEIGHT_SEMIBOLD)
+    r.font(app_ui.FACE_SERIF_ITALIC, italic_for_serif(family), WEIGHT_REGULAR)
+    r.font(app_ui.FACE_SERIF_BOLD_ITALIC, bold_italic_for_serif(family), WEIGHT_BOLD)
+}
+
+priv fn use_default_reader_fonts(mut r: ui.app.Runner<u8, app_ui.Msg>) needs { ui.WindowHost } {
+    use_serif(mut r, "Georgia")
+    r.font(app_ui.FACE_SANS_ITALIC, "HelveticaNeue-Italic", WEIGHT_REGULAR)
+    r.font(app_ui.FACE_SANS_BOLD_ITALIC, "HelveticaNeue-BoldItalic", WEIGHT_BOLD)
+    r.font(app_ui.FACE_MONO_ITALIC, "Menlo-Italic", WEIGHT_REGULAR)
+    r.font(app_ui.FACE_MONO_BOLD, "Menlo-Bold", WEIGHT_BOLD)
+}
+
+priv fn register_first_font(
+    mut r: ui.app.Runner<u8, app_ui.Msg>,
+    handle: u64,
+    slot: u8,
+    weight: u8,
+    candidates: [str],
+) needs { ui.WindowHost } {
+    for name in candidates {
+        let raw = std.bytes.of_str(name)
+        if ui.WindowHost.font(handle, slot.to_u64(), raw.view_of(), weight.to_u64()) == 1u64 {
+            r.font(slot, name, weight)
             return
         }
     }
 }
 
-priv fn window_spec(s: app_ui.State) -> ui.app.WindowSpec {
-    let spec = ui.app.WindowSpec.standard(1100.0, 760.0)
-    spec.theme = if s.theme.is_light() { .Light } else { .Dark }
-    spec
+/// Settles on the first installed serif, sans-italic, and mono-style faces the open window can load.
+priv fn use_installed_serif(mut r: ui.app.Runner<u8, app_ui.Msg>) needs { ui.WindowHost } {
+    let handle = r.window_handle(0u8)
+    for family in serif_families() {
+        let name = std.bytes.of_str(family)
+        if ui.WindowHost.font(handle, app_ui.FACE_SERIF_REGULAR.to_u64(), name.view_of(), WEIGHT_REGULAR.to_u64()) == 1u64 {
+            use_serif(mut r, family)
+            break
+        }
+    }
+    register_first_font(mut r, handle, app_ui.FACE_SANS_ITALIC, WEIGHT_REGULAR, ["HelveticaNeue-Italic", "Arial-ItalicMT", "LiberationSans-Italic", "DejaVuSans-Oblique"])
+    register_first_font(mut r, handle, app_ui.FACE_SANS_BOLD_ITALIC, WEIGHT_BOLD, ["HelveticaNeue-BoldItalic", "Arial-BoldItalicMT", "LiberationSans-BoldItalic", "DejaVuSans-BoldOblique"])
+    register_first_font(mut r, handle, app_ui.FACE_MONO_ITALIC, WEIGHT_REGULAR, ["Menlo-Italic", "CourierNewPS-ItalicMT", "LiberationMono-Italic", "DejaVuSansMono-Oblique"])
+    register_first_font(mut r, handle, app_ui.FACE_MONO_BOLD, WEIGHT_BOLD, ["Menlo-Bold", "CourierNewPS-BoldMT", "LiberationMono-Bold", "DejaVuSansMono-Bold"])
+}
+
+/// Native macOS window actions and image/SVG decoding not exposed by `ui.WindowHost`.
+priv extern service MacWindowActions {
+    @target(os = "macos", os = "linux", os = "windows")
+    fn titlebar_double_click() = "read_read_macos_titlebar_double_click"
+}
+
+/// The "Settings…" item in the macOS app menu.
+priv extern service MacSettingsMenu {
+    @target(os = "macos", os = "linux", os = "windows")
+    fn install() -> i32 = "read_read_macos_settings_menu"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn take_request() -> u32 = "read_read_macos_take_settings_request"
+}
+
+pub extern service MacImageDecode {
+    @target(os = "macos", os = "linux", os = "windows")
+    fn decode_image(
+        data: [u8],
+        max_dim: u32,
+        mut dims_out: [u32],
+        mut rgba_out: [u8],
+    ) -> u64 = "read_read_macos_decode_image"
+}
+
+/// Decoded straight-alpha sRGB RGBA8 image ready for GPU texture upload.
+pub struct DecodedImage {
+    tex_w: u32
+    tex_h: u32
+    nat_w: u32
+    nat_h: u32
+    rgba: Vec<u8>
+}
+
+priv const MAX_DECODED_IMAGE_DIM: u32 = 2048u32
+priv const MAX_CHAPTER_UPLOADED_IMAGES: u64 = 128u64
+
+/// Decodes a raster image (PNG, JPEG, GIF, WebP, BMP, TIFF, HEIC) or SVG into RGBA8 pixels.
+pub fn decode_book_image(bytes: [u8]) -> Option<DecodedImage> needs { MacImageDecode } {
+    if bytes.is_empty() { return .None }
+    let dims: [u32; 4] = [0u32; 4]
+    let empty: Vec<u8> = []
+    let needed = MacImageDecode.decode_image(bytes, MAX_DECODED_IMAGE_DIM, mut dims, mut empty)
+    if needed == 0u64 || dims[0] == 0u32 || dims[1] == 0u32 { return .None }
+    let rgba: Vec<u8> = [0u8 for _ in 0u64..needed]
+    let written = MacImageDecode.decode_image(bytes, MAX_DECODED_IMAGE_DIM, mut dims, mut rgba)
+    if written != needed || dims[0] == 0u32 || dims[1] == 0u32 { return .None }
+    let nat_w = if dims[2] > 0u32 { dims[2] } else { dims[0] }
+    let nat_h = if dims[3] > 0u32 { dims[3] } else { dims[1] }
+    .Some(DecodedImage { tex_w: dims[0], tex_h: dims[1], nat_w, nat_h, rgba })
+}
+
+priv struct ActiveChapterTextures {
+    book_id: str = ""
+    chapter: u32 = std.u32.MAX
+    handles: Vec<ui.ImageId> = []
+}
+
+priv fn ActiveChapterTextures.release_all(mut tex: ActiveChapterTextures, window_handle: u64) needs { ui.WindowHost } {
+    if window_handle != 0u64 {
+        for h in tex.handles {
+            if !h.is_none() { let _ = ui.WindowHost.release_image(window_handle, h.raw.to_u64()) }
+        }
+    }
+    tex.handles = []
+    tex.book_id = ""
+    tex.chapter = std.u32.MAX
+}
+
+/// Ensures GPU textures are uploaded for every figure in the active chapter (releasing prior
+/// chapter textures so GPU image slots stay bounded across large illustrated books).
+priv fn ActiveChapterTextures.sync(
+    mut tex: ActiveChapterTextures,
+    window_handle: u64,
+    mut state: app_ui.State,
+) -> bool needs { ui.WindowHost, MacImageDecode } {
+    if window_handle == 0u64 { return false }
+    let chapter = app_ui.shown_pos(state).chapter
+    if tex.book_id == state.book.id && tex.chapter == chapter { return false }
+    let had_any = !tex.handles.is_empty() || !state.image_handles.is_empty()
+    tex.release_all(window_handle)
+    state.clear_image_textures()
+    tex.book_id = state.book.id.clone()
+    tex.chapter = chapter
+    if state.book.images.is_empty() || chapter.to_u64() >= state.book.chapters.len() {
+        return had_any
+    }
+    let ch = state.book.chapters[chapter.to_u64()]
+    if ch.images.is_empty() { return had_any }
+    let uploaded: Set<u32> = Set.new()
+    for cimg in ch.images {
+        if tex.handles.len() >= MAX_CHAPTER_UPLOADED_IMAGES { break }
+        let idx = cimg.image_index
+        if uploaded.contains(idx) || idx.to_u64() >= state.book.images.len() { continue }
+        let _ = uploaded.insert(idx)
+        let img = state.book.images[idx.to_u64()]
+        let .Some(decoded) = decode_book_image(img.bytes.view_of()) else { continue }
+        let raw_id = ui.WindowHost.image(
+            window_handle,
+            0u64,
+            decoded.rgba.view_of(),
+            decoded.tex_w.to_u64(),
+            decoded.tex_h.to_u64(),
+        )
+        if raw_id != 0u64 {
+            let handle = ui.ImageId { raw: raw_id.to_u32() }
+            tex.handles.push(handle)
+            state.set_image_texture(idx.to_u64(), handle, decoded.nat_w, decoded.nat_h)
+        }
+    }
+    had_any || !tex.handles.is_empty()
+}
+
+/// Declarative window chrome and theme for the desktop host.
+pub fn window_spec(s: app_ui.State) -> ui.app.WindowSpec {
+    let toolbar: ui.app.Toolbar = if std.os.macos() { .Unified { sidebar_w: 0.0 } } else { .None }
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size { w: 1100.0, h: 760.0 }, toolbar }
+        theme: if s.theme.is_light() { .Light } else { .Dark }
+    }
 }
 
 priv fn write_cli_out(text: str) -> u8 needs { std.sys.Stdio } {
@@ -1216,7 +1437,7 @@ priv fn run_cli_apply_update(db_path: str) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, MacWindowActions, MacSettingsMenu, MacImageDecode, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } {
         let raw_args = std.os.args()
         let cli = try {
             parse_cli_args(raw_args.view_of())?
@@ -1269,6 +1490,8 @@ pub fn main() -> u8 {
 
         let session = HostSession.new()
         let state = session.hydrate(mut store, cli.open_paths.view_of())
+        let account = CompanionAccount.new(env_companion_setup(), key_service(custom_db_abs))
+        let _ = account.show(mut state)
         let stamp_path_opt = default_updater_state_path()
         let relaunch_bundle: Option<str> = .None
         let open_failed = false
@@ -1299,6 +1522,12 @@ pub fn main() -> u8 {
                 }
             }
 
+            // Replies have a worker of their own, so a download never holds one up.
+            let job_ch = std.sync.Channel.unbounded<ReplyJob>()
+            let reply_ch = std.sync.Channel.unbounded<ReplyEvent>()
+            let reply_task = fork { reply_worker(job_ch, reply_ch) }
+            let desk = ReplyDesk.new(.NotReady { problem: "" }, reply_timeout())
+
             let available_manifest: Option<ReleaseManifest> = .None
             let update_in_flight = false
             let promote_check_to_manual = false
@@ -1324,10 +1553,14 @@ pub fn main() -> u8 {
 
             let r = ui.app.Runner.open<u8, app_ui.Msg>()
             defer r.close()
-            use_serif(mut r, "Georgia")
+            use_default_reader_fonts(mut r)
             let serif_checked = false
-            // Reading keys work from the start, and again after a book opens from the library.
-            let focus_reader = true
+            // Readable once "Settings…" is chosen in the macOS app menu.
+            let settings_fd: i32 = -1i32
+            let chapter_textures = ActiveChapterTextures {}
+            // Return from the first turn immediately so installed serif metrics, chapter
+            // textures, and initial reader focus apply before blocking on user input.
+            r.wake_now()
             while r.next(
                 mut state,
                 |s: app_ui.State, mut sh: ui.app.Shell<u8, app_ui.Msg>| {
@@ -1335,6 +1568,8 @@ pub fn main() -> u8 {
                     if update_in_flight {
                         sh.every("update_poll", std.time.millis(200i64), .UpdatePoll)
                     }
+                    if settings_fd >= 0i32 { sh.fd(settings_fd, .ReplyPoll) }
+                    if s.awaited_reply() != 0u64 { sh.every("reply_poll", std.time.millis(50i64), .ReplyPoll) }
                 },
                 |_id: u8, s: app_ui.State, mut v: ui.View<app_ui.Msg>| {
                     app_ui.draw(s, mut v)
@@ -1345,14 +1580,15 @@ pub fn main() -> u8 {
                     open_failed = true
                     break
                 }
+                let ui_changed = false
                 if !serif_checked {
                     serif_checked = true
                     use_installed_serif(mut r)
+                    settings_fd = MacSettingsMenu.install()
                     // Window opened cleanly after DB hydration: safe to remove previous-version backup.
                     let _cleaned_prev = cleanup_previous_bundle(db_path)
+                    ui_changed = true
                 }
-
-                let ui_changed = false
                 // Deliver completed background update checks or installs without blocking UI.
                 while res_ch.try_recv() is .Ok(ev) {
                     update_in_flight = false
@@ -1398,6 +1634,8 @@ pub fn main() -> u8 {
                     }
                     ui_changed = true
                 }
+
+                if deliver_replies(mut state, reply_ch) { ui_changed = true }
 
                 // Manual "Check for updates" trigger from UI.
                 if state.pending_check_update {
@@ -1448,13 +1686,33 @@ pub fn main() -> u8 {
                     ui_changed = true
                 }
 
-                let reading = state.screen is .Reader
-                if focus_reader && reading {
-                    focus_reader = false
-                    if !r.send(mut state, 0u8, .FocusReader, app_ui.on) { focus_reader = true }
+                // Native macOS titlebar double-click (zoom or minimize per System Settings).
+                if app_ui.take_titlebar_double_click(mut state) {
+                    if std.os.macos() {
+                        MacWindowActions.titlebar_double_click()
+                    }
+                }
+
+                if MacSettingsMenu.take_request() != 0u32 && state.settings_tab.is_none() {
+                    if r.send(mut state, 0u8, .OpenSettings { tab: .Appearance }, app_ui.on) { ui_changed = true }
+                }
+
+                if app_ui.take_focus_msg(mut state) is .Some(msg) {
+                    if r.send(mut state, 0u8, move msg, app_ui.on) {
+                        ui_changed = true
+                    } else {
+                        state.focus_pending = true
+                    }
                 }
                 if session.step_effects(mut store, mut state) {
-                    focus_reader = focus_reader || (!reading && state.screen is .Reader)
+                    ui_changed = true
+                }
+                if account.apply_key_change(mut state) { ui_changed = true }
+                if account.show(mut state) { ui_changed = true }
+                // After the effects, which may have changed the open book.
+                if state.has_reply_request() { desk.setup = account.resolve(mut state) }
+                if desk.dispatch(mut state, job_ch) { ui_changed = true }
+                if chapter_textures.sync(r.window_handle(0u8), mut state) {
                     ui_changed = true
                 }
                 if ui_changed {
@@ -1462,11 +1720,17 @@ pub fn main() -> u8 {
                     r.wake_now()
                 }
             }
+            chapter_textures.release_all(r.window_handle(0u8))
 
-            // Stop background worker cleanly before leaving scope.
+            // Stop the background workers cleanly before leaving scope.
             cancel_src.cancel()
+            desk.close()
             req_ch.close()
+            job_ch.close()
             worker.join_ok()
+            reply_task.join_ok()
+            std.sync.Channel.close_drain(move job_ch, |move job: ReplyJob| discard_job(move job))
+            std.sync.Channel.release(move reply_ch)
             std.sync.Channel.release(move req_ch)
             std.sync.Channel.release(move res_ch)
         }

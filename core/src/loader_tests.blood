@@ -609,3 +609,175 @@ test "a parsed EPUB never leaks unread text" {
     let h = core.ReadingHorizon.at(book, core.ReadingPos { chapter: 0, para: 1, byte_offset: 2 })
     assert h.is_valid(core.load_epub_bytes(raw, "other title")?)
 }
+
+// --- embedded images and inline SVG drawings ---
+
+priv fn fake_png(w: u32, h: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x89PNG\r\n\x1A\n")
+    // IHDR chunk length (13) + "IHDR" + width + height + bit depth/color/etc.
+    b.push_bytes(b"\x00\x00\x00\x0DIHDR")
+    b.push_byte(((w >> 24u32) & 0xFFu32).to_u8())
+    b.push_byte(((w >> 16u32) & 0xFFu32).to_u8())
+    b.push_byte(((w >> 8u32) & 0xFFu32).to_u8())
+    b.push_byte((w & 0xFFu32).to_u8())
+    b.push_byte(((h >> 24u32) & 0xFFu32).to_u8())
+    b.push_byte(((h >> 16u32) & 0xFFu32).to_u8())
+    b.push_byte(((h >> 8u32) & 0xFFu32).to_u8())
+    b.push_byte((h & 0xFFu32).to_u8())
+    b.push_bytes(b"\x08\x06\x00\x00\x00\x00\x00\x00\x00")
+    b.into_vec()
+}
+
+priv fn fake_jpeg(w: u16, h: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // SOI + SOF0 (length 11: 2 + 1 + 2 + 2 + 1 + 3) + EOI
+    b.push_bytes(b"\xFF\xD8\xFF\xC0\x00\x0B\x08")
+    b.push_byte(((h >> 8u16) & 0xFFu16).to_u8())
+    b.push_byte((h & 0xFFu16).to_u8())
+    b.push_byte(((w >> 8u16) & 0xFFu16).to_u8())
+    b.push_byte((w & 0xFFu16).to_u8())
+    b.push_bytes(b"\x01\x01\x11\x00\xFF\xD9")
+    b.into_vec()
+}
+
+priv struct BinFile {
+    path: str
+    bytes: Vec<u8>
+}
+
+priv fn epub_with_media(chapters: [str], media: [BinFile], extra_manifest: str) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    a.put("mimetype", "application/epub+zip", .Stored)?
+    a.put("META-INF/container.xml", CONTAINER, .Deflated)?
+    let manifest = extra_manifest.clone()
+    let spine = ""
+    for i in 0..chapters.len() {
+        let n = i + 1
+        manifest.push(item("c$n", "text/c$n.xhtml", XHTML))
+        spine.push("<itemref idref=\"c$n\"/>")
+        a.put("OEBPS/text/c$n.xhtml", chapters[i], .Deflated)?
+    }
+    a.put("OEBPS/content.opf", package(manifest, spine), .Deflated)?
+    for m in media { a.put(m.path, m.bytes.view_of(), .Deflated)? }
+    a.to_bytes()
+}
+
+test "image dimension sniffing handles PNG, JPEG, GIF, WebP, BMP and SVG" {
+    let png = fake_png(640u32, 480u32)
+    assert core.sniff_image_dimensions(png.view_of(), "") == (640u32, 480u32)
+    assert core.sniff_image_media_type(png.view_of(), "", "") == "image/png"
+
+    let jpg = fake_jpeg(1024u16, 768u16)
+    assert core.sniff_image_dimensions(jpg.view_of(), "") == (1024u32, 768u32)
+    assert core.sniff_image_media_type(jpg.view_of(), "", "") == "image/jpeg"
+
+    let gif = b"GIF89a\x40\x01\xF0\x00\x00\x00\x00"
+    assert core.sniff_image_dimensions(gif, "") == (320u32, 240u32)
+
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 210\"><rect width=\"100\" height=\"50\"/></svg>"
+    assert core.sniff_image_dimensions(svg, "image/svg+xml") == (420u32, 210u32)
+
+    let svg_wh = b"<svg width=\"300pt\" height=\"150pt\"><circle cx=\"10\" cy=\"10\" r=\"5\"/></svg>"
+    assert core.sniff_image_dimensions(svg_wh, "image/svg+xml") == (400u32, 200u32)
+}
+
+test "EPUB extracts img figures, svg cover wrappers, and inline SVG drawings" {
+    let cover = fake_jpeg(600u16, 900u16)
+    let fig = fake_png(520u32, 310u32)
+    let pixel = fake_png(1u32, 1u32)
+    let ch_cover = page("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 600 900\"><title>Book Cover</title><image xlink:href=\"../images/cover.jpg\" width=\"600\" height=\"900\"/></svg>")
+    let ch_body = page(
+        "<h1>Architecture</h1><p>Before diagram.</p><figure><img src=\"../images/fig1.png\" alt=\"Layered diagram\"/><figcaption>Figure 1.</figcaption></figure><img src=\"../images/pixel.png\"/><svg viewBox=\"0 0 400 200\"><title>Service Graph</title><rect x=\"10\" y=\"10\" width=\"120\" height=\"60\"/><text x=\"20\" y=\"40\">API</text></svg><p>After drawing.</p><p>Reuse:</p><img src=\"../images/fig1.png\" alt=\"Again\"/>"
+    )
+    let manifest = item("img-cover", "images/cover.jpg", "image/jpeg")
+    manifest.push(item("img-fig1", "images/fig1.png", "image/png"))
+    manifest.push(item("img-pixel", "images/pixel.png", "image/png"))
+    let raw = epub_with_media(
+        [ch_cover, ch_body],
+        [
+            BinFile { path: "OEBPS/images/cover.jpg", bytes: cover },
+            BinFile { path: "OEBPS/images/fig1.png", bytes: fig },
+            BinFile { path: "OEBPS/images/pixel.png", bytes: pixel },
+        ],
+        manifest,
+    )?
+    let book = core.load_epub_bytes(raw, "Arch")?
+    // Cover image-only chapter + body chapter.
+    assert book.chapters.len() == 2u64
+    // 3 distinct images: cover.jpg, fig1.png (deduplicated), and inline SVG (1x1 pixel skipped).
+    assert book.images.len() == 3u64
+    assert book.images[0].media_type == "image/jpeg" && book.images[0].width == 600u32 && book.images[0].height == 900u32
+    assert book.images[1].media_type == "image/png" && book.images[1].width == 520u32 && book.images[1].height == 310u32
+    assert book.images[2].media_type == "image/svg+xml" && book.images[2].width == 400u32 && book.images[2].height == 200u32
+    assert std.text.from_utf8_lossy(book.images[2].bytes.view_of()).contains("xmlns=\"http://www.w3.org/2000/svg\"")
+
+    // Cover chapter has 1 empty paragraph mapped to image 0.
+    assert book.chapters[0].paragraphs.len() == 1u64 && book.chapters[0].paragraphs[0] == ""
+    assert book.chapters[0].images.len() == 1u64
+    assert book.chapters[0].images[0].image_index == 0u32 && book.chapters[0].images[0].alt == "Book Cover"
+
+    // Body chapter paragraphs: Before diagram. | "" (fig1) | Figure 1. | "" (svg) | After drawing. | Reuse: | "" (fig1)
+    assert paras(book, 1) == "Before diagram.||Figure 1.||After drawing.|Reuse:|"
+    assert book.chapters[1].images.len() == 3u64
+    assert book.chapters[1].image_at(1u32) == .Some(core.ChapterImage { para: 1u32, image_index: 1u32, alt: "Layered diagram" })
+    assert book.chapters[1].image_at(3u32) == .Some(core.ChapterImage { para: 3u32, image_index: 2u32, alt: "Service Graph" })
+    assert book.chapters[1].image_at(6u32) == .Some(core.ChapterImage { para: 6u32, image_index: 1u32, alt: "Again" })
+
+    // Spoiler safety: reading up to before "After drawing." never leaks unread prose or SVG text.
+    let h = core.ReadingHorizon.at(book, core.ReadingPos { chapter: 1u32, para: 4u32, byte_offset: 0u64 })
+    assert h.is_valid(book)
+    let ctx = core.build_spoiler_safe_context(book, h, .None, 4096u64)
+    assert ctx.allowed_excerpt == "Before diagram.\n\nFigure 1."
+    assert !ctx.allowed_excerpt.contains("After drawing.")
+    assert !ctx.allowed_excerpt.contains("API")
+}
+
+test "EPUB and Markdown preserve section heading and subtitle levels on chapters" {
+    let epub_raw = epub_body(
+        "<h1>Chapter One</h1><p class=\"subtitle\">An Architectural Primer</p><p>Opening prose.</p><h2>Core Principles</h2><p>Details.</p><h3>Trade-offs</h3><h4>Edge Cases</h4><p>Closing.</p>"
+    )?
+    let eb = core.load_epub_bytes(epub_raw, "Sub")?
+    assert eb.chapters[0].title == "Chapter One"
+    assert eb.chapters[0].heading_level(0u32) == 3u8
+    assert eb.chapters[0].heading_level(1u32) == 0u8
+    assert eb.chapters[0].heading_level(2u32) == 2u8
+    assert eb.chapters[0].heading_level(3u32) == 0u8
+    assert eb.chapters[0].heading_level(4u32) == 3u8
+    assert eb.chapters[0].heading_level(5u32) == 4u8
+    assert eb.chapters[0].heading_level(6u32) == 0u8
+
+    let md = txt("# Book\n\n## Chapter One\n\nIntro.\n\n### Major Section\n\nBody.\n\n#### Subsection\n\nMore.")?
+    assert md.chapters[0].heading_level(0u32) == 0u8
+    assert md.chapters[0].heading_level(1u32) == 2u8
+    assert md.chapters[0].heading_level(2u32) == 0u8
+    assert md.chapters[0].heading_level(3u32) == 3u8
+    assert md.chapters[0].heading_level(4u32) == 0u8
+}
+
+test "EPUB extracts inline italic, bold, monospace spans and semantic block roles" {
+    let body = "<h1>Conventions</h1><dl><dt><em>Italic</em></dt><dd>Indicates new terms.</dd><dt><code>Constant width</code></dt><dd>Used for <strong><em>bold italic</em></strong> and <code>var</code>.</dd></dl><div data-type=\"tip\"><h6>Tip</h6><p>Helpful hint.</p></div><div data-type=\"note\"><h6>Note</h6><p>General note.</p></div><blockquote><p>A quote.</p></blockquote><pre>fn main() {}</pre>"
+    let book = core.load_epub_bytes(epub_body(body)?, "Conv")?
+    let ch = book.chapters[0]
+    assert ch.paragraphs[0] == "Italic"
+    assert ch.style_at(0u32, 0u64) == core.STYLE_ITALIC
+    assert ch.block_at(0u32) == .Some(core.ChapterBlock { para: 0u32, kind: .DefTerm })
+
+    assert ch.paragraphs[2] == "Constant width"
+    assert ch.style_at(2u32, 0u64) == core.STYLE_CODE
+    assert ch.block_at(2u32) == .Some(core.ChapterBlock { para: 2u32, kind: .DefTerm })
+
+    // "Used for bold italic and var."
+    assert ch.paragraphs[3] == "Used for bold italic and var."
+    assert ch.style_at(3u32, 0u64) == 0u8
+    assert ch.style_at(3u32, 9u64) == (core.STYLE_BOLD | core.STYLE_ITALIC)
+    assert ch.style_at(3u32, 25u64) == core.STYLE_CODE
+
+    // Separate callout groups for Tip (paras 4..5) and Note (paras 6..7).
+    assert ch.block_at(4u32) == .Some(core.ChapterBlock { para: 4u32, kind: .Callout, starts_group: true, ends_group: false })
+    assert ch.block_at(5u32) == .Some(core.ChapterBlock { para: 5u32, kind: .Callout, starts_group: false, ends_group: true })
+    assert ch.block_at(6u32) == .Some(core.ChapterBlock { para: 6u32, kind: .Callout, starts_group: true, ends_group: false })
+    assert ch.block_at(7u32) == .Some(core.ChapterBlock { para: 7u32, kind: .Callout, starts_group: false, ends_group: true })
+    assert ch.block_at(8u32) == .Some(core.ChapterBlock { para: 8u32, kind: .Quote, starts_group: true, ends_group: true })
+    assert ch.block_at(9u32) == .Some(core.ChapterBlock { para: 9u32, kind: .CodeBlock, starts_group: true, ends_group: true })
+}

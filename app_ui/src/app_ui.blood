@@ -120,6 +120,8 @@ pub enum Msg {
     FocusReader
     Page { event: PageEvent }
     ToggleChrome
+    PointerActivity { time_ns: u64 }
+    ChromeIdle { token: u64 }
     ClearSelection
     DismissTop { sheet: bool }
 
@@ -127,12 +129,24 @@ pub enum Msg {
     SetNav { open: bool, solo: bool }
     SetCompanion { open: bool, solo: bool }
     ChooseTab { tab: NavTab }
+    /// Shows or hides the contents tools, then moves the keyboard to `focus`.
+    SetFind { open: bool, focus: ui.Id }
     FilterChanged { value: str }
     ToggleMaskAhead
     SetFold { entry: u32, open: bool }
     ToggleSettings
     CloseSettings
     Set { setting: Setting }
+
+    // The settings screen.
+    OpenSettings { tab: SettingsTab }
+    CloseSettingsScreen
+    ChooseProvider { provider: AiProvider }
+    ModelChanged { value: str }
+    ServerChanged { value: str }
+    KeyEdited { edit: SecretEdit }
+    SaveKey
+    RemoveKey
 
     // Bookmarks.
     AddBookmark { pos: core.ReadingPos, excerpt: str }
@@ -147,6 +161,13 @@ pub enum Msg {
     KeyIdeas
     InputChanged { value: str }
     Send
+    /// Stops the reply that is arriving, keeping what is there on screen but not saving it.
+    StopReply
+    /// Asks the question of a stopped or failed reply again.
+    RetryReply
+    DismissReply
+    /// Wakes the host while a reply is arriving.
+    ReplyPoll
 
     // The library.
     OpenLibrary { close_sheet: bool }
@@ -165,6 +186,9 @@ pub enum Msg {
     RequestInstallUpdate
     DismissUpdate
     UpdatePoll
+
+    // Desktop window titlebar double-click (pure UI message; native zoom/minimize lives in desktop/).
+    TitlebarDoubleClick
 }
 
 pub struct Exchange {
@@ -288,10 +312,16 @@ pub struct State {
     panel_open: bool = false
     last_panel: SidePane = .Nav
     chrome_visible: bool = true
+    /// Token of the active auto-hide timer started on pointer movement, or `0` when none.
+    chrome_idle_token: u64 = 0u64
+    /// Timestamp of the last throttled pointer move that reset the idle timer.
+    last_pointer_ns: u64 = 0u64
     settings_open: bool = false
     prefs_dirty: bool = false
 
     nav_tab: NavTab = .Contents
+    /// The filter, "Go to" and "Hide titles ahead" are shown above the contents list.
+    toc_find_open: bool = false
     toc_filter: str = ""
     toc_mask_ahead: bool = false
     /// Entries folded or unfolded by hand, by index into the table of contents.
@@ -306,6 +336,20 @@ pub struct State {
 
     input: str = ""
     history: Vec<Exchange> = []
+    assistant: Assistant = .Offline
+    /// The section of the settings screen that is open.
+    settings_tab: Option<SettingsTab> = Option.None
+    ai: AiSettings = AiSettings {}
+    /// The companion was set up outside the app, so `ai` has no effect.
+    ai_from_env: bool = false
+    /// `ai` changed since the host last stored it.
+    ai_dirty: bool = false
+    key_field: SecretField = SecretField {}
+    /// What became of the last key change.
+    key_note: str = ""
+    pending_key: Option<KeyChange> = Option.None
+    /// The question being answered, or the last one that did not finish.
+    live: Option<LiveReply> = Option.None
     screen: Screen = .Reader
     library: Vec<LibraryEntry> = []
     library_query: str = ""
@@ -315,7 +359,10 @@ pub struct State {
     pending_delete_book_id: Option<str> = Option.None
     status_notice: str = ""
     desktop_mode: bool = false
+    /// Running inside a macOS desktop window whose traffic lights sit in the top-left corner.
+    macos_chrome: bool = false
     pending_open_picker: bool = false
+    pending_titlebar_double_click: bool = false
     pending_load_book_id: Option<str> = Option.None
     update_status: UpdateStatus = .Idle
     update_dismissed_version: str = ""
@@ -328,6 +375,10 @@ pub struct State {
     persisted_history_count: u64 = 0u64
     /// `std.hot` handle of the page layout cache, or `0` to lay out every frame.
     layout_cache: u64 = 0u64
+    /// Host-uploaded GPU textures indexed by `core.BookImage` index for the active book.
+    image_handles: Vec<ui.ImageId> = []
+    /// Decoded natural `(width, height)` pixel dimensions supplied by the host when known.
+    image_sizes: Vec<(u32, u32)> = []
 }
 
 /// `pos` moved to the nearest position that exists in `book`.
@@ -498,13 +549,38 @@ priv fn State.activate(
     s.armed_mark = .None
     s.settings_open = false
     s.toc_folds = Map.new()
+    s.toc_find_open = false
     s.toc_filter = ""
     s.go_to = ""
     s.go_to_failed = false
     s.input = ""
     s.pending_load_book_id = .None
     s.status_notice = ""
+    s.image_handles = []
+    s.image_sizes = []
     s.screen = .Reader
+    drop_stale_reply(mut s)
+}
+
+/// Clears host-uploaded image handles and decoded dimensions on `State`.
+pub fn State.clear_image_textures(mut s: State) {
+    s.image_handles = []
+    s.image_sizes = []
+}
+
+/// Records an uploaded GPU texture and natural pixel size for `s.book.images[index]`.
+pub fn State.set_image_texture(mut s: State, index: u64, handle: ui.ImageId, width: u32, height: u32) {
+    let need = index + 1u64
+    if s.image_handles.len() < need {
+        s.image_handles.reserve(need - s.image_handles.len())
+        while s.image_handles.len() < need { s.image_handles.push(ui.ImageId.none()) }
+    }
+    if s.image_sizes.len() < need {
+        s.image_sizes.reserve(need - s.image_sizes.len())
+        while s.image_sizes.len() < need { s.image_sizes.push((0u32, 0u32)) }
+    }
+    s.image_handles[index] = handle
+    s.image_sizes[index] = (width, height)
 }
 
 priv fn activate_book_inner(
@@ -698,9 +774,16 @@ pub fn take_file_picker_request(mut s: State) -> bool {
     true
 }
 
+/// Polls and clears a pending titlebar double-click request from the UI.
+pub fn take_titlebar_double_click(mut s: State) -> bool {
+    if !s.pending_titlebar_double_click { return false }
+    s.pending_titlebar_double_click = false
+    true
+}
+
 /// Whether something lies over the page that has the keyboard to itself.
 priv fn page_obstructed(s: State) -> bool {
-    if s.screen != Screen.Reader || s.settings_open || s.catch_up.is_some() { return true }
+    if s.screen != Screen.Reader || s.settings_open || s.settings_tab.is_some() || s.catch_up.is_some() { return true }
     // Only a drawn frame tells whether an open panel covers the page or stands beside it.
     (s.nav_open || s.panel_open) && page_covered(s.layout_cache)
 }

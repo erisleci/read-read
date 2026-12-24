@@ -71,7 +71,7 @@ jobs:
         run: blood check
 
       - name: Lint all workspace packages
-        run: blood lint core storage app_ui desktop ui_preview sync_srv
+        run: blood lint core storage ai app_ui desktop ui_preview sync_srv
 
       - name: Run Blood unit tests
         run: blood test

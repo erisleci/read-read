@@ -1,0 +1,211 @@
+namespace app_ui.tests
+
+/// The first sample with its opening page confirmed, and a provider to ask.
+priv fn asking_state(mut w: ui.Scene<app_ui.Msg>) -> app_ui.State {
+    let s = app_ui.State.default()
+    s.assistant = .Ready { provider: "OpenAI", model: "gpt-4o-mini" }
+    render(mut w, s)
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    s
+}
+
+priv fn ended_with(s: app_ui.State, part: str) -> bool {
+    let .Some(live) = s.live else { return false }
+    match live.phase {
+        .Failed { message } => message.contains(part)
+        .Stopped => part == "stopped"
+        _ => false
+    }
+}
+
+test "a reply streams into the panel and joins the history when complete" {
+    let w = open_scene(1280.0, 800.0)
+    let s = asking_state(mut w)
+    send(mut w, mut s, .InputChanged { value: "Why the tide?" })
+    send(mut w, mut s, .Send)
+    let id = s.awaited_reply()
+    assert id != 0u64 && s.panel_open && s.input.is_empty() && s.history.is_empty()
+    let .Some(r) = s.take_reply_request() else { assert false; return }
+    assert r.id == id && r.prompt.contains("Why the tide?") && s.take_reply_request().is_none()
+
+    let entry = app_ui.companion_id(false).child("composer").child("entry")
+    assert w.control(entry.child("stop")).is_some() && w.rect_of(entry.child("send")).is_none()
+    let log = app_ui.companion_id(false).child(s.book.id).child("chat_scroll").child("log")
+    assert w.rect_of(log.child("live").child("waiting")).is_some() && w.rect_of(log.child("empty")).is_none()
+
+    assert s.append_reply(id, "One.\n\nTwo\u{7}") && s.append_reply(id, " tides.\r\n")
+    render(mut w, s)
+    assert w.rect_of(log.child("live").child("answer").index(1u64)).is_some() && s.history.is_empty()
+
+    // Another question waits its turn, and what was typed stays.
+    send(mut w, mut s, .InputChanged { value: "Next?" })
+    for ask in [app_ui.Msg.Send, app_ui.Msg.Recap, app_ui.Msg.RetryReply, app_ui.Msg.DismissReply] { send(mut w, mut s, ask.clone()) }
+    assert s.awaited_reply() == id && s.input == "Next?" && s.status_notice.contains("current reply")
+
+    let before = s.dirty_seq
+    assert s.finish_reply(id) && s.live.is_none() && s.dirty_seq > before
+    assert s.history.len() == 1u64 && s.history[0u64].answer == "One.\n\nTwo tides."
+    // It is over, so nothing more can be added.
+    assert !s.append_reply(id, "late") && !s.finish_reply(id) && !s.fail_reply(id, "late")
+    assert s.history.len() == 1u64 && s.live.is_none()
+}
+
+test "stop, retry and dismiss work from the panel" {
+    for window in [(1280.0f32, 800.0f32), (420.0f32, 760.0f32)] {
+        let (vw, vh) = window
+        let sheet = vw < 900.0
+        let w = open_scene(vw, vh)
+        let s = asking_state(mut w)
+        send(mut w, mut s, .Recap)
+        let first = s.awaited_reply()
+        assert s.append_reply(first, "Half of")
+        render(mut w, s)
+        press(mut w, mut s, app_ui.companion_id(sheet).child("composer").child("entry").child("stop"))
+        assert s.awaited_reply() == 0u64 && ended_with(s, "stopped") && s.history.is_empty()
+        assert !s.append_reply(first, " a reply") && !s.finish_reply(first)
+
+        press(mut w, mut s, app_ui.live_reply_id(sheet, s.book.id, "retry"))
+        let second = s.awaited_reply()
+        assert second != 0u64 && second != first && s.take_reply_request().is_some()
+        // The stopped reply is not this one, although the question is the same.
+        assert !s.append_reply(first, "old") && !s.finish_reply(first)
+        assert s.fail_reply(second, "Could not reach OpenAI.")
+        render(mut w, s)
+        press(mut w, mut s, app_ui.live_reply_id(sheet, s.book.id, "dismiss"))
+        assert s.live.is_none() && s.history.is_empty()
+    }
+}
+
+test "a late reply never lands in another book" {
+    let w = open_scene(1280.0, 800.0)
+    let s = asking_state(mut w)
+    let first_book = s.book.id.clone()
+    send(mut w, mut s, .Recap)
+    let id = s.awaited_reply()
+    assert s.append_reply(id, "About the first book")
+
+    // Looking at the library is not leaving the book.
+    send(mut w, mut s, .OpenLibrary { close_sheet: false })
+    assert s.awaited_reply() == id
+    send(mut w, mut s, .SelectBook { index: 1u64 })
+    assert s.book.id != first_book && s.live.is_none() && s.awaited_reply() == 0u64
+    assert !s.append_reply(id, "late") && !s.finish_reply(id)
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    send(mut w, mut s, .Recap)
+    let other = s.awaited_reply()
+    assert other != id && !s.append_reply(id, "late") && !s.finish_reply(id) && !s.fail_reply(id, "late")
+    assert s.append_reply(other, "About the second") && s.finish_reply(other)
+
+    send(mut w, mut s, .SelectBook { index: 0u64 })
+    assert s.history.is_empty() && s.live.is_none()
+    for e in s.library {
+        for x in e.history { assert e.id != first_book && x.answer == "About the second" }
+    }
+}
+
+test "opening the same book again keeps its reply, unless its horizon is gone" {
+    let w = open_scene(1280.0, 800.0)
+    let s = asking_state(mut w)
+    let (book, horizon) = (s.book.clone(), s.horizon.clone())
+    send(mut w, mut s, .Recap)
+    let id = s.awaited_reply()
+    s.open_loaded_book(book.clone(), "sample", "", core.ReadingPos {}, horizon, [])
+    assert s.awaited_reply() == id && s.finish_reply(id) && ended_with(s, "empty")
+    s.open_loaded_book(book.clone(), "sample", "", core.ReadingPos {}, core.ReadingHorizon { book_id: book.id.clone(), parser_version: core.PARSER_VERSION }, [])
+    assert s.live.is_none()
+
+    // Removing the open book takes its reply along.
+    let txt = std.bytes.of_str("# Fog\n\nFirst line.\n\nSecond line.")
+    assert app_ui.import_file_bytes(mut s, std.bytes.of_str("fog.txt").view_of(), txt.view_of())
+    render(mut w, s)
+    press(mut w, mut s, app_ui.footer_id("mark"))
+    send(mut w, mut s, .Recap)
+    let last = s.awaited_reply()
+    assert last != 0u64
+    send(mut w, mut s, .RemoveBook { id: s.book.id.clone() })
+    assert s.awaited_reply() == 0u64 && !s.append_reply(last, "late")
+}
+
+test "a withheld passage is asked about only once it has been read" {
+    let w = open_scene(1280.0, 800.0)
+    let s = app_ui.State.default()
+    s.assistant = .Ready { provider: "OpenAI", model: "m" }
+    s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { byte_offset: 20u64 })
+    select_range(mut w, mut s, 0u32, 0u32, 4u64, 22u64)
+    send(mut w, mut s, .WhoIs)
+    assert ended_with(s, "past your horizon") && s.take_reply_request().is_none()
+    let .Some(live) = s.live else { assert false; return }
+    assert live.exchange.selection.is_empty() && !live.exchange.question.contains("Ansel")
+
+    // Other questions still go out, without the passage.
+    send(mut w, mut s, .InputChanged { value: "Where are we?" })
+    send(mut w, mut s, .Send)
+    let .Some(r) = s.take_reply_request() else { assert false; return }
+    assert !r.prompt.contains("Ansel Quay") && !r.prompt.contains("<selection>") && r.prompt.contains("left out")
+    send(mut w, mut s, .StopReply)
+
+    send(mut w, mut s, .WhoIs)
+    s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { para: 1u32 })
+    send(mut w, mut s, .ClearSelection)
+    send(mut w, mut s, .RetryReply)
+    let .Some(again) = s.take_reply_request() else { assert false; return }
+    assert again.prompt.contains("<selection>\ntown of Ansel Quay\n</selection>")
+}
+
+test "runaway and empty replies are failures" {
+    let w = open_scene(1280.0, 800.0)
+    let s = asking_state(mut w)
+    send(mut w, mut s, .Recap)
+    let id = s.awaited_reply()
+    let block = ""
+    for _ in 0u64..1024u64 { block.push("word") }
+    let sent: u64 = 0u64
+    while s.awaited_reply() == id && sent < 100u64 {
+        let _ = s.append_reply(id, block)
+        sent += 1u64
+    }
+    assert sent == 5u64 && ended_with(s, "too long")
+    send(mut w, mut s, .RetryReply)
+    let next = s.awaited_reply()
+    assert s.append_reply(next, " \n ") && s.finish_reply(next) && ended_with(s, "empty")
+    assert s.history.is_empty()
+}
+
+test "the panel says who receives the question, and its reply states fit" {
+    let modes: Vec<(app_ui.Assistant, str)> = [
+        (.Offline, "Nothing is sent"),
+        (.Unconfigured { problem: "No AI provider is set up. Set READ_READ_AI_PROVIDER to openai or gemini, and reopen." }, "Nothing is sent"),
+        (.Ready { provider: "Google Gemini", model: "gemini-2.5-flash" }, "Google Gemini (gemini-2.5-flash) receives"),
+    ]
+    for m in modes {
+        let (mode, part) = m
+        for t in [app_ui.Theme.Light, app_ui.Theme.Moonrise] {
+            for window in [(1280.0f32, 800.0f32), (420.0f32, 760.0f32), (900.0f32, 420.0f32)] {
+                let (vw, vh) = window
+                let sheet = vw < 900.0
+                for step in 0u64..4u64 {
+                    let w = open_scene(vw, vh)
+                    let s = app_ui.State.default()
+                    s.theme = t
+                    s.assistant = mode.clone()
+                    s.panel_open = true
+                    s.last_panel = .Companion
+                    s.horizon = core.ReadingHorizon.at(s.book, core.ReadingPos { para: 1u32, byte_offset: 9u64 })
+                    assert app_ui.assistant_note(s).contains(part)
+                    if step > 0u64 { send(mut w, mut s, .Recap) }
+                    if step > 1u64 { let _ = s.append_reply(s.awaited_reply(), "First paragraph of a reply that is long enough to wrap in the panel.\n\n- Second") }
+                    if step > 2u64 { let _ = s.fail_reply(s.awaited_reply(), "Google Gemini has reached its rate limit or quota for this key. Wait a little, then try again.") }
+                    render(mut w, s)
+                    assert w.rect_of(app_ui.companion_id(sheet).child("composer").child("receiver")).is_some()
+                    let theme: ui.tokens.Theme = if t.is_light() { .Light } else { .Dark }
+                    for f in ui.lint_layout(w, ui.LayoutLintConfig { theme }) {
+                        if f.rule is .SiblingOverlap && f.rect.w == 44.0 && f.rect.h > 44.0 { continue }
+                        // The question bubble hugs its text, whose lines are drawn in wider boxes.
+                        if f.rule is .PillPadAsymmetry { continue }
+                        assert "$part $vw $step ${f.rule.slug()} ${f.detail} ${f.rect.x} ${f.rect.y} ${f.rect.w} ${f.rect.h}" == ""
+                    }
+                }
+            }
+        }
+    }
+}

@@ -10,6 +10,8 @@ pub const MAX_VISIBLE_TOC_ROWS: u64 = 250u64
 /// would leave the list no room.
 priv const SHORT_NAV_H: f32 = 460.0
 
+priv const FIND_W: f32 = 52.0
+
 @derive(Copy, Eq)
 pub enum TocStatus {
     /// Everything in the entry is confirmed.
@@ -62,6 +64,48 @@ pub fn active_entry(toc: [core.TocEntry], pos: core.ReadingPos) -> Option<u32> {
     found
 }
 
+/// The active TOC entry for a visible page. When the reader jumped to an explicit anchor
+/// inside the page (`page.first_pos < shown`), honors that exact anchor; otherwise selects
+/// the dominant section covering the most content on the page (breaking ties in favor of the
+/// top section) so short sections that start and end mid-page are never skipped.
+pub fn active_entry_for_page(toc: [core.TocEntry], page: PageSlice, shown: core.ReadingPos) -> Option<u32> {
+    if page.first_pos.is_before(shown) || (page.lines.is_empty() && page.figures.is_empty()) {
+        return active_entry(toc, shown)
+    }
+    let chapter = page.first_pos.chapter
+    let entries: Vec<u32> = []
+    let counts: Vec<u64> = []
+    for line in page.lines {
+        let pos = core.ReadingPos { chapter, para: line.para, byte_offset: line.start_byte }
+        if active_entry(toc, pos) is .Some(e) {
+            tally_entry(mut entries, mut counts, e)
+        }
+    }
+    for fig in page.figures {
+        let pos = core.ReadingPos { chapter, para: fig.para, byte_offset: 0u64 }
+        if active_entry(toc, pos) is .Some(e) {
+            tally_entry(mut entries, mut counts, e)
+        }
+    }
+    if entries.is_empty() { return active_entry(toc, shown) }
+    let best_ix: u64 = 0u64
+    for i in 1u64..entries.len() {
+        if counts[i] > counts[best_ix] { best_ix = i }
+    }
+    .Some(entries[best_ix])
+}
+
+priv fn tally_entry(mut entries: Vec<u32>, mut counts: Vec<u64>, entry: u32) {
+    for i in 0..entries.len() {
+        if entries[i] == entry {
+            counts[i] += 1u64
+            return
+        }
+    }
+    entries.push(entry)
+    counts.push(1u64)
+}
+
 priv fn is_ancestor(toc: [core.TocEntry], i: u64, of: Option<u32>) -> bool {
     let .Some(leaf) = of else { return false }
     leaf.to_u64() > i && leaf.to_u64() < toc[i].subtree_end.to_u64()
@@ -75,8 +119,12 @@ priv fn toc_status(book: core.Book, horizon: core.ReadingHorizon, e: core.TocEnt
 
 /// The lines of the contents tree for the current filter, folds and position.
 pub fn toc_rows(s: State, toc: [core.TocEntry]) -> TocRows {
+    toc_rows_for_active(s, toc, active_entry(toc, shown_pos(s)))
+}
+
+/// The lines of the contents tree with an explicit active entry (e.g. dominant section on page).
+pub fn toc_rows_for_active(s: State, toc: [core.TocEntry], active: Option<u32>) -> TocRows {
     let truncated = false
-    let active = active_entry(toc, shown_pos(s))
     let needle = fold_case(s.toc_filter.trim())
 
     // With a filter, keep the matches and everything above them.
@@ -207,16 +255,23 @@ priv fn small_number(digits: str) -> Option<u64> {
     .Some(n)
 }
 
-/// The first words of a page, for its bookmark.
+/// The first words of a page, for its bookmark (falling back to figure alt text on image-only pages).
 priv fn page_excerpt(book: core.Book, page: PageSlice) -> str {
     let out = ""
+    let chapter = page.first_pos.chapter.to_u64()
     for line in page.lines {
-        let chapter = page.first_pos.chapter.to_u64()
         let text: view str = book.chapters[chapter].paragraphs[line.para.to_u64()][line.start_byte..line.end_byte]
         let words = text.trim()
         if words.is_empty() { continue }
         out = if out.is_empty() { words } else { "$out $words" }
         if out.len() >= 60u64 { break }
+    }
+    if out.is_empty() && !page.figures.is_empty() && chapter < book.chapters.len() {
+        if book.chapters[chapter].image_at(page.figures[0u64].para) is .Some(cimg) {
+            out = if !cimg.alt.is_empty() { cimg.alt.clone() } else { "Illustration" }
+        } else {
+            out = "Illustration"
+        }
     }
     if out.len() <= 90u64 { return out }
     let cut = out.floor_char_boundary(90u64)
@@ -229,8 +284,15 @@ priv fn page_excerpt(book: core.Book, page: PageSlice) -> str {
 pub fn nav_panel(s: State, mut v: ui.View<Msg>, l: ReaderLayout, pages: [PageSlice], index: u32, width: f32, um: UiMetrics, look: Look) {
     let sheet = l.nav is .Sheet
     let short = l.vh < SHORT_NAV_H
+    let head_left: f32 = if s.macos_chrome { MACOS_TRAFFIC_LIGHT_INSET } else { 12.0 }
     v.col("nav", ui.Box { w: fixed(width), h: .Fill, style: look.panel }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, h: fixed(if short { 44.0 } else { HEADER_H }), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.row("head", ui.Box {
+            w: .Fill
+            h: fixed(if short { 44.0 } else { HEADER_H })
+            gap: 8.0
+            align: .Center
+            pad: ui.Insets { left: head_left, top: 0.0, right: 12.0, bottom: 0.0 }
+        }) { mut v =>
             v.stack("library", ui.Box { w: fixed(96.0), h: fixed(36.0) }) { mut v =>
                 v.button_box("hit", "Library", .Fill, .Fill, look.hit, .OpenLibrary { close_sheet: sheet })
                 v.text_box("label", "← Library", fixed(96.0), fixed(36.0), look.glyph_quiet)
@@ -239,6 +301,7 @@ pub fn nav_panel(s: State, mut v: ui.View<Msg>, l: ReaderLayout, pages: [PageSli
             v.spacer("gap", .Fill, fixed(1.0))
             icon_button(mut v, "close", "Close contents", "×", 36.0, 36.0, look.glyph, look, .SetNav { open: false, solo: l.solo })
         }
+        on_titlebar_double_click(mut v)
         let body = NavBody { inner: width - 24.0, sheet, compact: l.compact, short }
         if short {
             v.scroll("nav_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -281,9 +344,9 @@ priv fn nav_body(s: State, mut v: ui.View<Msg>, b: NavBody, pages: [PageSlice], 
         marks_tab(s, mut v, b, pages[index.to_u64()], um, look)
     } else if s.book.toc.is_empty() {
         let flat = core.chapter_toc(s.book)
-        contents_tab(s, mut v, b, flat, pages, um, look)
+        contents_tab(s, mut v, b, flat, pages, index, um, look)
     } else {
-        contents_tab(s, mut v, b, s.book.toc, pages, um, look)
+        contents_tab(s, mut v, b, s.book.toc, pages, index, um, look)
     }
 }
 
@@ -292,23 +355,36 @@ priv fn tab_button(mut v: ui.View<Msg>, key: str, label: str, w: f32, on: bool, 
     if on { v.describe(ui.SELECTED, "") }
 }
 
-priv fn contents_tab(s: State, mut v: ui.View<Msg>, b: NavBody, toc: Vec<core.TocEntry>, pages: [PageSlice], um: UiMetrics, look: Look) {
+priv fn contents_tab(s: State, mut v: ui.View<Msg>, b: NavBody, toc: Vec<core.TocEntry>, pages: [PageSlice], index: u32, um: UiMetrics, look: Look) {
     let inner = b.inner
-    let found = toc_rows(s, toc.view_of())
-    let active = active_entry(toc.view_of(), shown_pos(s))
+    let active = if index.to_u64() < pages.len() {
+        active_entry_for_page(toc.view_of(), pages[index.to_u64()], shown_pos(s))
+    } else {
+        active_entry(toc.view_of(), shown_pos(s))
+    }
+    let found = toc_rows_for_active(s, toc.view_of(), active)
     v.col("contents", ui.Box { w: .Fill, h: if b.short { .Hug } else { .Fill } }) { mut v =>
         v.col("tools", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+            let ids = contents_tools_id(nav_id(b.sheet), b.short)
+            let close: Msg = .SetFind { open: false, focus: ids.child("place").child("find") }
+            v.row("place", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                one_line(mut v, "trail", breadcrumb(s, toc.view_of(), active), inner - FIND_W - 8.0, 18.0, um.strong, look.accent)
+                let toggle: Msg = if s.toc_find_open { close.clone() } else { .SetFind { open: true, focus: ids.child("find").child("filter") } }
+                v.button_box("find", "Find", fixed(FIND_W), fixed(36.0), if s.toc_find_open { look.button_on } else { look.ghost }, move toggle)
+                if s.toc_find_open { v.describe(ui.EXPANDED, "") }
+            }
+            if !s.toc_find_open { return }
             v.stack("find", ui.Box { w: .Fill, h: fixed(36.0) }) { mut v =>
-                v.field("filter", "Filter contents", s.toc_filter, ui.FieldSpec { h: fixed(36.0), style: look.field }, |move value: str| -> Msg { .FilterChanged { value } })
-                field_hint(mut v, s.toc_filter, "Filter contents", look)
+                v.field("filter", "Filter contents", s.toc_filter, ui.FieldSpec { h: fixed(36.0), style: if s.toc_filter.is_empty() { look.field_empty } else { look.field } }, |move value: str| -> Msg { .FilterChanged { value } })
+                v.on_key(.Escape, ui.Mods {}, close.clone())
             }
             let target = parse_go_to(s, pages, s.go_to)
             v.row("go", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                 let go: Msg = if target is .Some(to) { .Jump { to, close_sheet: b.sheet } } else { .GoToFailed }
                 v.stack("place", ui.Box { w: .Fill, h: fixed(36.0) }) { mut v =>
-                    v.field("to", "Go to 4, 37% or ch 2", s.go_to, ui.FieldSpec { h: fixed(36.0), style: look.field }, |move value: str| -> Msg { .GoToChanged { value } })
+                    v.field("to", "Go to 4, 37% or ch 2", s.go_to, ui.FieldSpec { h: fixed(36.0), style: if s.go_to.is_empty() { look.field_empty } else { look.field } }, |move value: str| -> Msg { .GoToChanged { value } })
                     v.on_key(.Enter, ui.Mods {}, go.clone())
-                    field_hint(mut v, s.go_to, "Go to 4, 37% or ch 2", look)
+                    v.on_key(.Escape, ui.Mods {}, close.clone())
                 }
                 if s.go_to.trim().is_empty() {
                     off_button(mut v, "submit", "Go", 44.0, 36.0, look)
@@ -323,8 +399,6 @@ priv fn contents_tab(s: State, mut v: ui.View<Msg>, b: NavBody, toc: Vec<core.To
             }
             v.button_box("mask", if s.toc_mask_ahead { "✓ Hide titles ahead" } else { "Hide titles ahead" }, fixed(150.0), fixed(28.0), if s.toc_mask_ahead { look.button_on } else { look.button }, .ToggleMaskAhead)
             v.describe_switch(s.toc_mask_ahead)
-            let trail = breadcrumb(s, toc.view_of(), active)
-            if !trail.is_empty() { one_line(mut v, "trail", trail, inner, 18.0, um.strong, look.accent) }
         }
         rule(mut v, "rule", look)
         // A panel that scrolls as a whole leaves its list no scroll of its own.
@@ -351,7 +425,7 @@ priv fn contents_list(s: State, mut v: ui.View<Msg>, b: NavBody, toc: Vec<core.T
     }
     if found.truncated { list_note(mut v, "more", "Only the first $TOC_MATCHES_MAX matches are listed.", inner, um, look) }
     let shown = found.rows.len()
-    if shown < found.total { list_note(mut v, "capped", "Showing $shown of ${found.total} entries — use filter to narrow", inner, um, look) }
+    if shown < found.total { list_note(mut v, "capped", "Showing $shown of ${found.total} entries. Use Find to narrow them.", inner, um, look) }
 }
 
 /// A line above or below a list about what it leaves out.
@@ -409,7 +483,7 @@ priv fn marks_tab(s: State, mut v: ui.View<Msg>, b: NavBody, page: PageSlice, um
             if s.bookmarks_quarantined { text_lines(mut v, "read_only", BOOKMARKS_READ_ONLY, inner * 0.94, 18.0, um.label, look.label) }
             if saved {
                 off_button(mut v, "add", "✓ This page is marked", inner, 36.0, look)
-            } else if page.lines.is_empty() || s.bookmarks_quarantined {
+            } else if (page.lines.is_empty() && page.figures.is_empty()) || s.bookmarks_quarantined {
                 off_button(mut v, "add", "Add bookmark here", inner, 36.0, look)
             } else {
                 v.button_box("add", "Add bookmark here", fixed(inner), fixed(36.0), look.button, .AddBookmark { pos: page.first_pos, excerpt: page_excerpt(s.book, page) })

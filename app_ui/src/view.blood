@@ -4,6 +4,16 @@ namespace app_ui
 priv const DRAG_START: f32 = 5.0
 priv const RAIL_PAD: f32 = 24.0
 priv const EDGE_W: f32 = 44.0
+/// Minimum interval between idle-timer resets while chrome is already visible (400 ms).
+priv const POINTER_THROTTLE_NS: u64 = 400_000_000u64
+
+priv fn pointer_activity_reply(s: State, time_ns: u64) -> ui.Reply<Msg> {
+    if !s.chrome_visible || time_ns == 0u64 || time_ns >= s.last_pointer_ns + POINTER_THROTTLE_NS {
+        .Send(.PointerActivity { time_ns })
+    } else {
+        .Pass
+    }
+}
 
 // ---- Ids other files and tests focus or look up ------------------------------------------------
 
@@ -46,8 +56,20 @@ pub fn companion_id(sheet: bool) -> ui.Id {
     if sheet { ui.key("root").child("companion_sheet").child("companion") } else { ui.key("root").child("body").child("companion") }
 }
 
+/// `retry` or `dismiss` on a reply that did not finish.
+pub fn live_reply_id(sheet: bool, book_id: str, name: str) -> ui.Id {
+    companion_id(sheet).child(book_id).child("chat_scroll").child("log").child("live").child("actions").child(name)
+}
+
 pub fn nav_id(sheet: bool) -> ui.Id {
     if sheet { ui.key("root").child("nav_sheet").child("nav") } else { ui.key("root").child("body").child("nav") }
+}
+
+/// What sits above the contents list: the `place` row, and the tools its Find button shows.
+/// `nav` is the panel from `nav_id`, and `short` is whether it scrolls as a whole.
+pub fn contents_tools_id(nav: ui.Id, short: bool) -> ui.Id {
+    let body = if short { nav.child("nav_scroll").child("all") } else { nav }
+    body.child("contents").child("tools")
 }
 
 pub fn composer_id(sheet: bool) -> ui.Id { companion_id(sheet).child("composer").child("entry").child("ask").child("question") }
@@ -103,6 +125,57 @@ priv fn next_msg(turn: PageTurn) -> Option<Msg> {
     if turn.next is .Some(to) { .Some(.TurnNext { from_start: turn.start, from_end: turn.end, to }) } else { .None }
 }
 
+/// Binds non-conflicting page-turn arrow and paging keys on the last declared control.
+priv fn bind_page_arrows(mut v: ui.View<Msg>, turn: PageTurn) {
+    if next_msg(turn) is .Some(msg) {
+        v.on_key(.Right, ui.Mods {}, msg.clone())
+        v.on_key(.Down, ui.Mods {}, msg.clone())
+        v.on_key(.PageDown, ui.Mods {}, msg.clone())
+    }
+    if prev_msg(turn) is .Some(msg) {
+        v.on_key(.Left, ui.Mods {}, msg.clone())
+        v.on_key(.Up, ui.Mods {}, msg.clone())
+        v.on_key(.PageUp, ui.Mods {}, msg.clone())
+    }
+}
+
+priv fn on_pointer_move(mut v: ui.View<Msg>, s: State) {
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        match ev.kind {
+            .Move => pointer_activity_reply(s, ev.time_ns)
+            _ => .Pass
+        }
+    })
+}
+
+/// An icon button in the reader chrome that still turns pages on arrow and paging keys.
+priv fn reader_icon_button(s: State, mut v: ui.View<Msg>, key: str, name: str, glyph: str, w: f32, h: f32, ink: ui.StyleId, look: Look, turn: PageTurn, move msg: Msg) {
+    v.stack(key, ui.Box { w: fixed(w), h: fixed(h) }) { mut v =>
+        v.button_box("hit", name, .Fill, .Fill, look.hit, move msg)
+        on_pointer_move(mut v, s)
+        bind_page_arrows(mut v, turn)
+        v.text_box("glyph", glyph, fixed(w), fixed(h), ink)
+        v.decorative()
+    }
+}
+
+/// Geometrically centered three-bar menu button so it aligns dead-center with macOS traffic lights and text labels.
+priv fn hamburger_button(s: State, mut v: ui.View<Msg>, key: str, name: str, shown: bool, w: f32, h: f32, look: Look, turn: PageTurn, move msg: Msg) {
+    v.stack(key, ui.Box { w: fixed(w), h: fixed(h) }) { mut v =>
+        v.button_box("hit", name, .Fill, .Fill, look.hit, move msg)
+        on_pointer_move(mut v, s)
+        bind_page_arrows(mut v, turn)
+        if shown {
+            v.col("glyph", ui.Box { w: fixed(w), h: fixed(h), gap: 3.5, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                v.rect("b1", ui.Box { w: fixed(15.0), h: fixed(1.5), style: look.menu_bar })
+                v.rect("b2", ui.Box { w: fixed(15.0), h: fixed(1.5), style: look.menu_bar })
+                v.rect("b3", ui.Box { w: fixed(15.0), h: fixed(1.5), style: look.menu_bar })
+            }
+        }
+    }
+}
+
 // ---- Pointer input on the page ------------------------------------------------------------------
 
 /// Everything the page plane needs to turn a point into a place in the text.
@@ -113,22 +186,31 @@ priv struct PageHit {
 }
 
 /// The line under `y`, counted from the top of the text, or the nearest one when `near`.
-priv fn line_under(hit: PageHit, y: f32, line_h: f32, near: bool) -> Option<u64> {
+priv fn line_under(hit: PageHit, y: f32, size: PageBox, near: bool) -> Option<u64> {
     let best: Option<u64> = .None
     for i in 0..hit.tops.len() {
-        if y >= hit.tops[i] && y < hit.tops[i] + line_h { return .Some(i) }
+        let lh = line_height_for(hit.page.lines[i].heading_tier, size)
+        if y >= hit.tops[i] && y < hit.tops[i] + lh { return .Some(i) }
         if near && (y >= hit.tops[i] || i == 0u64) { best = .Some(i) }
     }
     best
 }
 
 /// The character boundary of `text[from..to]` nearest to `x` points from its left edge.
-priv fn byte_at_x(m: Metrics, text: str, from: u64, to: u64, x: f32) -> u64 {
+priv fn byte_at_x(pm: PageMetrics, ch: core.Chapter, line: PageLine, x: f32) -> u64 {
+    let text: view str = ch.paragraphs[line.para.to_u64()]
     let left: f32 = 0.0
-    let at = from
+    let at = line.start_byte
+    let to = line.end_byte
+    let styled = line.block_kind != .CodeBlock && ch.has_styles_in(line.para, at, to)
+    let base_m = pm.for_style(line.heading_tier, line.block_kind, 0u8)
     while at < to {
         let d = std.text.decode_char(text, at)
-        let w = m.char_width(d.c)
+        let w = if styled {
+            pm.for_style(line.heading_tier, line.block_kind, ch.style_at(line.para, at)).char_width(d.c)
+        } else {
+            base_m.char_width(d.c)
+        }
         if x < left + w * 0.5 { return at }
         left += w
         at += d.len
@@ -136,42 +218,52 @@ priv fn byte_at_x(m: Metrics, text: str, from: u64, to: u64, x: f32) -> u64 {
     to
 }
 
-/// The width of `text[from..to]`, without copying it.
-priv fn span_width(m: Metrics, text: str, from: u64, to: u64) -> f32 {
+/// The width of `text[from..to]`, accounting for inline styles on `line`.
+priv fn span_width(pm: PageMetrics, ch: core.Chapter, line: PageLine, from: u64, to: u64) -> f32 {
+    let text: view str = ch.paragraphs[line.para.to_u64()]
     let w: f32 = 0.0
     let at = from
+    let styled = line.block_kind != .CodeBlock && ch.has_styles_in(line.para, from, to)
+    let base_m = pm.for_style(line.heading_tier, line.block_kind, 0u8)
     while at < to {
         let d = std.text.decode_char(text, at)
-        w += m.char_width(d.c)
+        w += if styled {
+            pm.for_style(line.heading_tier, line.block_kind, ch.style_at(line.para, at)).char_width(d.c)
+        } else {
+            base_m.char_width(d.c)
+        }
         at += d.len
     }
     w
 }
 
-priv fn press_event(s: State, l: ReaderLayout, hit: PageHit, m: Metrics, x: f32, y: f32) -> PageEvent {
-    let .Some(i) = line_under(hit, y, l.size.line_h, false) else { return .PressBlank }
+priv fn press_event(s: State, l: ReaderLayout, hit: PageHit, pm: PageMetrics, x: f32, y: f32) -> PageEvent {
+    let .Some(i) = line_under(hit, y, l.size, false) else { return .PressBlank }
     let line = hit.page.lines[i]
-    let text: view str = s.book.chapters[hit.turn.start.chapter.to_u64()].paragraphs[line.para.to_u64()]
-    let at = byte_at_x(m, text, line.start_byte, line.end_byte, x)
+    let ch = s.book.chapters[hit.turn.start.chapter.to_u64()]
+    let text: view str = ch.paragraphs[line.para.to_u64()]
+    let lx = x - block_inset_left(line.block_kind)
+    let at = byte_at_x(pm, ch, line, lx)
     let (start, end) = core.word_bounds_at(text, at)
     let from = std.num.max(start, line.start_byte)
     let to = std.num.min(end, line.end_byte)
-    let on_word = from < to && x >= span_width(m, text, line.start_byte, from) && x <= span_width(m, text, line.start_byte, to)
+    let on_word = from < to && lx >= span_width(pm, ch, line, line.start_byte, from) && lx <= span_width(pm, ch, line, line.start_byte, to)
     .Press { para: line.para, at, on_word }
 }
 
 /// Where a drag has reached, kept inside the paragraph it started in.
-priv fn drag_event(s: State, l: ReaderLayout, hit: PageHit, m: Metrics, x: f32, y: f32) -> Option<PageEvent> {
+priv fn drag_event(s: State, l: ReaderLayout, hit: PageHit, pm: PageMetrics, x: f32, y: f32) -> Option<PageEvent> {
     let .Some(g) = s.gesture else { return .None }
     let .Some(word) = g.word else { return .None }
-    let .Some(i) = line_under(hit, y, l.size.line_h, true) else { return .None }
+    let .Some(i) = line_under(hit, y, l.size, true) else { return .None }
     let line = hit.page.lines[i]
     if line.para < word.para { return .Some(.Drag { para: word.para, at: 0u64 }) }
     let shown_end: u64 = 0u64
     for other in hit.page.lines { if other.para == word.para { shown_end = other.end_byte } }
     if line.para > word.para { return .Some(.Drag { para: word.para, at: shown_end }) }
-    let text: view str = s.book.chapters[hit.turn.start.chapter.to_u64()].paragraphs[line.para.to_u64()]
-    .Some(.Drag { para: line.para, at: byte_at_x(m, text, line.start_byte, line.end_byte, x) })
+    let ch = s.book.chapters[hit.turn.start.chapter.to_u64()]
+    let lx = x - block_inset_left(line.block_kind)
+    .Some(.Drag { para: line.para, at: byte_at_x(pm, ch, line, lx) })
 }
 
 /// Left and right 37 % turn the page, and the middle shows or hides the controls.
@@ -185,15 +277,15 @@ priv fn tap_action(turn: PageTurn, ratio: f32) -> TapAction {
     .ToggleChrome
 }
 
-priv fn page_event(s: State, l: ReaderLayout, hit: PageHit, m: Metrics, ev: ui.DragEvent) -> Option<PageEvent> {
+priv fn page_event(s: State, l: ReaderLayout, hit: PageHit, pm: PageMetrics, ev: ui.DragEvent) -> Option<PageEvent> {
     let x = ev.x - ev.rect.x - (l.center_w - l.column) * 0.5
     let y = ev.y - ev.rect.y - l.pad_y
     match ev.kind {
-        .Start => .Some(press_event(s, l, hit, m, x, y))
+        .Start => .Some(press_event(s, l, hit, pm, x, y))
         .Move => {
             let selecting = s.gesture is .Some(g) && g.selecting
             if !selecting && ev.dx * ev.dx + ev.dy * ev.dy < DRAG_START * DRAG_START { return .None }
-            drag_event(s, l, hit, m, x, y)
+            drag_event(s, l, hit, pm, x, y)
         }
         .End => {
             // A press dragged off its spot without selecting anything is not a tap.
@@ -225,15 +317,26 @@ pub fn horizon_mark(book: core.Book, page: PageSlice, horizon: core.ReadingHoriz
         let line = page.lines[i]
         if line.para != at.para || at.byte_offset < line.start_byte { continue }
         if at.byte_offset > line.end_byte && !line.is_para_end { continue }
-        let followed = i + 1u64 < page.lines.len()
+        let followed = if page.slots.is_empty() {
+            i + 1u64 < page.lines.len()
+        } else {
+            slot_has_follower(page.slots.view_of(), i)
+        }
         if line.is_para_end && at.byte_offset >= line.end_byte && followed { return .Rule { below: i } }
         return .Caret { line: i }
     }
     .None
 }
 
+priv fn slot_has_follower(slots: [PageSlot], line_ix: u64) -> bool {
+    for s in 0..slots.len() {
+        if slots[s] == (PageSlot.Line { ix: line_ix }) { return s + 1u64 < slots.len() }
+    }
+    false
+}
+
 priv fn horizon_rule(mut v: ui.View<Msg>, look: Look) {
-    v.row("horizon", ui.Box { w: .Fill, h: fixed(PARA_GAP), gap: 10.0, align: .Center }) { mut v =>
+    v.row("horizon", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
         v.decorative()
         v.rect("left", ui.Box { w: .Fill, h: fixed(1.0), style: look.copper_rule })
         v.text_box("label", "◆ Spoiler horizon", fixed(112.0), fixed(16.0), look.copper_center)
@@ -241,34 +344,121 @@ priv fn horizon_rule(mut v: ui.View<Msg>, look: Look) {
     }
 }
 
-priv fn prose_line(s: State, mut v: ui.View<Msg>, l: ReaderLayout, line: PageLine, chapter: u32, caret: bool, ix: u64, m: Metrics, look: Look) {
-    let h = l.size.line_h
-    let text: view str = s.book.chapters[chapter.to_u64()].paragraphs[line.para.to_u64()]
-    v.stack_ix(ix, ui.Box { w: fixed(l.column), h: fixed(h) }) { mut v =>
-        if s.selection is .Some(sel) {
-            if sel.chapter == chapter && sel.para == line.para {
-                let from = std.num.max(sel.start, line.start_byte)
-                let to = std.num.min(sel.end, line.end_byte)
-                if from < to {
-                    let left = span_width(m, text, line.start_byte, from)
-                    v.row("mark", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                        v.spacer("lead", fixed(left), fixed(h))
-                        v.rect("band", ui.Box { w: fixed(span_width(m, text, from, to)), h: fixed(h), style: look.mark })
+priv fn text_style_for_run(look: Look, tier: u8, block_kind: core.BlockKind, style_bits: u8) -> ui.StyleId {
+    if block_kind == .CodeBlock { return look.body_code }
+    if (style_bits & core.STYLE_CODE) != 0u8 {
+        if (style_bits & core.STYLE_BOLD) != 0u8 { return look.body_code_bold }
+        if (style_bits & core.STYLE_ITALIC) != 0u8 { return look.body_code_italic }
+        return look.body_code
+    }
+    if tier == 1u8 { return look.subhead_major }
+    if tier == 2u8 { return look.subhead_minor }
+    let it = (style_bits & core.STYLE_ITALIC) != 0u8
+    let bd = (style_bits & core.STYLE_BOLD) != 0u8
+    if it && bd { return look.body_bold_italic }
+    if bd { return look.body_bold }
+    if it { return look.body_italic }
+    look.body
+}
+
+priv fn block_backdrop(mut v: ui.View<Msg>, kind: core.BlockKind, h: f32, look: Look) {
+    if kind == .Callout {
+        v.row("box", ui.Box { w: .Fill, h: fixed(h), style: look.callout_bg }) { mut v =>
+            v.decorative()
+            v.rect("bar", ui.Box { w: fixed(3.0), h: fixed(h), style: look.callout_bar })
+        }
+    } else if kind == .CodeBlock {
+        v.rect("box", ui.Box { w: .Fill, h: fixed(h), style: look.callout_bg })
+        v.decorative()
+    } else if kind == .Quote {
+        v.row("box", ui.Box { w: .Fill, h: fixed(h) }) { mut v =>
+            v.decorative()
+            v.rect("bar", ui.Box { w: fixed(2.0), h: fixed(h), style: look.quote_bar })
+        }
+    }
+}
+
+priv fn prose_line_runs(
+    mut v: ui.View<Msg>,
+    ch: core.Chapter,
+    line: PageLine,
+    h: f32,
+    slack: f32,
+    pm: PageMetrics,
+    look: Look,
+) {
+    let text: view str = ch.paragraphs[line.para.to_u64()]
+    v.row("runs", ui.Box { w: .Fill, h: fixed(h) }) { mut v =>
+        let at = line.start_byte
+        let run_ix: u64 = 0u64
+        while at < line.end_byte {
+            let st = ch.style_at(line.para, at)
+            let seg_end = at
+            while seg_end < line.end_byte {
+                let d = std.text.decode_char(text, seg_end)
+                if ch.style_at(line.para, seg_end) != st { break }
+                seg_end += d.len
+            }
+            if seg_end <= at { break }
+            let seg: view str = text[at..seg_end]
+            let seg_w = span_width(pm, ch, line, at, seg_end)
+            let w = if seg_end >= line.end_byte { seg_w + slack } else { seg_w }
+            let style = text_style_for_run(look, line.heading_tier, line.block_kind, st)
+            v.stack_ix(run_ix, ui.Box { w: fixed(w), h: fixed(h) }) { mut v =>
+                v.text_box("t", seg, fixed(w), fixed(h), style)
+            }
+            at = seg_end
+            run_ix += 1u64
+        }
+    }
+}
+
+priv fn prose_line(s: State, mut v: ui.View<Msg>, l: ReaderLayout, line: PageLine, chapter: u32, caret: bool, ix: u64, pm: PageMetrics, look: Look) {
+    let h = line_height_for(line.heading_tier, l.size)
+    let pad_top = line_box_top(line)
+    let pad_bot = line_box_bot(line)
+    let total_h = pad_top + h + pad_bot
+    let inset_l = block_inset_left(line.block_kind)
+    let inset_r = block_inset_right(line.block_kind)
+    let ch = s.book.chapters[chapter.to_u64()]
+    let text: view str = ch.paragraphs[line.para.to_u64()]
+    let slack = std.num.min(l.column * 0.1, (l.center_w - l.column) * 0.5)
+    let has_inline = line.block_kind != .CodeBlock && ch.has_styles_in(line.para, line.start_byte, line.end_byte)
+    v.stack_ix(ix, ui.Box { w: fixed(l.column), h: fixed(total_h) }) { mut v =>
+        block_backdrop(mut v, line.block_kind, total_h, look)
+        v.col("inner", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: inset_l, top: pad_top, right: inset_r, bottom: pad_bot } }) { mut v =>
+            v.stack("body", ui.Box { w: .Fill, h: fixed(h) }) { mut v =>
+                if s.selection is .Some(sel) {
+                    if sel.chapter == chapter && sel.para == line.para {
+                        let from = std.num.max(sel.start, line.start_byte)
+                        let to = std.num.min(sel.end, line.end_byte)
+                        if from < to {
+                            let left = span_width(pm, ch, line, line.start_byte, from)
+                            v.row("mark", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                                v.spacer("lead", fixed(left), fixed(h))
+                                v.rect("band", ui.Box { w: fixed(span_width(pm, ch, line, from, to)), h: fixed(h), style: look.mark })
+                            }
+                        }
                     }
                 }
-            }
-        }
-        let shown: view str = text[line.start_byte..line.end_byte]
-        // Room past the column, so a face drawn wider than it measured is not cut off.
-        v.text_box("t", shown, fixed(l.column + std.num.min(l.column * 0.1, (l.center_w - l.column) * 0.5)), fixed(h), look.body)
-        if caret {
-            let off = std.num.min(s.horizon.confirmed.byte_offset, line.end_byte)
-            let left = span_width(m, text, line.start_byte, off)
-            v.row("caret", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                v.decorative()
-                v.spacer("lead", fixed(left), fixed(h))
-                v.rect("bar", ui.Box { w: fixed(2.0), h: fixed(h), style: look.copper_rule })
-                v.text_box("diamond", "◆", fixed(12.0), fixed(12.0), look.diamond)
+                if has_inline {
+                    prose_line_runs(mut v, ch, line, h, slack, pm, look)
+                } else {
+                    let shown: view str = text[line.start_byte..line.end_byte]
+                    let style = text_style_for_run(look, line.heading_tier, line.block_kind, 0u8)
+                    let box_w = std.num.max(l.column - inset_l - inset_r, 48.0) + slack
+                    v.text_box("t", shown, fixed(box_w), fixed(h), style)
+                }
+                if caret {
+                    let off = std.num.min(s.horizon.confirmed.byte_offset, line.end_byte)
+                    let left = span_width(pm, ch, line, line.start_byte, off)
+                    v.row("caret", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.decorative()
+                        v.spacer("lead", fixed(left), fixed(h))
+                        v.rect("bar", ui.Box { w: fixed(2.0), h: fixed(h), style: look.copper_rule })
+                        v.text_box("diamond", "◆", fixed(12.0), fixed(12.0), look.diamond)
+                    }
+                }
             }
         }
     }
@@ -293,25 +483,71 @@ priv fn opener(mut v: ui.View<Msg>, l: ReaderLayout, chapter: u32, title: [str],
     }
 }
 
+priv fn figure_label(s: State, chapter: u32, para: u32) -> str {
+    if chapter.to_u64() < s.book.chapters.len() {
+        if s.book.chapters[chapter.to_u64()].image_at(para) is .Some(cimg) {
+            if !cimg.alt.is_empty() { return cimg.alt }
+        }
+    }
+    "Illustration"
+}
+
+priv fn figure_block(s: State, mut v: ui.View<Msg>, l: ReaderLayout, fig: PageFigure, chapter: u32, ix: u64, um: UiMetrics, look: Look) {
+    let idx = fig.image_index.to_u64()
+    let handle = if idx < s.image_handles.len() { s.image_handles[idx] } else { ui.ImageId.none() }
+    let card_w = std.num.min(fig.draw_w + FIGURE_PAD * 2.0, l.column)
+    let inner_w = std.num.max(card_w - FIGURE_PAD * 2.0, 16.0)
+    let inner_h = std.num.max(fig.card_h - FIGURE_PAD * 2.0, 16.0)
+    v.row_at("fig", ix, ui.Box { w: fixed(l.column), h: fixed(fig.card_h), justify: .Center }) { mut v =>
+        if !handle.is_none() {
+            v.col("card", ui.Box {
+                w: fixed(card_w)
+                h: fixed(fig.card_h)
+                pad: ui.Insets.all(FIGURE_PAD)
+                align: .Center
+                justify: .Center
+                style: look.figure_frame
+            }) { mut v =>
+                v.image("img", ui.Size { w: inner_w, h: inner_h }, handle)
+            }
+        } else {
+            let label = figure_label(s, chapter, fig.para)
+            v.col("card", ui.Box {
+                w: fixed(card_w)
+                h: fixed(fig.card_h)
+                pad: ui.Insets.all(FIGURE_PAD)
+                align: .Center
+                justify: .Center
+                style: look.figure_placeholder
+            }) { mut v =>
+                one_line(mut v, "alt", label, std.num.max(inner_w - 8.0, 40.0), 18.0, um.meta, look.meta_center)
+            }
+        }
+    }
+}
+
 /// The page: an invisible control that owns pointer and keyboard, with the prose drawn over it.
-priv fn plane(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: PageHit, title: [str], m: Metrics, look: Look) {
+priv fn plane(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: PageHit, title: [str], pm: PageMetrics, um: UiMetrics, look: Look) {
     let turn = hit.turn
     v.stack("plane", ui.Box { w: .Fill, h: fixed(l.plane_h()) }) { mut v =>
         v.button_box("page", "Page", .Fill, .Fill, look.page_hit, .Page { event: .Enter })
-        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
-            if page_event(s, l, hit, m, ev) is .Some(event) { .Some(.Page { event }) } else { .None }
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+            match ev.kind {
+                .Move => pointer_activity_reply(s, ev.time_ns)
+                _ => .Pass
+            }
         })
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if page_event(s, l, hit, pm, ev) is .Some(event) { .Some(.Page { event }) } else { .None }
+        })
+        bind_page_arrows(mut v, turn)
         if next_msg(turn) is .Some(msg) {
-            v.on_key(.Right, ui.Mods {}, msg.clone())
-            v.on_key(.PageDown, ui.Mods {}, msg.clone())
             v.on_key(.Space, ui.Mods {}, msg.clone())
         } else {
             // Space would otherwise press the page and hide the controls on the last page.
             v.on_key(.Space, ui.Mods {}, .FocusReader)
         }
         if prev_msg(turn) is .Some(msg) {
-            v.on_key(.Left, ui.Mods {}, msg.clone())
-            v.on_key(.PageUp, ui.Mods {}, msg.clone())
             v.on_key(.Space, ui.Mods { shift: true }, msg.clone())
         }
         v.on_key(.Right, ui.Mods { shift: true }, .Page { event: .Adjust { forward: true, from: turn.start } })
@@ -325,14 +561,40 @@ priv fn plane(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: PageHit, titl
                     if hit.page.show_header && l.size.opener_h > 0.0 { opener(mut v, l, turn.start.chapter, title, look) }
                     let mark = horizon_mark(s.book, hit.page, s.horizon)
                     v.col("lines", ui.Box { w: .Fill }) { mut v =>
-                        for i in 0..hit.page.lines.len() {
-                            let line = hit.page.lines[i]
-                            if i > 0u64 && line.is_para_start {
-                                v.stack_at("gap", i, ui.Box { w: .Fill, h: fixed(PARA_GAP) }) { mut v =>
-                                    if mark == (HorizonMark.Rule { below: i - 1u64 }) { horizon_rule(mut v, look) }
+                        if hit.page.slots.is_empty() {
+                            for i in 0..hit.page.lines.len() {
+                                let line = hit.page.lines[i]
+                                if i > 0u64 && line.is_para_start {
+                                    v.stack_at("gap", i, ui.Box { w: .Fill, h: fixed(PARA_GAP) }) { mut v =>
+                                        if mark == (HorizonMark.Rule { below: i - 1u64 }) { horizon_rule(mut v, look) }
+                                    }
+                                }
+                                prose_line(s, mut v, l, line, turn.start.chapter, mark == (HorizonMark.Caret { line: i }), i, pm, look)
+                            }
+                        } else {
+                            for s_ix in 0..hit.page.slots.len() {
+                                let gap = slot_gap_above(hit.page, s_ix)
+                                if gap > 0.0 {
+                                    let prev_line_rule = match hit.page.slots[s_ix - 1u64] {
+                                        .Line { ix } => mark == (HorizonMark.Rule { below: ix })
+                                        .Figure { .. } => false
+                                    }
+                                    let gap_kind = slot_gap_block_kind(hit.page, s_ix)
+                                    v.stack_at("gap", s_ix, ui.Box { w: .Fill, h: fixed(gap) }) { mut v =>
+                                        block_backdrop(mut v, gap_kind, gap, look)
+                                        if prev_line_rule { horizon_rule(mut v, look) }
+                                    }
+                                }
+                                match hit.page.slots[s_ix] {
+                                    .Line { ix } => {
+                                        let line = hit.page.lines[ix]
+                                        prose_line(s, mut v, l, line, turn.start.chapter, mark == (HorizonMark.Caret { line: ix }), ix, pm, look)
+                                    }
+                                    .Figure { ix } => {
+                                        figure_block(s, mut v, l, hit.page.figures[ix], turn.start.chapter, ix, um, look)
+                                    }
                                 }
                             }
-                            prose_line(s, mut v, l, line, turn.start.chapter, mark == (HorizonMark.Caret { line: i }), i, m, look)
                         }
                     }
                 }
@@ -347,31 +609,44 @@ priv fn plane(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: PageHit, titl
 
 // ---- Header, margins and footer -----------------------------------------------------------------
 
-priv fn header(s: State, mut v: ui.View<Msg>, l: ReaderLayout, shown: bool, um: UiMetrics, look: Look) {
+priv fn header(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, shown: bool, um: UiMetrics, look: Look) {
     let ask_w: f32 = if l.center_w < 420.0 { 44.0 } else { 76.0 }
-    let side = 8.0 + 44.0 + 4.0 + ask_w + 12.0
+    let left_pad: f32 = if s.macos_chrome && !(l.nav is .Docked) { MACOS_TRAFFIC_LIGHT_INSET } else { 8.0 }
+    let left_side = left_pad + 44.0 + 12.0
+    let right_side = 8.0 + 44.0 + 4.0 + ask_w + 12.0
+    let side = std.num.max(left_side, right_side)
     v.stack("header", ui.Box { w: .Fill, h: fixed(HEADER_H) }) { mut v =>
+        // Covers the whole top bar so moving/hovering anywhere reveals controls and double-clicking zooms/minimizes.
+        v.rect("surface", ui.Box { w: .Fill, h: .Fill, style: look.clear })
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+            match ev.kind {
+                .Move => pointer_activity_reply(s, ev.time_ns)
+                .Down { button, clicks } => if button is .Left && clicks == 2u32 { .Send(.TitlebarDoubleClick) } else { .Pass }
+                _ => .Pass
+            }
+        })
+        bind_page_arrows(mut v, turn)
         if shown {
             v.row("name", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 one_line(mut v, "title", s.book.title, std.num.max(l.center_w - side * 2.0, 40.0), 24.0, um.title, look.reader_title)
             }
         }
         // The controls keep their places while hidden, so pointing at one brings them back.
-        v.row("controls", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.row("controls", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets { left: left_pad, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
             let nav_open = l.nav != PaneMode.Closed
             let companion_open = l.companion != PaneMode.Closed
-            icon_button(mut v, "menu", "Contents and marks", if shown { "☰" } else { "" }, 44.0, 40.0, look.glyph, look, .SetNav { open: !nav_open, solo: l.solo })
+            hamburger_button(s, mut v, "menu", "Contents and marks", shown, 44.0, 40.0, look, turn, .SetNav { open: !nav_open, solo: l.solo })
             v.spacer("gap", .Fill, fixed(1.0))
-            icon_button(mut v, "settings", "Reading settings", if shown { "Aa" } else { "" }, 44.0, 40.0, look.glyph, look, .ToggleSettings)
+            reader_icon_button(s, mut v, "settings", "Reading settings", if shown { "Aa" } else { "" }, 44.0, 40.0, look.glyph, look, turn, .ToggleSettings)
             let ask = if !shown { "" } else if ask_w > 60.0 { "✦ Ask" } else { "✦" }
-            icon_button(mut v, "companion", "Companion", ask, ask_w, 40.0, look.glyph, look, .SetCompanion { open: !companion_open, solo: l.solo })
+            reader_icon_button(s, mut v, "companion", "Companion", ask, ask_w, 40.0, look.glyph, look, turn, .SetCompanion { open: !companion_open, solo: l.solo })
         }
     }
 }
 
 /// The page-turn controls, beside the text or in the footer corners on narrow windows. A
 /// direction that leads nowhere has no control.
-priv fn edges(mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, shown: bool, look: Look) {
+priv fn edges(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, shown: bool, look: Look) {
     let h: f32 = if l.corner_edges { l.footer_h - 34.0 } else { std.num.min(l.plane_h() - 24.0, 120.0) }
     v.row("edges", ui.Box {
         w: .Fill
@@ -380,11 +655,11 @@ priv fn edges(mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, shown: bool,
         pad: ui.Insets { left: 4.0, top: HEADER_H, right: 4.0, bottom: if l.corner_edges { 4.0 } else { l.footer_h } }
     }) { mut v =>
         if prev_msg(turn) is .Some(msg) {
-            icon_button(mut v, "prev", "Previous page", if shown { "‹" } else { "" }, EDGE_W, h, look.glyph_edge, look, msg.clone())
+            reader_icon_button(s, mut v, "prev", "Previous page", if shown { "‹" } else { "" }, EDGE_W, h, look.glyph_edge, look, turn, msg.clone())
         }
         v.spacer("gap", .Fill, fixed(1.0))
         if next_msg(turn) is .Some(msg) {
-            icon_button(mut v, "next", "Next page", if shown { "›" } else { "" }, EDGE_W, h, look.glyph_edge, look, msg.clone())
+            reader_icon_button(s, mut v, "next", "Next page", if shown { "›" } else { "" }, EDGE_W, h, look.glyph_edge, look, turn, msg.clone())
         }
     }
 }
@@ -462,6 +737,7 @@ priv fn scrubber(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn,
             let percent = s.book.percent_of(here)
             v.button_box("hit", "Position in book", .Fill, .Fill, look.page_hit, .CancelScrub)
             v.describe(0u8, "$percent%")
+            on_pointer_move(mut v, s)
             v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
                 let to = pos_at_ratio(s.book, ev.ratio_x(), total)
                 match ev.kind {
@@ -534,12 +810,14 @@ priv fn footer(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, s
             let small = l.center_w < 420.0
             if shown && !s.back.is_empty() {
                 v.button_box("back", if small { "←" } else { "← Back" }, fixed(if small { 36.0 } else { 66.0 }), fixed(30.0), look.link, .JumpBack)
+                bind_page_arrows(mut v, turn)
             }
             v.text_box("place", place_line(s, turn), .Fill, fixed(18.0), look.meta)
             if shown {
                 let w: f32 = 104.0
                 if mark_target(s, turn) is .Some(page) {
                     mark_button(mut v, "mark", "✓ Mark read", w, if l.compact { 40.0 } else { 32.0 }, look.confirm, page)
+                    bind_page_arrows(mut v, turn)
                 } else {
                     off_button(mut v, "read", "✓ Read", w, if l.compact { 40.0 } else { 32.0 }, look)
                 }
@@ -548,7 +826,7 @@ priv fn footer(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, s
     }
 }
 
-priv fn reader(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: PageHit, title: [str], m: Metrics, um: UiMetrics, look: Look) {
+priv fn reader(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: PageHit, title: [str], pm: PageMetrics, um: UiMetrics, look: Look) {
     let turn = hit.turn
     v.stack("reader", ui.Box { w: fixed(l.center_w), h: .Fill }) { mut v =>
         let here = v.scope_id()
@@ -556,11 +834,11 @@ priv fn reader(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: PageHit, tit
         // Hidden controls come back while the pointer is on any of them.
         let shown = s.chrome_visible || v.hover_within(frame.child("header")) || v.hover_within(frame.child("footer")) || v.hover_within(here.child("edges"))
         v.col("frame", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            header(s, mut v, l, shown, um, look)
-            plane(s, mut v, l, hit, title, m, look)
+            header(s, mut v, l, turn, shown, um, look)
+            plane(s, mut v, l, hit, title, pm, um, look)
             footer(s, mut v, l, turn, shown, look)
         }
-        edges(mut v, l, turn, shown, look)
+        edges(s, mut v, l, turn, shown, look)
         v.row("sides", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.decorative()
             if l.nav is .Docked { v.rect("left", ui.Box { w: fixed(1.0), h: .Fill, style: look.rule }) }
@@ -596,7 +874,7 @@ priv fn selection_pill(s: State, mut v: ui.View<Msg>, l: ReaderLayout, hit: Page
         let line = hit.page.lines[i]
         if line.para != sel.para || line.end_byte <= sel.start || line.start_byte >= sel.end || hit.turn.start.chapter != sel.chapter { continue }
         if top.is_none() { top = .Some(hit.tops[i]) }
-        bottom = hit.tops[i] + l.size.line_h
+        bottom = hit.tops[i] + line_height_for(line.heading_tier, l.size)
     }
     let floor = l.vh - l.footer_h - h - 4.0
     let above = l.page_top() + (top ?? 0.0) - h - 8.0
@@ -701,7 +979,7 @@ priv fn update_banner(s: State, mut v: ui.View<Msg>, vw: f32, center_x: f32, cen
 }
 
 /// Says what was just confirmed, and takes it back for as long as it shows.
-priv fn undo_toast(s: State, mut v: ui.View<Msg>, l: ReaderLayout, um: UiMetrics, look: Look) {
+priv fn undo_toast(s: State, mut v: ui.View<Msg>, l: ReaderLayout, turn: PageTurn, um: UiMetrics, look: Look) {
     if s.undo.is_none() { return }
     let place = place_label(s.horizon.confirmed)
     let label = "Marked read to $place"
@@ -716,6 +994,7 @@ priv fn undo_toast(s: State, mut v: ui.View<Msg>, l: ReaderLayout, um: UiMetrics
                 v.text_box("label", label, fixed(text_w), fixed(18.0), look.label)
                 v.spacer("gap", .Fill, fixed(1.0))
                 v.button_box("undo", "Undo", fixed(64.0), fixed(34.0), look.link, .UndoConfirm)
+                bind_page_arrows(mut v, turn)
             }
         }
     }
@@ -816,13 +1095,39 @@ priv fn size_row(s: State, mut v: ui.View<Msg>, inner: f32, look: Look) {
     }
 }
 
+/// The reading settings, as the "Aa" card and the settings screen both show them.
+priv fn appearance_rows(s: State, mut v: ui.View<Msg>, inner: f32, look: Look) {
+    let third = (inner - 16.0) / 3.0
+    size_row(s, mut v, inner, look)
+    setting_label(mut v, "theme_label", "Theme", look)
+    v.col("theme", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            for t in THEMES[0u64..3u64] { theme_swatch(mut v, t, third, t == s.theme, look) }
+        }
+        v.row("bottom", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            for t in THEMES[3u64..6u64] { theme_swatch(mut v, t, third, t == s.theme, look) }
+        }
+    }
+    setting_label(mut v, "face_label", "Typeface", look)
+    v.row("face", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        for f in FAMILIES { choice(mut v, f.as_str(), f.label(), third, f == s.font_family, look, .Family { family: f }) }
+    }
+    setting_label(mut v, "leading_label", "Line spacing", look)
+    v.row("leading", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        for x in LEADINGS { choice(mut v, x.as_str(), x.label(), third, x == s.leading, look, .Leading { leading: x }) }
+    }
+    setting_label(mut v, "measure_label", "Column width", look)
+    v.row("measure", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        for x in MEASURES { choice(mut v, x.as_str(), x.label(), third, x == s.measure, look, .Measure { measure: x }) }
+    }
+}
+
 /// The "Aa" card. It floats over the page, which reflows live under it.
 priv fn settings_popover(s: State, mut v: ui.View<Msg>, l: ReaderLayout, look: Look) {
     if !s.settings_open { return }
     let w: f32 = if l.vw < 420.0 { l.vw - 24.0 } else { 340.0 }
     let inner = w - 32.0
-    let third = (inner - 16.0) / 3.0
-    let full_h: f32 = if l.column_limited { 484.0 } else { 460.0 }
+    let full_h: f32 = if l.column_limited { 526.0 } else { 502.0 }
     let h = std.num.min(full_h, l.vh - HEADER_H - 12.0)
     let x = std.num.max(std.num.min(l.center_x + l.center_w - w - 8.0, l.vw - w - 12.0), 12.0)
     v.stack("settings", ui.Box { w: .Fill, h: .Fill, style: look.backdrop }) { mut v =>
@@ -839,29 +1144,9 @@ priv fn settings_popover(s: State, mut v: ui.View<Msg>, l: ReaderLayout, look: L
                 }
                 v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     v.col("rows", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 14.0 } }) { mut v =>
-                        size_row(s, mut v, inner, look)
-                        setting_label(mut v, "theme_label", "Theme", look)
-                        v.col("theme", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                            v.row("top", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                                for t in THEMES[0u64..3u64] { theme_swatch(mut v, t, third, t == s.theme, look) }
-                            }
-                            v.row("bottom", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                                for t in THEMES[3u64..6u64] { theme_swatch(mut v, t, third, t == s.theme, look) }
-                            }
-                        }
-                        setting_label(mut v, "face_label", "Typeface", look)
-                        v.row("face", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                            for f in FAMILIES { choice(mut v, f.as_str(), f.label(), third, f == s.font_family, look, .Family { family: f }) }
-                        }
-                        setting_label(mut v, "leading_label", "Line spacing", look)
-                        v.row("leading", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                            for x in LEADINGS { choice(mut v, x.as_str(), x.label(), third, x == s.leading, look, .Leading { leading: x }) }
-                        }
-                        setting_label(mut v, "measure_label", "Column width", look)
-                        v.row("measure", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                            for x in MEASURES { choice(mut v, x.as_str(), x.label(), third, x == s.measure, look, .Measure { measure: x }) }
-                        }
+                        appearance_rows(s, mut v, inner, look)
                         if l.column_limited { setting_label(mut v, "limited", "This window is narrower than the column.", look) }
+                        v.button_box("all", "All settings…", fixed(inner), fixed(34.0), look.ghost, .OpenSettings { tab: .Appearance })
                     }
                 }
             }
@@ -881,17 +1166,32 @@ priv fn opener_title(s: State, mut v: ui.View<Msg>, l: ReaderLayout, chapter: u3
 priv fn reader_screen(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
     let l = ReaderLayout.of(s, vw, vh)
     let look = Look.of(mut v, s.theme, s.font_family, s.font_pt, l.title_pt)
-    let um = UiMetrics.of(mut v)
-    let m = Metrics.of(mut v, ui.Font.sized(s.font_pt, s.font_family.face()))
+    // Measure the active prose font (and any heading tiers present in this chapter) before
+    // interface fonts so frame 1 wraps to the true column width without a jump.
     let pos = clamp_pos(s.book, shown_pos(s))
+    let m = Metrics.of(mut v, ui.Font.sized(s.font_pt, s.font_family.face()))
+    let pm = if pos.chapter.to_u64() < s.book.chapters.len() {
+        PageMetrics.of_chapter(mut v, s, s.book.chapters[pos.chapter.to_u64()], m)
+    } else {
+        PageMetrics.uniform(m)
+    }
+    let um = UiMetrics.of(mut v)
     let title = opener_title(s, mut v, l, pos.chapter)
     l.grow_opener(title.len())
 
     let cache = take_layout_cache(s.layout_cache)
     if pos.chapter.to_u64() < s.book.chapters.len() {
-        cache.fill(s.book.id, s.book.chapters[pos.chapter.to_u64()], pos.chapter, l.size, m)
+        cache.fill_with_images(
+            s.book.id,
+            s.book.chapters[pos.chapter.to_u64()],
+            pos.chapter,
+            s.book.images.view_of(),
+            s.image_sizes.view_of(),
+            l.size,
+            pm,
+        )
     } else {
-        cache.fill(s.book.id, core.Chapter { title: "", paragraphs: [] }, 0u32, l.size, m)
+        cache.fill(s.book.id, core.Chapter { title: "", paragraphs: [] }, 0u32, l.size, pm.body)
     }
     let turn = page_turn(s.book, cache.pages.view_of(), pos)
     let sheet = l.nav is .Sheet || l.companion is .Sheet
@@ -901,10 +1201,11 @@ priv fn reader_screen(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
 
     let dismissible = sheet || s.selection.is_some() || s.settings_open || !s.status_notice.is_empty()
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: look.paper }) { mut v =>
+        v.key(settings_shortcut(), ui.Mods { cmd: true }, .OpenSettings { tab: .Appearance })
         if dismissible { v.key(.Escape, ui.Mods {}, .DismissTop { sheet }) }
         v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             if l.nav is .Docked { nav_panel(s, mut v, l, cache.pages.view_of(), hit.turn.index, NAV_W, um, look) }
-            reader(s, mut v, l, hit, title.view_of(), m, um, look)
+            reader(s, mut v, l, hit, title.view_of(), pm, um, look)
             if l.companion is .Docked { companion_panel(s, mut v, l, hit.turn, COMPANION_W, um, look) }
         }
         if l.nav is .Sheet {
@@ -920,14 +1221,18 @@ priv fn reader_screen(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
             }
         }
         if !sheet { selection_pill(s, mut v, l, hit, um, look) }
-        undo_toast(s, mut v, l, um, look)
+        undo_toast(s, mut v, l, hit.turn, um, look)
         notice(s, mut v, vw, l.center_x, l.center_w, um, look)
         update_banner(s, mut v, vw, l.center_x, l.center_w, um, look)
         settings_popover(s, mut v, l, look)
         catch_up_dialog(s, mut v, l, um, look)
+        settings_screen(s, mut v, vw, vh, um, look)
     }
     put_layout_cache(s.layout_cache, move cache)
 }
+
+/// Command or Control with a comma. On macOS the app menu has the same shortcut and comes first.
+pub fn settings_shortcut() -> ui.KeyIn { .Char { ch: ',' } }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let vw = v.width()

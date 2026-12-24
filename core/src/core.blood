@@ -11,9 +11,117 @@ pub fn version() -> str {
     "0.1.0"
 }
 
+/// One image or vector drawing embedded inside a loaded book (PNG, JPEG, GIF, WebP, SVG, etc.).
+pub struct BookImage {
+    key: str
+    media_type: str
+    bytes: Vec<u8>
+    width: u32 = 0u32
+    height: u32 = 0u32
+}
+
+/// Placement of one figure inside a chapter. Its `para` indexes an empty `""` slot in
+/// `Chapter.paragraphs` so every figure has its own `ReadingPos` without leaking into text.
+@derive(Eq)
+pub struct ChapterImage {
+    para: u32
+    image_index: u32
+    alt: str = ""
+}
+
+/// Inline text style bitmask flags for `TextStyleSpan.style`.
+pub const STYLE_ITALIC: u8 = 1u8
+pub const STYLE_BOLD: u8 = 2u8
+pub const STYLE_CODE: u8 = 4u8
+
+/// A half-open byte range `[start, end)` within paragraph `para` carrying inline style bits.
+@derive(Copy, Eq)
+pub struct TextStyleSpan {
+    para: u32
+    start: u64
+    end: u64
+    style: u8
+}
+
+/// Semantic block role for one paragraph in a chapter.
+@derive(Copy, Eq)
+pub enum BlockKind {
+    Body
+    /// Callout / admonition box (`<aside>`, O'Reilly `tip`/`note`/`warning`, EPUB sidebars).
+    Callout
+    /// Quoted passage (`<blockquote>`).
+    Quote
+    /// Preformatted code listing (`<pre>`, fenced Markdown code blocks).
+    CodeBlock
+    /// Definition list term (`<dt>`).
+    DefTerm
+}
+
+/// Block styling metadata for one paragraph in a chapter.
+@derive(Copy, Eq)
+pub struct ChapterBlock {
+    para: u32
+    kind: BlockKind
+    starts_group: bool = true
+    ends_group: bool = true
+}
+
+/// Heading or subtitle metadata for one paragraph in a chapter (`level`: 1–6, like HTML h1–h6).
+@derive(Copy, Eq)
+pub struct ChapterHeading {
+    para: u32
+    level: u8
+}
+
 pub struct Chapter {
     title: str
     paragraphs: Vec<str>
+    images: Vec<ChapterImage> = []
+    headings: Vec<ChapterHeading> = []
+    styles: Vec<TextStyleSpan> = []
+    blocks: Vec<ChapterBlock> = []
+}
+
+/// The figure placed at paragraph `para`, if any.
+pub fn Chapter.image_at(c: Chapter, para: u32) -> Option<ChapterImage> {
+    for img in c.images {
+        if img.para == para { return .Some(img.clone()) }
+    }
+    .None
+}
+
+/// The heading level (`1..=6`) of paragraph `para`, or `0` for regular prose.
+pub fn Chapter.heading_level(c: Chapter, para: u32) -> u8 {
+    for h in c.headings {
+        if h.para == para { return h.level }
+    }
+    0u8
+}
+
+/// The block role for paragraph `para`, if it is not plain body prose.
+pub fn Chapter.block_at(c: Chapter, para: u32) -> Option<ChapterBlock> {
+    for b in c.blocks {
+        if b.para == para { return .Some(b) }
+    }
+    .None
+}
+
+/// The inline style bitmask at `byte_offset` in paragraph `para`, or `0`.
+pub fn Chapter.style_at(c: Chapter, para: u32, byte_offset: u64) -> u8 {
+    for sp in c.styles {
+        if sp.para == para && byte_offset >= sp.start && byte_offset < sp.end {
+            return sp.style
+        }
+    }
+    0u8
+}
+
+/// Whether paragraph `para` has any inline style span overlapping `[start, end)`.
+pub fn Chapter.has_styles_in(c: Chapter, para: u32, start: u64, end: u64) -> bool {
+    for sp in c.styles {
+        if sp.para == para && sp.end > start && sp.start < end { return true }
+    }
+    false
 }
 
 /// `TocEntry.parent` of a top-level entry.
@@ -53,6 +161,7 @@ pub struct Book {
     author: str
     chapters: Vec<Chapter>
     toc: Vec<TocEntry> = []
+    images: Vec<BookImage> = []
 }
 
 /// A flat table of contents with one entry per chapter, up to the most one may have.

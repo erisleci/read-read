@@ -1,0 +1,137 @@
+namespace app_ui.tests
+
+priv fn edit(op: app_ui.SecretOp, anchor: u64, caret: u64, text: str) -> app_ui.SecretEdit { app_ui.SecretEdit { op, anchor, caret, text: text.clone() } }
+
+test "the key field edits the key and only ever shows dots" {
+    let f = app_ui.SecretField {}
+    f.apply(edit(.Insert, 0u64, 0u64, " ab\ncé d\t"))
+    assert f.text == "abcd" && f.shown.value == "••••"
+    f.apply(edit(.Insert, 2u64, 2u64, "X"))
+    assert f.text == "abXcd"
+    f.apply(edit(.Backspace, 3u64, 3u64, ""))
+    f.apply(edit(.Delete, 0u64, 0u64, ""))
+    assert f.text == "bcd" && f.shown.value == "•••" && f.shown.selection.caret == 0u64
+    f.apply(edit(.Insert, 3u64, 1u64, "Z"))
+    assert f.text == "bZ"
+    f.apply(edit(.Select, 0u64, 2u64, ""))
+    assert f.shown.selected() == "••"
+    f.apply(edit(.Cut, 0u64, 2u64, ""))
+    f.apply(edit(.Backspace, 0u64, 0u64, ""))
+    f.apply(edit(.Delete, 9u64, 7u64, ""))
+    assert f.text.is_empty() && f.shown.value.is_empty()
+    let long = ""
+    for _ in 0u64..app_ui.MAX_KEY_CHARS + 50u64 { long.push("k") }
+    f.apply(edit(.Insert, 0u64, 0u64, long))
+    assert f.text.len() == app_ui.MAX_KEY_CHARS
+}
+
+test "a key can be typed and saved from the keyboard, and never reaches the screen" {
+    let w = open_scene(1100.0, 760.0)
+    let s = app_ui.State.for_desktop()
+    s.assistant = .Unconfigured { problem: "Add a key." }
+    send(mut w, mut s, .OpenSettings { tab: .Companion })
+    press(mut w, mut s, app_ui.settings_body_id().child("provider").child("openai"))
+    assert s.ai.provider == .OpenAi && s.ai_dirty
+    let field = app_ui.settings_body_id().child("key").child("entry").child("value")
+    input(mut w, mut s, .Focus { id: field })
+    input(mut w, mut s, .Commit { text: "sk-Q" })
+    input(mut w, mut s, .Commit { text: "9z" })
+    key(mut w, mut s, .Backspace)
+    assert s.key_field.text == "sk-Q9"
+    let shown = all_text(s, 1100.0, 760.0)
+    assert !shown.contains("sk-") && !shown.contains("Q9")
+    key(mut w, mut s, .Enter)
+    assert s.key_field.text.is_empty() && s.key_field.shown.value.is_empty()
+    assert (s.take_key_change() == .Some(app_ui.KeyChange { provider: .OpenAi, key: "sk-Q9" }))
+    assert s.take_key_change().is_none()
+
+    // Leaving without saving forgets what was typed.
+    for leave in [app_ui.Msg.CloseSettingsScreen, app_ui.Msg.OpenSettings { tab: .General }, app_ui.Msg.ChooseProvider { provider: .Gemini }] {
+        send(mut w, mut s, .OpenSettings { tab: .Companion })
+        s.key_field.apply(edit(.Insert, 0u64, 0u64, "typed"))
+        send(mut w, mut s, leave.clone())
+        assert s.key_field.text.is_empty() && s.take_key_change().is_none()
+    }
+}
+
+test "settings open from everywhere and Escape closes only them" {
+    for vw in [1100.0f32, 420.0f32] {
+        let w = open_scene(vw, 760.0)
+        let s = app_ui.State.for_desktop()
+        render(mut w, s)
+        input(mut w, mut s, .Key { key: app_ui.settings_shortcut(), mods: ui.Mods { cmd: true } })
+        assert s.settings_tab == .Some(app_ui.SettingsTab.Appearance)
+        press(mut w, mut s, app_ui.settings_screen_id("companion"))
+        assert s.settings_tab == .Some(app_ui.SettingsTab.Companion)
+        key(mut w, mut s, .Escape)
+        assert s.settings_tab.is_none() && s.screen == .Reader
+
+        send(mut w, mut s, .ToggleSettings)
+        press(mut w, mut s, root("settings").child("place").child("card").child("body").child("rows").child("all"))
+        assert s.settings_tab.is_some() && !s.settings_open
+        press(mut w, mut s, app_ui.settings_screen_id("close"))
+        assert s.settings_tab.is_none()
+
+        // Page keys do nothing behind the screen, and settings there change the reader.
+        send(mut w, mut s, .OpenSettings { tab: .Appearance })
+        press(mut w, mut s, app_ui.settings_body_id().child("measure").child("wide"))
+        assert s.measure == .Wide
+        let at = s.current_pos
+        key(mut w, mut s, .Right)
+        assert s.current_pos == at
+        send(mut w, mut s, .CloseSettingsScreen)
+
+        send(mut w, mut s, .OpenLibrary { close_sheet: true })
+        input(mut w, mut s, .Key { key: app_ui.settings_shortcut(), mods: ui.Mods { cmd: true } })
+        assert s.settings_tab.is_some() && w.control(app_ui.settings_screen_id("close")).is_some()
+    }
+}
+
+test "turning the companion off stops the reply that is due" {
+    let w = open_scene(1280.0, 800.0)
+    let s = asking_state(mut w)
+    s.ai.provider = .OpenAi
+    send(mut w, mut s, .Recap)
+    assert s.awaited_reply() != 0u64
+    send(mut w, mut s, .ChooseProvider { provider: .OpenAi })
+    assert s.awaited_reply() != 0u64
+    send(mut w, mut s, .ChooseProvider { provider: .Off })
+    assert s.awaited_reply() == 0u64 && ended_with(s, "stopped")
+}
+
+test "every section of the settings screen fits in every window" {
+    for t in [app_ui.Theme.Light, app_ui.Theme.Moonrise] {
+        for window in [(1280.0f32, 800.0f32), (700.0f32, 420.0f32), (360.0f32, 640.0f32)] {
+            let (vw, vh) = window
+            for tab in app_ui.SETTINGS_TABS {
+                for mode in 0u64..3u64 {
+                    let w = open_scene(vw, vh)
+                    let s = app_ui.State.for_desktop()
+                    s.theme = t
+                    s.macos_chrome = true
+                    s.settings_tab = .Some(tab)
+                    if mode > 0u64 {
+                        s.assistant = .Unconfigured { problem: "The API key for Google Gemini is missing, so nothing was sent. Add it in Settings." }
+                        s.ai = app_ui.AiSettings { provider: .Gemini, gemini: app_ui.ProviderSettings { key_saved: true } }
+                        s.key_note = "The key was saved in your keychain."
+                        s.key_field.apply(edit(.Insert, 0u64, 0u64, "abcdef"))
+                    }
+                    if mode == 2u64 { s.ai_from_env = true }
+                    render(mut w, s)
+                    let card = rect(w, app_ui.settings_screen_id("close"))
+                    assert card.x + card.w <= vw && card.y >= 0.0
+                    let theme: ui.tokens.Theme = if t.is_light() { .Light } else { .Dark }
+                    for f in ui.lint_layout(w, ui.LayoutLintConfig { theme }) {
+                        if f.rule is .SiblingOverlap && f.rect.w == 44.0 && f.rect.h > 44.0 { continue }
+                        // Section names start at the left on purpose, as in a sidebar.
+                        if f.rule is .PillPadAsymmetry { continue }
+                        assert "${tab.label()} $vw $mode ${f.rule.slug()} ${f.detail} ${f.rect.x} ${f.rect.y} ${f.rect.w} ${f.rect.h}" == ""
+                    }
+                    let faint: Vec<ui.LayoutFinding> = []
+                    ui.lint_contrast(w, ui.ContrastConfig { theme }, mut faint)
+                    for f in faint { assert "${tab.label()} $vw $mode ${f.detail}" == "" }
+                }
+            }
+        }
+    }
+}

@@ -1403,3 +1403,114 @@ test "removing one unsaved book still reports the other" {
         assert session.flush_dirty(mut store, mut state).had_error
     }
 }
+
+test "window_spec uses unified toolbar on macOS and follows theme brightness" {
+    let state = app_ui.State.for_desktop()
+    let dark_spec = desktop.window_spec(state)
+    let expected_toolbar: ui.app.Toolbar = if std.os.macos() { .Unified { sidebar_w: 0.0 } } else { .None }
+    assert (dark_spec.kind == ui.app.WindowKind.Standard {
+        initial_size: ui.app.Size { w: 1100.0, h: 760.0 }
+        toolbar: expected_toolbar
+    })
+    assert dark_spec.theme is .Dark
+
+    send(mut state, .Set { setting: .Theme { theme: .Light } })
+    let light_spec = desktop.window_spec(state)
+    assert light_spec.theme is .Light
+    assert (light_spec.kind == ui.app.WindowKind.Standard {
+        initial_size: ui.app.Size { w: 1100.0, h: 760.0 }
+        toolbar: expected_toolbar
+    })
+}
+
+test "desktop hydrate sets macos_chrome and titlebar double-click round-trips" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let store = try { storage.Store.open_memory()? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+        assert state.macos_chrome == std.os.macos()
+        assert state.focus_pending
+
+        assert !app_ui.take_titlebar_double_click(mut state)
+        send(mut state, .TitlebarDoubleClick)
+        assert app_ui.take_titlebar_double_click(mut state)
+        assert !app_ui.take_titlebar_double_click(mut state)
+    }
+}
+
+test "desktop re-arms reader focus when opening or switching books via step_effects" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = temp_dir("focus_rearm")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let book_a = "$dir/a.txt"
+        let book_b = "$dir/b.txt"
+        let _ = try std.sys.Fs.write(book_a, std.bytes.of_str("# Book A\n\nFirst para."))
+        let _ = try std.sys.Fs.write(book_b, std.bytes.of_str("# Book B\n\nSecond para."))
+
+        let store = try { storage.Store.open_memory()? } catch { _ => { assert false; return } }
+        defer storage.Store.close(move store)
+        let session = desktop.HostSession.new()
+        let state = session.hydrate(mut store, [])
+
+        // Importing via file picker while already on Reader must re-arm focus_pending.
+        state.focus_pending = false
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([book_a.clone()]))
+        send(mut state, .RequestOpenBook)
+        assert session.step_effects(mut store, mut state)
+        assert state.screen == .Reader
+        assert state.focus_pending
+
+        let id_a = state.book.id.clone()
+        state.focus_pending = false
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([book_b.clone()]))
+        send(mut state, .RequestOpenBook)
+        assert session.step_effects(mut store, mut state)
+        assert state.book.id != id_a
+        assert state.focus_pending
+
+        // Lazy-loading a saved book via pending_load_book_id must also re-arm focus_pending.
+        state.focus_pending = false
+        state.pending_load_book_id = .Some(id_a.clone())
+        assert session.step_effects(mut store, mut state)
+        assert state.book.id == id_a
+        assert state.screen == .Reader
+        assert state.focus_pending
+    }
+}
+
+test "native macOS decoder decodes raster images and inline SVGs top-down" {
+    if !std.os.macos() { return }
+    provide { desktop.MacImageDecode } {
+        // Invalid/empty bytes return None cleanly.
+        assert desktop.decode_book_image(b"").is_none()
+        assert desktop.decode_book_image(b"not an image").is_none()
+
+        // 2x2 top-down 24-bit BMP (height = -2): top row red (BGR 0,0,255), bottom row blue (BGR 255,0,0).
+        let bmp = b"BM\x46\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00\x02\x00\x00\x00\xFE\xFF\xFF\xFF\x01\x00\x18\x00\x00\x00\x00\x00\x10\x00\x00\x00\x13\x0B\x00\x00\x13\x0B\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xFF\x00\x00\xFF\x00\x00\xFF\x00\x00\xFF\x00\x00\x00\x00"
+        let .Some(dec_bmp) = desktop.decode_book_image(bmp) else {
+            assert false
+            return
+        }
+        assert dec_bmp.tex_w == 2u32 && dec_bmp.tex_h == 2u32 && dec_bmp.nat_w == 2u32 && dec_bmp.nat_h == 2u32
+        assert dec_bmp.rgba.len() == 16u64
+        // Top-left pixel (row 0, col 0) must be red; bottom-left pixel (row 1, col 0) must be blue.
+        assert dec_bmp.rgba[0] > 200u8 && dec_bmp.rgba[2] < 50u8 && dec_bmp.rgba[3] == 255u8
+        assert dec_bmp.rgba[8] < 50u8 && dec_bmp.rgba[10] > 200u8 && dec_bmp.rgba[11] == 255u8
+
+        // Inline SVG (40x20): top half green, bottom half blue; rasterized at 2x Retina (80x40).
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\" viewBox=\"0 0 40 20\"><rect x=\"0\" y=\"0\" width=\"40\" height=\"10\" fill=\"#00cc00\"/><rect x=\"0\" y=\"10\" width=\"40\" height=\"10\" fill=\"#0000dd\"/></svg>"
+        let .Some(dec_svg) = desktop.decode_book_image(svg) else {
+            assert false
+            return
+        }
+        assert dec_svg.nat_w == 40u32 && dec_svg.nat_h == 20u32
+        assert dec_svg.tex_w == 80u32 && dec_svg.tex_h == 40u32
+        assert dec_svg.rgba.len() == (80u64 * 40u64 * 4u64)
+        // Center of top half (row 10, col 40) must be green; center of bottom half (row 30, col 40) must be blue.
+        let top_px = (10u64 * 80u64 + 40u64) * 4u64
+        let bot_px = (30u64 * 80u64 + 40u64) * 4u64
+        assert dec_svg.rgba[top_px + 1u64] > 150u8 && dec_svg.rgba[top_px + 2u64] < 50u8 && dec_svg.rgba[top_px + 3u64] == 255u8
+        assert dec_svg.rgba[bot_px + 2u64] > 150u8 && dec_svg.rgba[bot_px + 1u64] < 50u8 && dec_svg.rgba[bot_px + 3u64] == 255u8
+    }
+}

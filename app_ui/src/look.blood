@@ -126,12 +126,101 @@ pub fn FontFamily.label(f: FontFamily) -> str {
     }
 }
 
+/// App-registered font face slots (`ui.FACE_USER` and above), shared with `desktop/`.
+pub const FACE_SERIF_REGULAR: u8 = ui.FACE_USER
+pub const FACE_SERIF_BOLD: u8 = ui.FACE_USER + 1u8
+pub const FACE_SERIF_ITALIC: u8 = ui.FACE_USER + 2u8
+pub const FACE_SERIF_BOLD_ITALIC: u8 = ui.FACE_USER + 3u8
+pub const FACE_SANS_ITALIC: u8 = ui.FACE_USER + 4u8
+pub const FACE_SANS_BOLD_ITALIC: u8 = ui.FACE_USER + 5u8
+pub const FACE_MONO_ITALIC: u8 = ui.FACE_USER + 6u8
+pub const FACE_MONO_BOLD: u8 = ui.FACE_USER + 7u8
+
 /// The face slot prose is set in. The host fills `ui.FACE_USER` with a serif.
 pub fn FontFamily.face(f: FontFamily) -> u8 {
     match f {
-        .Serif => ui.FACE_USER
+        .Serif => FACE_SERIF_REGULAR
         .Sans => ui.FACE_REGULAR
         .Mono => ui.FACE_MONO
+    }
+}
+
+/// The bold/semibold face slot used for in-chapter headings and subtitles.
+pub fn FontFamily.heading_face(f: FontFamily) -> u8 {
+    match f {
+        .Serif => FACE_SERIF_BOLD
+        .Sans => ui.FACE_SEMIBOLD
+        .Mono => FACE_MONO_BOLD
+    }
+}
+
+/// The face slot for prose carrying inline `style_bits` (`core.STYLE_*`).
+pub fn FontFamily.styled_face(f: FontFamily, style_bits: u8) -> u8 {
+    let italic = (style_bits & core.STYLE_ITALIC) != 0u8
+    let bold = (style_bits & core.STYLE_BOLD) != 0u8
+    let code = (style_bits & core.STYLE_CODE) != 0u8
+    if code {
+        if bold { return FACE_MONO_BOLD }
+        if italic { return FACE_MONO_ITALIC }
+        return ui.FACE_MONO
+    }
+    match f {
+        .Serif => if bold && italic {
+            FACE_SERIF_BOLD_ITALIC
+        } else if bold {
+            FACE_SERIF_BOLD
+        } else if italic {
+            FACE_SERIF_ITALIC
+        } else {
+            FACE_SERIF_REGULAR
+        }
+        .Sans => if bold && italic {
+            FACE_SANS_BOLD_ITALIC
+        } else if bold {
+            ui.FACE_SEMIBOLD
+        } else if italic {
+            FACE_SANS_ITALIC
+        } else {
+            ui.FACE_REGULAR
+        }
+        .Mono => if bold {
+            FACE_MONO_BOLD
+        } else if italic {
+            FACE_MONO_ITALIC
+        } else {
+            ui.FACE_MONO
+        }
+    }
+}
+
+/// Point size for inline monospace (`<code>` / `<pre>`) matched to the x-height of `font_pt`.
+pub fn code_pt(font_pt: f32) -> f32 { std.f32.round(font_pt * 0.89) }
+
+/// Maps a raw HTML/Markdown heading level (`1..=6`) to a display tier:
+/// `0` = body prose, `1` = major section heading (`h1`/`h2`), `2` = subsection / subtitle (`h3`–`h6`).
+pub fn heading_tier(level: u8) -> u8 {
+    if level == 0u8 { 0u8 } else if level <= 2u8 { 1u8 } else { 2u8 }
+}
+
+/// Point size for an in-chapter heading or subtitle of `tier` (`1` major, `2` minor).
+pub fn subhead_pt(font_pt: f32, tier: u8) -> f32 {
+    if tier == 1u8 {
+        std.f32.round(font_pt * 1.26)
+    } else if tier == 2u8 {
+        std.f32.round(font_pt * 1.10)
+    } else {
+        font_pt
+    }
+}
+
+/// Line height for an in-chapter heading or subtitle of `tier`, always at least `body_line_h`.
+pub fn subhead_line_h(font_pt: f32, tier: u8, body_line_h: f32) -> f32 {
+    if tier == 1u8 {
+        std.num.max(std.f32.round(subhead_pt(font_pt, 1u8) * 1.32), body_line_h)
+    } else if tier == 2u8 {
+        std.num.max(std.f32.round(subhead_pt(font_pt, 2u8) * 1.34), body_line_h)
+    } else {
+        body_line_h
     }
 }
 
@@ -195,9 +284,9 @@ pub fn Measure.label(m: Measure) -> str {
 /// Column width as a multiple of the type size.
 pub fn Measure.em(m: Measure) -> f32 {
     match m {
-        .Narrow => 26.0
-        .Medium => 31.0
-        .Wide => 37.0
+        .Narrow => 32.0
+        .Medium => 40.0
+        .Wide => 50.0
     }
 }
 
@@ -222,6 +311,12 @@ pub struct Look {
     panel: ui.StyleId
     rule: ui.StyleId
     card: ui.StyleId
+    figure_frame: ui.StyleId
+    figure_placeholder: ui.StyleId
+    callout_bg: ui.StyleId
+    callout_bar: ui.StyleId
+    quote_bar: ui.StyleId
+    menu_bar: ui.StyleId
     copper_card: ui.StyleId
     quote: ui.StyleId
     bubble: ui.StyleId
@@ -253,11 +348,21 @@ pub struct Look {
     off: ui.StyleId
     link: ui.StyleId
     field: ui.StyleId
+    /// `field` while it is empty, when the toolkit draws its label as a placeholder.
+    field_empty: ui.StyleId
     // Text.
     reader_title: ui.StyleId
     chapter_no: ui.StyleId
     chapter_title: ui.StyleId
     body: ui.StyleId
+    body_italic: ui.StyleId
+    body_bold: ui.StyleId
+    body_bold_italic: ui.StyleId
+    body_code: ui.StyleId
+    body_code_bold: ui.StyleId
+    body_code_italic: ui.StyleId
+    subhead_major: ui.StyleId
+    subhead_minor: ui.StyleId
     heading: ui.StyleId
     hero: ui.StyleId
     label: ui.StyleId
@@ -367,6 +472,13 @@ pub fn Look.of(mut v: ui.View<Msg>, theme: Theme, font_family: FontFamily, font_
         panel: fill_style(mut v, pal.panel, 0.0)
         rule: fill_style(mut v, pal.rule, 0.0)
         card: card_style(mut v, pal.panel, pal.rule, 12.0)
+        // Warm paper backing on dark themes keeps transparent black-ink diagrams legible.
+        figure_frame: card_style(mut v, if theme.is_light() { pal.paper } else { 0xf4f2ebu32 }, pal.rule, 8.0)
+        figure_placeholder: card_style(mut v, pal.panel, pal.rule, 8.0)
+        callout_bg: fill_style(mut v, pal.panel, 0.0)
+        callout_bar: fill_style(mut v, pal.quiet, 0.0)
+        quote_bar: fill_style(mut v, pal.rule, 0.0)
+        menu_bar: fill_style(mut v, pal.ink, 0.75)
         copper_card: card_style(mut v, pal.paper, pal.rule, 12.0)
         quote: card_style(mut v, pal.hover, pal.rule, 10.0)
         bubble: card_style(mut v, pal.selected, pal.rule, 12.0)
@@ -421,10 +533,30 @@ pub fn Look.of(mut v: ui.View<Msg>, theme: Theme, font_family: FontFamily, font_
             pad: ui.Insets.xy(10.0, 8.0)
             font: ui.Font.sized(13.0, ui.FACE_REGULAR)
         })
+        field_empty: v.style(ui.Style {
+            bg: .Some(rgb(pal.paper))
+            border: .Some(rgb(pal.rule))
+            hover_border: .Some(rgb(pal.quiet))
+            border_w: 1.0
+            radius: 10.0
+            squircle: true
+            color: .Some(rgb(pal.quiet))
+            caret_ink: .Some(rgb(pal.accent))
+            pad: ui.Insets.xy(10.0, 8.0)
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        })
         reader_title: text_style(mut v, pal.quiet, 16.0, serif, .Center)
         chapter_no: text_style(mut v, pal.quiet, 11.0, ui.FACE_SEMIBOLD, .Center)
         chapter_title: text_style(mut v, pal.ink, title_pt, serif, .Center)
         body: text_style(mut v, pal.ink, font_pt, font_family.face(), .Left)
+        body_italic: text_style(mut v, pal.ink, font_pt, font_family.styled_face(core.STYLE_ITALIC), .Left)
+        body_bold: text_style(mut v, pal.ink, font_pt, font_family.styled_face(core.STYLE_BOLD), .Left)
+        body_bold_italic: text_style(mut v, pal.ink, font_pt, font_family.styled_face(core.STYLE_BOLD | core.STYLE_ITALIC), .Left)
+        body_code: text_style(mut v, pal.ink, code_pt(font_pt), font_family.styled_face(core.STYLE_CODE), .Left)
+        body_code_bold: text_style(mut v, pal.ink, code_pt(font_pt), font_family.styled_face(core.STYLE_CODE | core.STYLE_BOLD), .Left)
+        body_code_italic: text_style(mut v, pal.ink, code_pt(font_pt), font_family.styled_face(core.STYLE_CODE | core.STYLE_ITALIC), .Left)
+        subhead_major: text_style(mut v, pal.ink, subhead_pt(font_pt, 1u8), font_family.heading_face(), .Left)
+        subhead_minor: text_style(mut v, pal.ink, subhead_pt(font_pt, 2u8), font_family.heading_face(), .Left)
         heading: text_style(mut v, pal.ink, 15.0, ui.FACE_SEMIBOLD, .Left)
         hero: text_style(mut v, pal.ink, 22.0, serif_strong, .Left)
         label: text_style(mut v, pal.ink, 13.0, ui.FACE_REGULAR, .Left)

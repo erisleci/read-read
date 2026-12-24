@@ -130,6 +130,7 @@ pub fn library_view(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
     let side: f32 = if narrow { 16.0 } else { 32.0 }
     let page_w = std.num.max(std.num.min(vw - side * 2.0, 960.0), 120.0)
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: look.paper }) { mut v =>
+        v.key(settings_shortcut(), ui.Mods { cmd: true }, .OpenSettings { tab: .Appearance })
         if s.confirm_remove_id.is_some() {
             v.key(.Escape, ui.Mods {}, .CancelRemoveBook)
         } else if !s.status_notice.is_empty() {
@@ -146,16 +147,31 @@ pub fn library_view(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
             }
         }
         notice(s, mut v, vw, 0.0, vw, um, look)
+        settings_screen(s, mut v, vw, vh, um, look)
     }
 }
 
 priv fn library_bar(s: State, mut v: ui.View<Msg>, narrow: bool, side: f32, um: UiMetrics, look: Look) {
-    v.col("bar", ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets.xy(side, 12.0), style: look.panel }) { mut v =>
-        v.row("main", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+    let top_pad: f32 = if s.macos_chrome { 10.0 } else { 12.0 }
+    let main_left: f32 = if s.macos_chrome { std.num.max(MACOS_TRAFFIC_LIGHT_INSET - side, 0.0) } else { 0.0 }
+    v.col("bar", ui.Box {
+        w: .Fill
+        gap: 10.0
+        pad: ui.Insets { left: side, top: 0.0, right: side, bottom: 12.0 }
+        style: look.panel
+    }) { mut v =>
+        v.row("main", ui.Box {
+            w: .Fill
+            gap: 8.0
+            align: .Center
+            pad: ui.Insets { left: main_left, top: top_pad, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
             v.text_box("title", "Library", .Fill, fixed(30.0), look.hero)
+            if !narrow { v.button_box("settings", "Settings", fixed(button_w(um, "Settings")), fixed(36.0), look.ghost, .OpenSettings { tab: .Appearance }) }
             v.button_box("back", "Back to reader", fixed(button_w(um, "Back to reader")), fixed(36.0), look.button, .BackToReader)
             v.button_box("open", "Open book", fixed(button_w(um, "Open book")), fixed(36.0), look.primary, .RequestOpenBook)
         }
+        on_titlebar_double_click(mut v)
         if narrow {
             v.col("find", ui.Box { w: .Fill, gap: 8.0 }) { mut v => library_tools(s, mut v, true, um, look) }
         } else {

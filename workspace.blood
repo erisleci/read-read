@@ -2,6 +2,7 @@ Workspace {
     members: [
         "core",
         "storage",
+        "ai",
         "app_ui",
         "desktop",
         "ui_preview",

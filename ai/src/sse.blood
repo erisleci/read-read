@@ -1,4 +1,19 @@
-namespace sync_srv
+namespace ai
+
+/// Why a stream that began with a 2xx status did not yield a complete reply.
+@derive(std.Eq, std.Show, Copy)
+pub enum AiStreamFault {
+    /// Not SSE, or not the provider's JSON.
+    Malformed,
+    /// The connection ended before the provider said the reply was complete.
+    CutShort,
+    /// The provider stopped at its output limit.
+    TooLong,
+    /// The provider's content filter stopped the reply.
+    Blocked,
+    /// The provider sent an error object inside the stream.
+    Provider,
+}
 
 /// Stateful incremental SSE decoder over `pkg/http`'s WHATWG §9.2.6 `http.SseParser`,
 /// translating raw SSE `data:` frames into provider-normalized `AiStreamEvent` values.
@@ -10,6 +25,10 @@ pub struct AiSseDecoder {
     pub saw_done: bool,
     pub saw_event: bool,
     pub error_message: Option<str>,
+    /// Set together with `failed`.
+    pub fault: AiStreamFault,
+    /// The provider's last stated reason for ending the reply, or empty.
+    pub finish_reason: str,
 }
 
 /// Creates a fresh incremental SSE decoder for `provider`.
@@ -22,7 +41,51 @@ pub fn AiSseDecoder.new(provider: AiProviderKind) -> AiSseDecoder {
         saw_done: false,
         saw_event: false,
         error_message: .None,
+        fault: .Malformed,
+        finish_reason: "",
     }
+}
+
+/// What a stated finish reason says is wrong with the reply, or `.None` when it is complete.
+priv fn finish_fault(reason: str) -> Option<AiStreamFault> {
+    match reason {
+        "stop" | "STOP" => .None,
+        "length" | "MAX_TOKENS" => .Some(AiStreamFault.TooLong),
+        _ => .Some(AiStreamFault.Blocked),
+    }
+}
+
+priv fn AiSseDecoder.fail_with(mut dec: AiSseDecoder, fault: AiStreamFault, message: str) -> AiStreamEvent {
+    dec.done = true
+    dec.failed = true
+    dec.fault = fault
+    dec.error_message = .Some(message.clone())
+    AiStreamEvent.Error { message: message.clone() }
+}
+
+/// Marks the reply complete, unless the provider said it stopped for another reason.
+priv fn AiSseDecoder.complete(mut dec: AiSseDecoder) -> AiStreamEvent {
+    dec.done = true
+    if !dec.finish_reason.is_empty() && finish_fault(dec.finish_reason) is .Some(fault) {
+        let label: str = dec.provider.label()
+        let reason: str = truncate_utf8(dec.finish_reason, 40u64)
+        return dec.fail_with(fault, "${label} ended the reply early: ${reason}")
+    }
+    dec.saw_done = true
+    AiStreamEvent.Done
+}
+
+/// The finish reason in one payload, or empty.
+priv fn payload_finish_reason(provider: AiProviderKind, val: std.json.Value) -> str {
+    let (list, field) = match provider {
+        .OpenAi => ("choices", "finish_reason"),
+        .Gemini => ("candidates", "finishReason"),
+    }
+    let .Some(items) = val.get_view(list) else { return "" }
+    if !items.is_array() { return "" }
+    let .Some(first) = items.at_view(0u64) else { return "" }
+    let .Some(reason) = first.get_view(field) else { return "" }
+    reason.as_str() ?? ""
 }
 
 /// Parses one dispatched SSE `data` payload for `provider`.
@@ -33,6 +96,18 @@ pub fn AiSseDecoder.new(provider: AiProviderKind) -> AiSseDecoder {
 /// - `.Some(.Error(msg))` for malformed JSON or provider error objects
 /// - `.None` for valid non-content control frames (e.g. role-only or finish-reason frames)
 pub fn parse_sse_payload(provider: AiProviderKind, data: str) -> Option<AiStreamEvent> {
+    let reason: str = ""
+    let fault: AiStreamFault = .Malformed
+    parse_payload(provider, data, mut reason, mut fault)
+}
+
+/// `parse_sse_payload`, also storing a stated finish reason and what kind of `.Error` it returns.
+priv fn parse_payload(
+    provider: AiProviderKind,
+    data: str,
+    mut reason: str,
+    mut fault: AiStreamFault,
+) -> Option<AiStreamEvent> {
     let trimmed: str = data.trim()
     if trimmed.is_empty() {
         return .None
@@ -50,8 +125,11 @@ pub fn parse_sse_payload(provider: AiProviderKind, data: str) -> Option<AiStream
         },
     }
     if extract_error_from_value(val) is .Some(err_msg) {
+        fault = .Provider
         return .Some(AiStreamEvent.Error { message: err_msg })
     }
+    let stated: str = payload_finish_reason(provider, val)
+    if !stated.is_empty() { reason = stated }
     match provider {
         .OpenAi => extract_openai_delta(val),
         .Gemini => extract_gemini_delta(val),
@@ -139,34 +217,27 @@ pub fn AiSseDecoder.feed_bytes(
             try dec.parser.step(chunk, mut at)
         let emit: Option<AiStreamEvent> = match stepped {
             .Err(http.BadReply { at: bad_at }) => {
-                dec.done = true
-                dec.failed = true
-                .Some(AiStreamEvent.Error {
-                    message: "malformed SSE frame at byte ${bad_at}",
-                })
+                .Some(dec.fail_with(.Malformed, "malformed SSE frame at byte ${bad_at}"))
             },
             .Ok(.None) => break true,
             .Ok(.Some(ev)) => {
-                let parsed: Option<AiStreamEvent> = parse_sse_payload(dec.provider, ev.data)
+                let reason: str = dec.finish_reason.clone()
+                let fault: AiStreamFault = .Malformed
+                let parsed: Option<AiStreamEvent> = parse_payload(dec.provider, ev.data, mut reason, mut fault)
+                dec.finish_reason = reason
                 if !ev.data.trim().is_empty() && !(parsed is .Some(.Error { .. })) {
                     dec.saw_event = true
                 }
-                parsed
+                match parsed {
+                    .Some(.Done) => .Some(dec.complete()),
+                    .Some(.Error { message }) => .Some(dec.fail_with(fault, message)),
+                    other => other,
+                }
             },
         }
         if emit is .Some(ai_ev) {
             let terminal: bool = match ai_ev {
-                .Done => {
-                    dec.done = true
-                    dec.saw_done = true
-                    true
-                },
-                .Error { message } => {
-                    dec.done = true
-                    dec.failed = true
-                    dec.error_message = .Some(message.clone())
-                    true
-                },
+                .Done | .Error { .. } => true,
                 .Delta { .. } => dec.done,
             }
             let keep: bool = on_event(ai_ev)
@@ -181,30 +252,21 @@ pub fn AiSseDecoder.feed_bytes(
 /// Signals clean HTTP response EOF.
 ///
 /// - OpenAI requires an explicit `[DONE]` sentinel; EOF without it is a truncated stream error.
-/// - Gemini terminates on EOF without `[DONE]`, but an empty 2xx response with no valid SSE
-///   payload is reported as an error rather than a clean completion.
+/// - Gemini has no sentinel. Its last frame states a `finishReason`, so EOF without one means the
+///   reply was cut short, and an empty 2xx response is an error too.
 pub fn AiSseDecoder.finish(mut dec: AiSseDecoder, on_event: |AiStreamEvent| -> bool) {
     if dec.done {
         return
     }
-    dec.done = true
-    match dec.provider {
-        .OpenAi => {
-            let msg: str = "openai stream ended before [DONE]"
-            dec.failed = true
-            dec.error_message = .Some(msg.clone())
-            let _ = on_event(AiStreamEvent.Error { message: msg })
-        },
-        .Gemini => {
-            if !dec.saw_event {
-                let msg: str = "gemini stream ended with empty response"
-                dec.failed = true
-                dec.error_message = .Some(msg.clone())
-                let _ = on_event(AiStreamEvent.Error { message: msg })
-            } else {
-                dec.saw_done = true
-                let _ = on_event(AiStreamEvent.Done)
-            }
+    let last: AiStreamEvent = match dec.provider {
+        .OpenAi => dec.fail_with(.CutShort, "openai stream ended before [DONE]"),
+        .Gemini => if !dec.saw_event {
+            dec.fail_with(.CutShort, "gemini stream ended with empty response")
+        } else if dec.finish_reason.is_empty() {
+            dec.fail_with(.CutShort, "gemini stream ended before a finish reason")
+        } else {
+            dec.complete()
         },
     }
+    let _ = on_event(last)
 }

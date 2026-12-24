@@ -126,7 +126,17 @@ pub struct Metrics {
     other: f32
 }
 
-priv fn is_mono(face: u8) -> bool { face == ui.FACE_MONO || face == ui.FACE_TABULAR_MONO }
+priv fn is_mono(face: u8) -> bool {
+    face == ui.FACE_MONO || face == ui.FACE_TABULAR_MONO || face == FACE_MONO_ITALIC || face == FACE_MONO_BOLD
+}
+
+priv fn is_serif_face(face: u8) -> bool {
+    face >= FACE_SERIF_REGULAR && face <= FACE_SERIF_BOLD_ITALIC
+}
+
+priv fn is_bold_face(face: u8) -> bool {
+    face == FACE_SERIF_BOLD || face == FACE_SERIF_BOLD_ITALIC || face == FACE_SANS_BOLD_ITALIC || face == FACE_MONO_BOLD || face == ui.FACE_SEMIBOLD || face == ui.FACE_BOLD
+}
 
 /// Measures each glyph with the host. A host with no font metrics (the browser
 /// surface, headless tests) gives every character the same width, which would
@@ -136,12 +146,12 @@ pub fn Metrics.of(mut v: ui.View<Msg>, font: ui.Font) -> Metrics {
     let bytes = std.bytes.of_str(ASCII)
     let size = font.effective_pt()
     let mono = is_mono(font.face)
-    let serif = font.face >= ui.FACE_USER
+    let serif = is_serif_face(font.face)
     let script_style: u8 = if mono { 2u8 } else if serif { 1u8 } else { 0u8 }
     // Mono glyphs are all alike, so only a sans face tells whether the host measures at all.
     let probe = ui.Font.sized(size, if mono { ui.FACE_REGULAR } else { font.face })
     let uniform = v.measure_text("i", probe) == v.measure_text("W", probe)
-    let em = if font.face == ui.FACE_USER + 1u8 || font.face == ui.FACE_SEMIBOLD || font.face == ui.FACE_BOLD { size * SEMIBOLD_EM } else { size }
+    let em = if is_bold_face(font.face) { size * SEMIBOLD_EM } else { size }
     let ascii = Vec.with_capacity<f32>(bytes.len())
     for i in 0..bytes.len() {
         let w: f32 = if uniform { 0.0 } else { v.measure_bytes(bytes[i..i + 1u64], font) }

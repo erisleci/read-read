@@ -185,7 +185,7 @@ jobs:
           set -euo pipefail
           blood pkg fetch
           blood check
-          blood lint core storage app_ui desktop ui_preview sync_srv
+          blood lint core storage ai app_ui desktop ui_preview sync_srv
           blood test
           ./ui_preview/bin/blood-ui-preview build ./app_ui --out /tmp/read-read-preview
           node ui_preview/tests/host_test.mjs /tmp/read-read-preview

@@ -113,8 +113,8 @@ test "open creates the schema and its index" {
     provide { std.sys.Host } {
         let s = Store.open_memory()?
         defer Store.close(move s)
-        let rows = select(mut s.db, "SELECT name FROM sqlite_schema WHERE name IN ('books', 'reading_progress', 'chat_messages', 'idx_chat_messages_book_id', 'preferences', 'bookmarks', 'idx_bookmarks_book_pos')", [])?
-        assert rows.rows.len() == 7
+        let rows = select(mut s.db, "SELECT name FROM sqlite_schema WHERE name IN ('books', 'reading_progress', 'chat_messages', 'idx_chat_messages_book_id', 'preferences', 'ai_settings', 'bookmarks', 'idx_bookmarks_book_pos')", [])?
+        assert rows.rows.len() == 8
         init_schema(mut s.db)?
     }
 }
@@ -603,6 +603,24 @@ test "a chat horizon with a part missing or out of range is a corrupt row" {
         }
         raw(mut s, "UPDATE chat_messages SET horizon_chapter = NULL, horizon_para = NULL, horizon_offset = NULL")?
         assert s.list_chat_messages("novel")?[0].required_horizon.is_none()
+    }
+}
+
+test "companion settings are absent until saved, and damaged ones are reported" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer Store.close(move s)
+        assert s.load_ai_settings()? is .None
+        let rec = AiSettingsRecord { provider: "openai", openai: ProviderRecord { model: "m-1", key_saved: true }, gemini: ProviderRecord { base_url: "https://example.com" }, updated_at: 1i64 }
+        s.save_ai_settings(rec)?
+        assert s.load_ai_settings()? == .Some(rec.clone())
+        let changed = AiSettingsRecord { provider: "off", openai: ProviderRecord {}, gemini: ProviderRecord {}, updated_at: 2i64 }
+        s.save_ai_settings(changed)?
+        assert s.load_ai_settings()? == .Some(changed.clone())
+        assert select(mut s.db, "SELECT id FROM ai_settings", [])?.rows.len() == 1
+        assert (try s.save_ai_settings(AiSettingsRecord { provider: "", ..changed })).is_err()
+        execute(mut s.db, "UPDATE ai_settings SET openai_key_saved = 7", [])?
+        assert (try s.load_ai_settings()).is_err()
     }
 }
 

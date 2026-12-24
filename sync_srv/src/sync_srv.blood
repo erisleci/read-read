@@ -21,7 +21,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println_stdout("  sync_srv --help        Show this help message")
 }
 
-priv fn run_probe_for(provider: AiProviderKind, key_env: str, model_env: str) -> bool
+priv fn run_probe_for(provider: ai.AiProviderKind, key_env: str, model_env: str) -> bool
     needs { std.sys.Env, std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
     let key: Option<str> = std.sys.Env.var(key_env)
     let model: Option<str> = std.sys.Env.var(model_env)
@@ -36,10 +36,10 @@ priv fn run_probe_for(provider: AiProviderKind, key_env: str, model_env: str) ->
         write_stdout("[probe] ${label}: stream> ")
     }
     let printed: u64 = 0u64
-    let res: AiProbeResult = probe_provider(provider, key, model, |delta: str| {
+    let res: ai.AiProbeResult = ai.probe_provider(provider, key, model, |delta: str| {
         if printed < 240u64 {
             let room: u64 = 240u64 - printed
-            let shown: str = truncate_utf8(delta, room)
+            let shown: str = ai.truncate_utf8(delta, room)
             printed = printed + shown.len()
             write_stdout(shown)
         }

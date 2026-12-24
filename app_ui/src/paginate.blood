@@ -1,7 +1,26 @@
 namespace app_ui
 
-/// Space between two paragraphs. The horizon rule is drawn inside it.
+/// Space between two paragraphs or around a figure. The horizon rule is drawn inside it.
 pub const PARA_GAP: f32 = 22.0
+
+/// Extra breathing room above a major (tier 1) or minor (tier 2) section heading.
+pub const HEADING_MAJOR_EXTRA_GAP: f32 = 12.0
+pub const HEADING_MINOR_EXTRA_GAP: f32 = 6.0
+
+/// Tighter gap below a section heading so it visually binds to the paragraph it introduces.
+pub const HEADING_AFTER_GAP: f32 = 14.0
+
+/// Tighter gap between a definition term (`<dt>`) and its description (`<dd>`).
+pub const DEF_TERM_AFTER_GAP: f32 = 6.0
+
+/// Internal paragraph gap inside a callout or code block.
+pub const CALLOUT_INNER_GAP: f32 = 10.0
+
+/// Top and bottom inner padding cap on a callout or code block box.
+pub const CALLOUT_CAP: f32 = 10.0
+
+/// Padding inside a figure frame around the rendered illustration or diagram.
+pub const FIGURE_PAD: f32 = 8.0
 
 /// One wrapped line placed onto a reader page, as a byte range of its paragraph.
 @derive(Copy, Eq)
@@ -12,14 +31,73 @@ pub struct PageLine {
     end_byte: u64
     is_para_start: bool
     is_para_end: bool
+    /// `0` = body prose, `1` = major section heading, `2` = subsection / subtitle.
+    heading_tier: u8 = 0u8
+    block_kind: core.BlockKind = .Body
+    /// True when this line continues the same block container (callout/quote/code) as the previous line.
+    same_block_prev: bool = false
+    /// True when this line starts a boxed container on this page (adds `CALLOUT_CAP` above text).
+    box_top: bool = false
+    /// True when this line ends a boxed container on this page (adds `CALLOUT_CAP` below text).
+    box_bot: bool = false
+}
+
+/// Whether `kind` draws a shaded block surface (callout or code block).
+pub fn is_boxed_block(kind: core.BlockKind) -> bool {
+    kind == .Callout || kind == .CodeBlock
+}
+
+/// Horizontal left inset inside the prose column for `kind`.
+pub fn block_inset_left(kind: core.BlockKind) -> f32 {
+    match kind {
+        .Callout => 18.0
+        .Quote => 18.0
+        .CodeBlock => 14.0
+        .Body | .DefTerm => 0.0
+    }
+}
+
+/// Horizontal right inset inside the prose column for `kind`.
+pub fn block_inset_right(kind: core.BlockKind) -> f32 {
+    match kind {
+        .Callout => 14.0
+        .Quote => 8.0
+        .CodeBlock => 14.0
+        .Body | .DefTerm => 0.0
+    }
+}
+
+/// Top padding cap above the text of `line`.
+pub fn line_box_top(line: PageLine) -> f32 { if line.box_top { CALLOUT_CAP } else { 0.0 } }
+
+/// Bottom padding cap below the text of `line`.
+pub fn line_box_bot(line: PageLine) -> f32 { if line.box_bot { CALLOUT_CAP } else { 0.0 } }
+
+/// One figure (raster image or SVG drawing) placed onto a reader page.
+@derive(Copy)
+pub struct PageFigure {
+    para: u32
+    image_index: u32
+    draw_w: f32
+    draw_h: f32
+    card_h: f32
+}
+
+/// A line or figure slot in top-to-bottom order on a page.
+@derive(Copy, Eq)
+pub enum PageSlot {
+    Line { ix: u64 }
+    Figure { ix: u64 }
 }
 
 /// One viewport-sized page within a chapter.
 pub struct PageSlice {
     lines: Vec<PageLine>
-    /// Where the first line starts.
+    figures: Vec<PageFigure> = []
+    slots: Vec<PageSlot> = []
+    /// Where the first slot starts.
     first_pos: core.ReadingPos
-    /// Exclusive end of the last line, even when it stops inside a paragraph.
+    /// Exclusive end of the last slot, even when it stops inside a paragraph.
     last_end_pos: core.ReadingPos
     show_header: bool
 }
@@ -32,8 +110,11 @@ pub struct LayoutKey {
     wrap_width: u32
     page_h: u32
     line_h: u32
+    h1_line_h: u32 = 0u32
+    h2_line_h: u32 = 0u32
     opener_h: u32
     metrics: u64
+    image_dims: u64 = 0u64
 }
 
 /// The sizes pages are cut to, in points.
@@ -44,6 +125,128 @@ pub struct PageBox {
     line_h: f32
     /// Reserved above the first line of the first page only.
     opener_h: f32
+    /// Line heights for tier-1 and tier-2 headings (`0.0` falls back to `line_h`).
+    h1_line_h: f32 = 0.0
+    h2_line_h: f32 = 0.0
+}
+
+/// Line height for a line with `heading_tier`.
+pub fn line_height_for(tier: u8, size: PageBox) -> f32 {
+    if tier == 1u8 && size.h1_line_h > 0.0 { return size.h1_line_h }
+    if tier == 2u8 && size.h2_line_h > 0.0 { return size.h2_line_h }
+    size.line_h
+}
+
+/// Glyph metrics for body prose plus in-chapter headings and inline styles.
+pub struct PageMetrics {
+    body: Metrics
+    h1: Metrics
+    h2: Metrics
+    italic: Metrics
+    bold: Metrics
+    bold_italic: Metrics
+    code: Metrics
+}
+
+pub fn PageMetrics.uniform(m: Metrics) -> PageMetrics {
+    PageMetrics {
+        body: m.clone()
+        h1: m.clone()
+        h2: m.clone()
+        italic: m.clone()
+        bold: m.clone()
+        bold_italic: m.clone()
+        code: m.clone()
+    }
+}
+
+/// Measures heading and inline-style fonts only for variants that actually appear in `ch`.
+pub fn PageMetrics.of_chapter(mut v: ui.View<Msg>, s: State, ch: core.Chapter, body: Metrics) -> PageMetrics {
+    let has_h1 = false
+    let has_h2 = false
+    for h in ch.headings {
+        let tier = heading_tier(h.level)
+        if tier == 1u8 { has_h1 = true } else if tier == 2u8 { has_h2 = true }
+    }
+    let has_italic = false
+    let has_bold = false
+    let has_bold_italic = false
+    let has_code = false
+    for sp in ch.styles {
+        if (sp.style & core.STYLE_CODE) != 0u8 {
+            has_code = true
+        } else {
+            let it = (sp.style & core.STYLE_ITALIC) != 0u8
+            let bd = (sp.style & core.STYLE_BOLD) != 0u8
+            if it && bd { has_bold_italic = true } else if bd { has_bold = true } else if it { has_italic = true }
+        }
+    }
+    for blk in ch.blocks {
+        if blk.kind == .CodeBlock { has_code = true }
+    }
+    let h1 = if has_h1 {
+        Metrics.of(mut v, ui.Font.sized(subhead_pt(s.font_pt, 1u8), s.font_family.heading_face()))
+    } else {
+        body.clone()
+    }
+    let h2 = if has_h2 {
+        Metrics.of(mut v, ui.Font.sized(subhead_pt(s.font_pt, 2u8), s.font_family.heading_face()))
+    } else {
+        body.clone()
+    }
+    let italic = if has_italic {
+        Metrics.of(mut v, ui.Font.sized(s.font_pt, s.font_family.styled_face(core.STYLE_ITALIC)))
+    } else {
+        body.clone()
+    }
+    let bold = if has_bold {
+        Metrics.of(mut v, ui.Font.sized(s.font_pt, s.font_family.styled_face(core.STYLE_BOLD)))
+    } else {
+        body.clone()
+    }
+    let bold_italic = if has_bold_italic {
+        Metrics.of(mut v, ui.Font.sized(s.font_pt, s.font_family.styled_face(core.STYLE_BOLD | core.STYLE_ITALIC)))
+    } else {
+        body.clone()
+    }
+    let code = if has_code {
+        Metrics.of(mut v, ui.Font.sized(code_pt(s.font_pt), s.font_family.styled_face(core.STYLE_CODE)))
+    } else {
+        body.clone()
+    }
+    PageMetrics { body: body.clone(), h1, h2, italic, bold, bold_italic, code }
+}
+
+pub fn PageMetrics.for_tier(pm: PageMetrics, tier: u8) -> Metrics {
+    if tier == 1u8 {
+        pm.h1.clone()
+    } else if tier == 2u8 {
+        pm.h2.clone()
+    } else {
+        pm.body.clone()
+    }
+}
+
+/// Picks the exact `Metrics` for a character with `heading_tier`, `block_kind`, and `style_bits`.
+pub fn PageMetrics.for_style(pm: PageMetrics, tier: u8, block_kind: core.BlockKind, style_bits: u8) -> Metrics {
+    if block_kind == .CodeBlock || (style_bits & core.STYLE_CODE) != 0u8 { return pm.code.clone() }
+    if tier > 0u8 { return pm.for_tier(tier) }
+    let it = (style_bits & core.STYLE_ITALIC) != 0u8
+    let bd = (style_bits & core.STYLE_BOLD) != 0u8
+    if it && bd { return pm.bold_italic.clone() }
+    if bd { return pm.bold.clone() }
+    if it { return pm.italic.clone() }
+    pm.body.clone()
+}
+
+pub fn PageMetrics.fingerprint(pm: PageMetrics) -> u64 {
+    let hash = mix(FNV_START, pm.body.fingerprint())
+    hash = mix(hash, pm.h1.fingerprint())
+    hash = mix(hash, pm.h2.fingerprint())
+    hash = mix(hash, pm.italic.fingerprint())
+    hash = mix(hash, pm.bold.fingerprint())
+    hash = mix(hash, pm.bold_italic.fingerprint())
+    mix(hash, pm.code.fingerprint())
 }
 
 /// One drawn page. A confirmation is only taken for exactly the page on screen.
@@ -74,52 +277,260 @@ pub struct LayoutCache {
     builds: u64 = 0u64
 }
 
-/// Wraps every paragraph of chapter `chapter` and slices the lines into pages. A paragraph
-/// never leaves just its first line at the bottom of a page.
+/// Wraps every paragraph of chapter `chapter` and slices lines and figures into pages.
 pub fn paginate_chapter(ch: core.Chapter, chapter: u32, size: PageBox, m: Metrics) -> Vec<PageSlice> {
+    paginate_chapter_with_images(ch, chapter, [], [], size, m)
+}
+
+/// Resolves natural pixel size and SVG status for `image_index`.
+priv fn figure_natural_size(book_images: [core.BookImage], image_sizes: [(u32, u32)], image_index: u32) -> (f32, f32, bool) {
+    let idx = image_index.to_u64()
+    let is_svg = idx < book_images.len() && book_images[idx].media_type == "image/svg+xml"
+    if idx < image_sizes.len() {
+        let (hw, hh) = image_sizes[idx]
+        if hw > 0u32 && hh > 0u32 { return (hw.to_f32(), hh.to_f32(), is_svg) }
+    }
+    if idx < book_images.len() {
+        let img = book_images[idx]
+        if img.width > 0u32 && img.height > 0u32 { return (img.width.to_f32(), img.height.to_f32(), is_svg) }
+    }
+    (800.0, 600.0, is_svg)
+}
+
+/// Fits a figure into `(max_w, max_h)` while preserving its aspect ratio.
+priv fn fit_figure_size(nat_w: f32, nat_h: f32, is_svg: bool, max_w: f32, max_h: f32) -> (f32, f32) {
+    let safe_w = std.num.max(nat_w, 1.0)
+    let safe_h = std.num.max(nat_h, 1.0)
+    let limit_w = std.num.max(max_w, 48.0)
+    let limit_h = std.num.max(max_h, 48.0)
+    // Vector diagrams with small viewBox units scale up cleanly to stay readable;
+    // small raster icons stay crisp at their natural pixel size.
+    let target_w = if is_svg {
+        std.num.min(limit_w, std.num.max(safe_w, std.num.min(limit_w, 420.0)))
+    } else {
+        std.num.min(limit_w, safe_w)
+    }
+    let scale = target_w / safe_w
+    let draw_w = safe_w * scale
+    let draw_h = safe_h * scale
+    if draw_h > limit_h {
+        let shrink = limit_h / draw_h
+        draw_w *= shrink
+        draw_h = limit_h
+    }
+    (std.num.max(std.f32.floor(draw_w), 16.0), std.num.max(std.f32.floor(draw_h), 16.0))
+}
+
+/// Wraps every paragraph of chapter `chapter` and slices lines and figures into pages.
+/// A paragraph never leaves just its first line at the bottom of a page, a heading stays with
+/// the start of what follows it, and a figure moves to the next page if it cannot fit cleanly.
+pub fn paginate_chapter_with_images(
+    ch: core.Chapter,
+    chapter: u32,
+    book_images: [core.BookImage],
+    image_sizes: [(u32, u32)],
+    size: PageBox,
+    m: Metrics,
+) -> Vec<PageSlice> {
+    paginate_chapter_full(ch, chapter, book_images, image_sizes, size, PageMetrics.uniform(m))
+}
+
+priv fn gap_between_blocks(
+    prev_tier: u8,
+    prev_kind: core.BlockKind,
+    next_tier: u8,
+    next_kind: core.BlockKind,
+    same_group: bool,
+    prev_is_figure: bool,
+    next_is_figure: bool,
+) -> f32 {
+    if next_is_figure {
+        return if prev_tier > 0u8 && !prev_is_figure { HEADING_AFTER_GAP } else { PARA_GAP }
+    }
+    if same_group && !prev_is_figure && (next_kind == .Callout || next_kind == .CodeBlock || next_kind == .Quote) {
+        return CALLOUT_INNER_GAP
+    }
+    if prev_kind == .DefTerm && next_kind == .Body && next_tier == 0u8 && !prev_is_figure {
+        return DEF_TERM_AFTER_GAP
+    }
+    if next_kind == .Callout || next_kind == .CodeBlock {
+        return PARA_GAP
+    }
+    if next_tier == 1u8 { return PARA_GAP + HEADING_MAJOR_EXTRA_GAP }
+    if next_tier == 2u8 { return PARA_GAP + HEADING_MINOR_EXTRA_GAP }
+    if prev_tier > 0u8 && !prev_is_figure { return HEADING_AFTER_GAP }
+    PARA_GAP
+}
+
+priv fn flush_page_box_caps(mut lines: Vec<PageLine>) {
+    if !lines.is_empty() {
+        let last_ix = lines.len() - 1u64
+        if is_boxed_block(lines[last_ix].block_kind) {
+            lines[last_ix].box_bot = true
+        }
+    }
+}
+
+pub fn paginate_chapter_full(
+    ch: core.Chapter,
+    chapter: u32,
+    book_images: [core.BookImage],
+    image_sizes: [(u32, u32)],
+    size: PageBox,
+    pm: PageMetrics,
+) -> Vec<PageSlice> {
     let budget = std.num.max(size.page_h, size.line_h)
     let pages: Vec<PageSlice> = []
     let lines: Vec<PageLine> = []
+    let figures: Vec<PageFigure> = []
+    let slots: Vec<PageSlot> = []
     let y = size.opener_h
+    let prev_tier: u8 = 0u8
+    let prev_kind = core.BlockKind.Body
+    let prev_is_figure = false
+    let max_fig_w = std.num.max(size.wrap_width - FIGURE_PAD * 2.0, 48.0)
+    let full_fig_h = std.num.max(budget - FIGURE_PAD * 2.0, 48.0)
     for p in 0..ch.paragraphs.len() {
-        let spans = core.wrap_paragraph_spans(ch.paragraphs[p], size.wrap_width, |c: u32| -> f32 { m.char_width(c) })
-        let n = spans.len()
-        for i in 0..n {
-            let gap: f32 = if i == 0u64 && !lines.is_empty() { PARA_GAP } else { 0.0 }
-            let need = if i == 0u64 && n > 1u64 { size.line_h * 2.0 } else { size.line_h }
-            if !lines.is_empty() && y + gap + need > budget {
-                pages.push(page_of(move lines, chapter, pages.is_empty()))
+        if ch.image_at(p.to_u32()) is .Some(cimg) {
+            let (nat_w, nat_h, is_svg) = figure_natural_size(book_images, image_sizes, cimg.image_index)
+            let gap: f32 = if !slots.is_empty() {
+                gap_between_blocks(prev_tier, prev_kind, 0u8, .Body, false, prev_is_figure, true)
+            } else {
+                0.0
+            }
+            let avail_h = if slots.is_empty() {
+                std.num.max(budget - y - FIGURE_PAD * 2.0, 48.0)
+            } else {
+                full_fig_h
+            }
+            let (draw_w, draw_h) = fit_figure_size(nat_w, nat_h, is_svg, max_fig_w, avail_h)
+            let card_h = draw_h + FIGURE_PAD * 2.0
+            if !slots.is_empty() && y + gap + card_h > budget {
+                flush_page_box_caps(mut lines)
+                pages.push(page_of(move lines, move figures, move slots, chapter, pages.is_empty()))
                 lines = []
+                figures = []
+                slots = []
                 y = 0.0
                 gap = 0.0
+                let (w2, h2) = fit_figure_size(nat_w, nat_h, is_svg, max_fig_w, full_fig_h)
+                draw_w = w2
+                draw_h = h2
+                card_h = draw_h + FIGURE_PAD * 2.0
             }
+            let fig_ix = figures.len()
+            figures.push(PageFigure { para: p.to_u32(), image_index: cimg.image_index, draw_w, draw_h, card_h })
+            slots.push(.Figure { ix: fig_ix })
+            y += gap + card_h
+            prev_tier = 0u8
+            prev_kind = .Body
+            prev_is_figure = true
+            continue
+        }
+        let p_u32 = p.to_u32()
+        let blk_opt = ch.block_at(p_u32)
+        let bkind = if blk_opt is .Some(b) { b.kind } else { core.BlockKind.Body }
+        let blk_starts = if blk_opt is .Some(b) { b.starts_group } else { true }
+        let blk_ends = if blk_opt is .Some(b) { b.ends_group } else { true }
+        let raw_tier = heading_tier(ch.heading_level(p_u32))
+        // Headings inside a callout (e.g. "Tip", "Note", "Warning") stay compact minor headings.
+        let tier: u8 = if bkind == .Callout && raw_tier > 0u8 { 2u8 } else { raw_tier }
+        let lh = line_height_for(tier, size)
+        let avail_w = std.num.max(size.wrap_width - block_inset_left(bkind) - block_inset_right(bkind), 48.0)
+        let has_inline = bkind != .CodeBlock && ch.has_styles_in(p_u32, 0u64, ch.paragraphs[p].len())
+        let spans = if has_inline {
+            core.wrap_paragraph_spans_at(ch.paragraphs[p], avail_w, |at: u64, c: u32| -> f32 {
+                pm.for_style(tier, bkind, ch.style_at(p_u32, at)).char_width(c)
+            })
+        } else {
+            let lm = pm.for_style(tier, bkind, 0u8)
+            core.wrap_paragraph_spans(ch.paragraphs[p], avail_w, |c: u32| -> f32 { lm.char_width(c) })
+        }
+        let n = spans.len()
+        for i in 0..n {
+            let same_group = i == 0u64 && !slots.is_empty() && !prev_is_figure && !blk_starts && prev_kind == bkind
+            let gap: f32 = if i == 0u64 && !slots.is_empty() {
+                gap_between_blocks(prev_tier, prev_kind, tier, bkind, same_group, prev_is_figure, false)
+            } else {
+                0.0
+            }
+            let top_cap: f32 = if is_boxed_block(bkind) && ((i == 0u64 && !same_group) || slots.is_empty()) { CALLOUT_CAP } else { 0.0 }
+            let bot_cap: f32 = if is_boxed_block(bkind) && i + 1u64 == n && blk_ends { CALLOUT_CAP } else { 0.0 }
+            let need = if i == 0u64 && (tier > 0u8 || bkind == .DefTerm) {
+                let own_h = top_cap + lh * n.to_f32() + bot_cap
+                let follow_gap = if bkind == .DefTerm { DEF_TERM_AFTER_GAP } else if bkind == .Callout { CALLOUT_INNER_GAP } else { HEADING_AFTER_GAP }
+                let follow_cap: f32 = if is_boxed_block(bkind) { CALLOUT_CAP } else { 0.0 }
+                let follow = if p + 1u64 < ch.paragraphs.len() { follow_gap + size.line_h + follow_cap } else { 0.0 }
+                std.num.min(own_h + follow, budget)
+            } else if i == 0u64 && n > 1u64 {
+                top_cap + lh * 2.0
+            } else {
+                top_cap + lh + bot_cap
+            }
+            if !slots.is_empty() && y + gap + need > budget {
+                flush_page_box_caps(mut lines)
+                pages.push(page_of(move lines, move figures, move slots, chapter, pages.is_empty()))
+                lines = []
+                figures = []
+                slots = []
+                y = 0.0
+                gap = 0.0
+                same_group = false
+                top_cap = if is_boxed_block(bkind) { CALLOUT_CAP } else { 0.0 }
+            }
+            let line_ix_pos = lines.len()
             lines.push(PageLine {
-                para: p.to_u32()
+                para: p_u32
                 line_ix: i
                 start_byte: spans[i].start_byte
                 end_byte: spans[i].end_byte
                 is_para_start: i == 0u64
                 is_para_end: i + 1u64 == n
+                heading_tier: tier
+                block_kind: bkind
+                same_block_prev: same_group
+                box_top: top_cap > 0.0
+                box_bot: bot_cap > 0.0
             })
-            y += gap + size.line_h
+            slots.push(.Line { ix: line_ix_pos })
+            y += gap + top_cap + lh + bot_cap
+            prev_tier = tier
+            prev_kind = bkind
+            prev_is_figure = false
         }
     }
-    if !lines.is_empty() || pages.is_empty() {
-        pages.push(page_of(move lines, chapter, pages.is_empty()))
+    if !slots.is_empty() || pages.is_empty() {
+        flush_page_box_caps(mut lines)
+        pages.push(page_of(move lines, move figures, move slots, chapter, pages.is_empty()))
     }
     pages
 }
 
-priv fn page_of(move lines: Vec<PageLine>, chapter: u32, show_header: bool) -> PageSlice {
+priv fn page_of(
+    move lines: Vec<PageLine>,
+    move figures: Vec<PageFigure>,
+    move slots: Vec<PageSlot>,
+    chapter: u32,
+    show_header: bool,
+) -> PageSlice {
     let first_pos = core.ReadingPos { chapter }
     let last_end_pos = core.ReadingPos { chapter }
-    if !lines.is_empty() {
+    if !slots.is_empty() {
+        first_pos = match slots[0u64] {
+            .Line { ix } => core.ReadingPos { chapter, para: lines[ix].para, byte_offset: lines[ix].start_byte }
+            .Figure { ix } => core.ReadingPos { chapter, para: figures[ix].para, byte_offset: 0u64 }
+        }
+        last_end_pos = match slots[slots.len() - 1u64] {
+            .Line { ix } => core.ReadingPos { chapter, para: lines[ix].para, byte_offset: lines[ix].end_byte }
+            .Figure { ix } => core.ReadingPos { chapter, para: figures[ix].para, byte_offset: 0u64 }
+        }
+    } else if !lines.is_empty() {
         let first = lines[0u64]
         let last = lines[lines.len() - 1u64]
         first_pos = core.ReadingPos { chapter, para: first.para, byte_offset: first.start_byte }
         last_end_pos = core.ReadingPos { chapter, para: last.para, byte_offset: last.end_byte }
     }
-    PageSlice { lines, first_pos, last_end_pos, show_header }
+    PageSlice { lines, figures, slots, first_pos, last_end_pos, show_header }
 }
 
 /// The last page that starts at or before `pos`, so a position in the space a line broke at
@@ -133,19 +544,102 @@ pub fn page_index_for_pos(pages: [PageSlice], pos: core.ReadingPos) -> u32 {
     found
 }
 
-/// How far below the top of the page each line starts.
+/// Vertical gap above `slot_ix`, or `0.0` when consecutive lines belong to the same paragraph.
+pub fn slot_gap_above(page: PageSlice, slot_ix: u64) -> f32 {
+    if slot_ix == 0u64 || slot_ix >= page.slots.len() { return 0.0 }
+    let prev_is_figure = page.slots[slot_ix - 1u64] is .Figure { .. }
+    let prev_tier: u8 = match page.slots[slot_ix - 1u64] {
+        .Line { ix } => page.lines[ix].heading_tier
+        .Figure { .. } => 0u8
+    }
+    let prev_kind = match page.slots[slot_ix - 1u64] {
+        .Line { ix } => page.lines[ix].block_kind
+        .Figure { .. } => core.BlockKind.Body
+    }
+    match page.slots[slot_ix] {
+        .Figure { .. } => gap_between_blocks(prev_tier, prev_kind, 0u8, .Body, false, prev_is_figure, true)
+        .Line { ix } => {
+            let line = page.lines[ix]
+            if !prev_is_figure && !line.is_para_start {
+                0.0
+            } else {
+                gap_between_blocks(prev_tier, prev_kind, line.heading_tier, line.block_kind, line.same_block_prev, prev_is_figure, false)
+            }
+        }
+    }
+}
+
+/// Whether the gap above `slot_ix` sits inside a continuous callout/quote/code block.
+pub fn slot_gap_block_kind(page: PageSlice, slot_ix: u64) -> core.BlockKind {
+    if slot_ix == 0u64 || slot_ix >= page.slots.len() { return .Body }
+    match page.slots[slot_ix] {
+        .Line { ix } => if page.lines[ix].same_block_prev { page.lines[ix].block_kind } else { .Body }
+        .Figure { .. } => .Body
+    }
+}
+
+/// How far below the top of the page each text line starts (accounting for headings, boxes, and figures).
 pub fn line_tops(page: PageSlice, size: PageBox) -> Vec<f32> {
     let tops = Vec.with_capacity<f32>(page.lines.len())
     let y: f32 = if page.show_header { size.opener_h } else { 0.0 }
-    for i in 0..page.lines.len() {
-        if i > 0u64 && page.lines[i].is_para_start { y += PARA_GAP }
-        tops.push(y)
-        y += size.line_h
+    if page.slots.is_empty() {
+        for i in 0..page.lines.len() {
+            let ln = page.lines[i]
+            if i > 0u64 && ln.is_para_start {
+                let prev = page.lines[i - 1u64]
+                y += gap_between_blocks(prev.heading_tier, prev.block_kind, ln.heading_tier, ln.block_kind, ln.same_block_prev, false, false)
+            }
+            let pt = line_box_top(ln)
+            tops.push(y + pt)
+            y += pt + line_height_for(ln.heading_tier, size) + line_box_bot(ln)
+        }
+        return tops
+    }
+    for s_ix in 0..page.slots.len() {
+        y += slot_gap_above(page, s_ix)
+        match page.slots[s_ix] {
+            .Line { ix } => {
+                let ln = page.lines[ix]
+                let pt = line_box_top(ln)
+                tops.push(y + pt)
+                y += pt + line_height_for(ln.heading_tier, size) + line_box_bot(ln)
+            }
+            .Figure { ix } => {
+                y += page.figures[ix].card_h
+            }
+        }
     }
     tops
 }
 
-priv fn layout_key(book_id: str, ch: core.Chapter, chapter: u32, size: PageBox, m: Metrics) -> LayoutKey {
+priv fn image_dims_fingerprint(ch: core.Chapter, book_images: [core.BookImage], image_sizes: [(u32, u32)]) -> u64 {
+    let hash = FNV_START
+    for img in ch.images {
+        let (w, h, is_svg) = figure_natural_size(book_images, image_sizes, img.image_index)
+        hash = mix(hash, img.para.to_u64())
+        hash = mix(hash, img.image_index.to_u64())
+        hash = mix(hash, std.f32.to_bits(w).to_u64())
+        hash = mix(hash, std.f32.to_bits(h).to_u64())
+        hash = mix(hash, if is_svg { 1u64 } else { 0u64 })
+    }
+    for h in ch.headings {
+        hash = mix(hash, h.para.to_u64())
+        hash = mix(hash, h.level.to_u64())
+    }
+    hash = mix(hash, ch.styles.len())
+    hash = mix(hash, ch.blocks.len())
+    hash
+}
+
+priv fn layout_key(
+    book_id: str,
+    ch: core.Chapter,
+    chapter: u32,
+    book_images: [core.BookImage],
+    image_sizes: [(u32, u32)],
+    size: PageBox,
+    pm: PageMetrics,
+) -> LayoutKey {
     LayoutKey {
         book_id: book_id.clone()
         chapter
@@ -153,8 +647,11 @@ priv fn layout_key(book_id: str, ch: core.Chapter, chapter: u32, size: PageBox, 
         wrap_width: std.f32.to_bits(size.wrap_width)
         page_h: std.f32.to_bits(size.page_h)
         line_h: std.f32.to_bits(size.line_h)
+        h1_line_h: std.f32.to_bits(size.h1_line_h)
+        h2_line_h: std.f32.to_bits(size.h2_line_h)
         opener_h: std.f32.to_bits(size.opener_h)
-        metrics: m.fingerprint()
+        metrics: pm.fingerprint()
+        image_dims: image_dims_fingerprint(ch, book_images, image_sizes)
     }
 }
 
@@ -163,23 +660,41 @@ pub fn LayoutKey.signature(k: LayoutKey) -> u64 {
     let hash = FNV_START
     let id = std.bytes.of_str(k.book_id)
     for i in 0..id.len() { hash = mix(hash, id[i].to_u64()) }
-    for word in [k.chapter.to_u64(), k.chapter_bytes, k.wrap_width.to_u64(), k.page_h.to_u64(), k.line_h.to_u64(), k.opener_h.to_u64(), k.metrics] {
+    for word in [
+        k.chapter.to_u64(), k.chapter_bytes, k.wrap_width.to_u64(), k.page_h.to_u64(),
+        k.line_h.to_u64(), k.h1_line_h.to_u64(), k.h2_line_h.to_u64(),
+        k.opener_h.to_u64(), k.metrics, k.image_dims,
+    ] {
         hash = mix(hash, word)
     }
     hash
 }
 
 priv fn same_layout(a: LayoutKey, b: LayoutKey) -> bool {
-    a.chapter == b.chapter && a.chapter_bytes == b.chapter_bytes && a.wrap_width == b.wrap_width && a.page_h == b.page_h && a.line_h == b.line_h && a.opener_h == b.opener_h && a.metrics == b.metrics && a.book_id == b.book_id
+    a.chapter == b.chapter && a.chapter_bytes == b.chapter_bytes && a.wrap_width == b.wrap_width && a.page_h == b.page_h && a.line_h == b.line_h && a.h1_line_h == b.h1_line_h && a.h2_line_h == b.h2_line_h && a.opener_h == b.opener_h && a.metrics == b.metrics && a.image_dims == b.image_dims && a.book_id == b.book_id
 }
 
 /// Lays the chapter out into `cache` unless it already holds exactly this layout.
 pub fn LayoutCache.fill(mut cache: LayoutCache, book_id: str, ch: core.Chapter, chapter: u32, size: PageBox, m: Metrics) {
-    let key = layout_key(book_id, ch, chapter, size, m)
+    cache.fill_with_images(book_id, ch, chapter, [], [], size, PageMetrics.uniform(m))
+}
+
+/// Lays the chapter (including embedded figures and headings) out into `cache` unless it already holds this layout.
+pub fn LayoutCache.fill_with_images(
+    mut cache: LayoutCache,
+    book_id: str,
+    ch: core.Chapter,
+    chapter: u32,
+    book_images: [core.BookImage],
+    image_sizes: [(u32, u32)],
+    size: PageBox,
+    pm: PageMetrics,
+) {
+    let key = layout_key(book_id, ch, chapter, book_images, image_sizes, size, pm)
     if cache.key is .Some(old) {
         if same_layout(old, key) { return }
     }
-    cache.pages = paginate_chapter(ch, chapter, size, m)
+    cache.pages = paginate_chapter_full(ch, chapter, book_images, image_sizes, size, pm)
     cache.key = .Some(key)
     cache.builds += 1u64
 }

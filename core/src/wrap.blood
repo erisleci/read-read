@@ -143,6 +143,12 @@ pub struct LineSpan {
 /// The lines of `wrap_paragraph`, measured by adding up `char_width` over the line and
 /// without copying any text. Only a word moved to the next line is measured again.
 pub fn wrap_paragraph_spans(text: str, max_width: f32, char_width: |u32| -> f32) -> Vec<LineSpan> {
+    wrap_paragraph_spans_at(text, max_width, |_at: u64, c: u32| -> f32 { char_width(c) })
+}
+
+/// Like `wrap_paragraph_spans`, passing each character's byte offset in `text` so mixed
+/// inline styles (italic, bold, monospace) wrap to their exact rendered widths.
+pub fn wrap_paragraph_spans_at(text: str, max_width: f32, char_width_at: |u64, u32| -> f32) -> Vec<LineSpan> {
     let spans: Vec<LineSpan> = []
     let start: u64 = 0
     // Start of the unbreakable run being measured, and the width of `start..at`.
@@ -153,7 +159,7 @@ pub fn wrap_paragraph_spans(text: str, max_width: f32, char_width: |u32| -> f32)
         let d = std.text.decode_char(text, at)
         let c = d.c
         let next = at + d.len
-        let w = char_width(c)
+        let w = char_width_at(at, c)
         if c == 32 {
             // Spaces hang past the edge rather than overflow.
             width += w

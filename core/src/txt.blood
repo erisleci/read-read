@@ -9,6 +9,8 @@ priv struct TxtBuilder {
     /// Title of the open chapter; `""` until the first heading.
     title: str
     paragraphs: Vec<str>
+    chapter_headings: Vec<ChapterHeading>
+    chapter_blocks: Vec<ChapterBlock>
     /// The open paragraph: its lines joined with newlines.
     block: std.bytes.Bytes
     block_lines: u64
@@ -34,7 +36,7 @@ pub fn load_txt_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadErro
     if bytes.len() > MAX_BOOK_FILE_BYTES { fail .FileTooLarge { limit_bytes: MAX_BOOK_FILE_BYTES } }
     let text = std.bytes.to_str(without_bom(bytes)) catch { std.Malformed { .. } => fail .InvalidUtf8 }
     if text.len() > MAX_TEXT_BYTES { fail .FileTooLarge { limit_bytes: MAX_TEXT_BYTES } }
-    let b = TxtBuilder { chapters: [], title: "", paragraphs: [], block: std.bytes.Bytes.new(), block_lines: 0, block_fenced: false, headings: [] }
+    let b = TxtBuilder { chapters: [], title: "", paragraphs: [], chapter_headings: [], chapter_blocks: [], block: std.bytes.Bytes.new(), block_lines: 0, block_fenced: false, headings: [] }
     let book_title = ""
     let started = false
     let in_fence = false
@@ -63,6 +65,10 @@ pub fn load_txt_bytes(bytes: [u8], fallback_title: str) -> Book fails { LoadErro
             if heading.is_empty() { continue }
             if level > 2 {
                 if level == 3 { note_heading(mut b, heading, level, markdown_kind(heading, level)) }
+                // Markdown `###` is a major section heading inside a chapter (tier 1 / h2);
+                // deeper `####`–`######` map to subsection levels 3–5.
+                let para_level: u8 = if level == 3u64 { 2u8 } else { (level - 1u64).to_u8() }
+                b.chapter_headings.push(ChapterHeading { para: b.paragraphs.len().to_u32(), level: para_level })
                 b.paragraphs.push(heading)
             } else {
                 // The book's own title is not listed, or everything would nest under it.
@@ -149,6 +155,9 @@ priv fn end_block(mut b: TxtBuilder) {
         start_chapter(mut b, text.clone())
         if is_part_heading(text) { note_heading(mut b, text, 1, .Part) } else { note_heading(mut b, text, 2, .Chapter) }
     } else {
+        if fenced {
+            b.chapter_blocks.push(ChapterBlock { para: b.paragraphs.len().to_u32(), kind: .CodeBlock })
+        }
         b.paragraphs.push(text)
     }
 }
@@ -158,7 +167,9 @@ priv fn start_chapter(mut b: TxtBuilder, move title: str) {
     let old = std.mem.replace(mut b.title, move title)
     if b.paragraphs.is_empty() { return }
     let paragraphs = std.mem.replace(mut b.paragraphs, [])
-    b.chapters.push(Chapter { title: old, paragraphs })
+    let headings = std.mem.replace(mut b.chapter_headings, [])
+    let blocks = std.mem.replace(mut b.chapter_blocks, [])
+    b.chapters.push(Chapter { title: old, paragraphs, headings, blocks })
 }
 
 priv fn line_end(s: str, from: u64) -> u64 {

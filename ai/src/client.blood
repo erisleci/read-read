@@ -1,22 +1,34 @@
-namespace sync_srv
+namespace ai
+
+/// What went wrong before or while the reply was read, apart from anything the provider said.
+@derive(std.Eq, std.Show, Copy)
+pub enum AiTransportFault {
+    /// The host could not be found or reached.
+    Offline,
+    Timeout,
+    Cancelled,
+    /// The connection was not secure, or its certificate was refused.
+    Tls,
+    Other,
+}
 
 /// Errors returned by the streaming AI HTTPS client. All formatted details are guaranteed to have
 /// the request's API key redacted.
 @derive(std.Eq, std.Show)
 pub enum AiError {
     InvalidRequest { detail: str },
-    Transport { detail: str },
+    Transport { fault: AiTransportFault, detail: str },
     HttpStatus { status: u16, detail: str },
-    Stream { detail: str },
+    Stream { fault: AiStreamFault, detail: str },
 }
 
 /// Returns a concise, human-readable error message.
 pub fn AiError.message(err: AiError) -> str {
     match err {
         .InvalidRequest { detail } => detail.clone(),
-        .Transport { detail } => detail.clone(),
+        .Transport { detail, .. } => detail.clone(),
         .HttpStatus { detail, .. } => detail.clone(),
-        .Stream { detail } => detail.clone(),
+        .Stream { detail, .. } => detail.clone(),
     }
 }
 
@@ -97,12 +109,36 @@ pub fn build_http_request(req: AiRequest, timeout: http.ClientTimeout) -> http.C
     with_headers
 }
 
-priv fn read_error_body(mut stream: http.HttpStream, api_key: str) -> str
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn read_error_body(mut stream: http.HttpStream, api_key: str, cancel: Option<std.tasks.CancelToken>) -> str
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     try {
-        stream.read_all_text()?
+        match cancel {
+            .Some(tok) => stream.read_all_text_with_cancel(tok)?,
+            .None => stream.read_all_text()?,
+        }
     } catch {
         err => redact_secret("(unable to read error body: ${err.describe()})", api_key),
+    }
+}
+
+/// Sorts an `http.ClientError` into the kinds a reader can act on.
+pub fn transport_fault(err: http.ClientError) -> AiTransportFault {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } => AiTransportFault.Offline,
+            .Timeout { .. } => AiTransportFault.Timeout,
+            .Cancelled => AiTransportFault.Cancelled,
+            .Tls { .. } | .Insecure | .Downgrade { .. } => AiTransportFault.Tls,
+            _ => AiTransportFault.Other,
+        },
+        .Response { .. } => AiTransportFault.Other,
+    }
+}
+
+priv fn transport_error(req: AiRequest, err: http.ClientError) -> AiError {
+    AiError.Transport {
+        fault: transport_fault(err),
+        detail: format_transport_error(req.provider, err, req.api_key),
     }
 }
 
@@ -117,13 +153,31 @@ pub fn stream_chat_with_config(
     timeout: http.ClientTimeout,
     on_event: |AiStreamEvent| -> bool,
 ) -> AiStreamMeta needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { AiError } {
+    provide { std.tasks.Tasks.Deterministic } {
+        stream_chat_with_cancel(req, stream_cfg, timeout, .None, on_event)?
+    }
+}
+
+/// `stream_chat_with_config`, failing with a `.Cancelled` transport fault soon after `cancel`
+/// fires. A DNS lookup or TCP connect that is already under way is not interrupted, so keep
+/// `timeout.connect_ms` short.
+pub fn stream_chat_with_cancel(
+    req: AiRequest,
+    stream_cfg: http.StreamConfig,
+    timeout: http.ClientTimeout,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: |AiStreamEvent| -> bool,
+) -> AiStreamMeta
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+    fails { AiError } {
     let http_req: http.ClientRequest = build_http_request(req, timeout)?
     let stream: http.HttpStream = try {
-        http.HttpStream.open(http_req, stream_cfg)?
+        match cancel {
+            .Some(tok) => http.HttpStream.open_with_cancel(http_req, stream_cfg, tok)?,
+            .None => http.HttpStream.open(http_req, stream_cfg)?,
+        }
     } catch {
-        err => fail AiError.Transport {
-            detail: format_transport_error(req.provider, err, req.api_key),
-        },
+        err => fail transport_error(req, err),
     }
     defer http.HttpStream.close(move stream)
 
@@ -131,7 +185,7 @@ pub fn stream_chat_with_config(
     let secure: bool = stream.is_tls()
     let content_type: str = stream.header("content-type") ?? ""
     if !stream.is_ok() {
-        let err_body: str = read_error_body(mut stream, req.api_key)
+        let err_body: str = read_error_body(mut stream, req.api_key, cancel)
         fail AiError.HttpStatus {
             status,
             detail: format_http_error(req.provider, status, err_body, req.api_key),
@@ -140,6 +194,7 @@ pub fn stream_chat_with_config(
     if !is_sse_content_type(content_type) {
         let shown: str = if content_type.is_empty() { "<missing>" } else { redact_secret(truncate_utf8(content_type, 80u64), req.api_key) }
         fail AiError.Stream {
+            fault: .Malformed,
             detail: "${req.provider.label()} expected text/event-stream, got ${shown}",
         }
     }
@@ -148,11 +203,12 @@ pub fn stream_chat_with_config(
     let cancelled: bool = false
     loop {
         let next: Option<Vec<u8>> = try {
-            stream.next_chunk()?
+            match cancel {
+                .Some(tok) => stream.next_chunk_with_cancel(tok)?,
+                .None => stream.next_chunk()?,
+            }
         } catch {
-            err => fail AiError.Transport {
-                detail: format_transport_error(req.provider, err, req.api_key),
-            },
+            err => fail transport_error(req, err),
         }
         let .Some(chunk) = move next else { break }
         defer { if secure { std.crypto.Wipe.wipe_in_place(mut chunk) } }
@@ -189,7 +245,7 @@ pub fn stream_chat_with_config(
             .Some(m) => redact_secret(m, req.api_key),
             .None => "${req.provider.label()} stream failed",
         }
-        fail AiError.Stream { detail: msg }
+        fail AiError.Stream { fault: decoder.fault, detail: msg }
     }
     AiStreamMeta {
         tls_ok: secure,
@@ -228,7 +284,7 @@ pub fn collect_chat(
         }
     })?
     if stream_err is .Some(msg) {
-        fail AiError.Stream { detail: redact_secret(msg, req.api_key) }
+        fail AiError.Stream { fault: .Provider, detail: redact_secret(msg, req.api_key) }
     }
     out
 }
@@ -418,7 +474,7 @@ pub fn probe_provider(
     let status: u16 = stream.status()
     let tls_ok: bool = stream.is_tls()
     let content_type: str = stream.header("content-type") ?? ""
-    let body: str = read_error_body(mut stream, effective_key)
+    let body: str = provide { std.tasks.Tasks.Deterministic } { read_error_body(mut stream, effective_key, .None) }
     let formatted: str = format_http_error(provider, status, body, effective_key)
 
     AiProbeResult {

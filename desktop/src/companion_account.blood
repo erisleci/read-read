@@ -1,0 +1,97 @@
+namespace desktop
+
+/// The credential service that keys are stored under. A library opened with `--db` has its own, so
+/// that trying things out with one cannot read or remove the keys of the real library.
+pub fn key_service(custom_db: Option<str>) -> str {
+    let .Some(path) = custom_db else { return MACOS_BUNDLE_ID.clone() }
+    let id = core.content_book_id(std.bytes.of_str(path).view_of())
+    "$MACOS_BUNDLE_ID $id"
+}
+
+/// Where the companion's settings come from, and the keys read so far. A key is only read from the
+/// credential store when a question needs it, because macOS may ask the reader for permission.
+pub struct CompanionAccount {
+    env: Option<CompanionSetup> = Option.None
+    service_name: str
+    keys: Map<str, str> = Map.new()
+}
+
+pub fn CompanionAccount.new(move env: Option<CompanionSetup>, service_name: str) -> CompanionAccount {
+    CompanionAccount { env, service_name: service_name.clone() }
+}
+
+/// Stands in for a stored key while its settings are checked. It is never sent.
+priv const UNREAD_KEY: str = "unread"
+
+priv fn settings_setup(state: app_ui.State, key: str) -> CompanionSetup {
+    if state.ai.provider is .Off { return companion_setup(CompanionSettings {}) }
+    let p = state.ai.chosen()
+    companion_setup(CompanionSettings { provider: state.ai.provider.as_str(), api_key: key.clone(), model: p.model.clone(), base_url: p.base_url.clone() })
+}
+
+/// Shows the app what its settings amount to. Returns whether that changed.
+pub fn CompanionAccount.show(acc: CompanionAccount, mut state: app_ui.State) -> bool {
+    let now = if acc.env is .Some(setup) {
+        state.ai_from_env = true
+        setup.assistant()
+    } else {
+        settings_setup(state, if state.ai.chosen().key_saved { UNREAD_KEY } else { "" }).assistant()
+    }
+    if now == state.assistant { return false }
+    state.assistant = now
+    true
+}
+
+priv fn credential_problem(err: ui.desktop.CredentialError) -> str {
+    match err {
+        .Unsupported => "This system has no credential store that read-read can use. Set the key with environment variables instead."
+        .AccessDenied => "Your keychain did not allow it. Try again and choose Allow."
+        .NotFound => "The key is no longer in your keychain. Add it again."
+        .InvalidKey | .InvalidSecret | .Failed => "Your keychain reported a problem. Try again."
+    }
+}
+
+/// Stores or deletes a key when the app asks for it. Returns whether something changed.
+pub fn CompanionAccount.apply_key_change(mut acc: CompanionAccount, mut state: app_ui.State) -> bool needs { ui.desktop.CredentialHost } {
+    let .Some(change) = state.take_key_change() else { return false }
+    let name = change.provider.as_str()
+    let had = if change.provider is .OpenAi { state.ai.openai.key_saved } else { state.ai.gemini.key_saved }
+    if change.key.is_empty() {
+        match (try ui.desktop.CredentialHost.delete(acc.service_name, name)) {
+            .Ok(_) | .Err(.NotFound) => {
+                let _ = acc.keys.remove(name)
+                state.set_key_saved(change.provider, false, "The key was removed from your keychain.")
+            }
+            .Err(e) => state.set_key_saved(change.provider, had, credential_problem(e))
+        }
+        return true
+    }
+    match (try ui.desktop.CredentialHost.set(acc.service_name, name, std.bytes.of_str(change.key).view_of())) {
+        .Ok(_) => {
+            acc.keys.insert(name, change.key.clone())
+            state.set_key_saved(change.provider, true, "The key was saved in your keychain.")
+        }
+        .Err(e) => state.set_key_saved(change.provider, had, credential_problem(e))
+    }
+    true
+}
+
+/// The setup for a question that is about to be sent, with its key.
+pub fn CompanionAccount.resolve(mut acc: CompanionAccount, mut state: app_ui.State) -> CompanionSetup needs { ui.desktop.CredentialHost } {
+    if acc.env is .Some(setup) { return setup.clone() }
+    if state.ai.provider is .Off || !state.ai.chosen().key_saved { return settings_setup(state, "") }
+    let name = state.ai.provider.as_str()
+    if acc.keys.lookup(name) is .Some(key) { return settings_setup(state, key) }
+    let raw = match (try ui.desktop.CredentialHost.get(acc.service_name, name)) {
+        .Ok(found) => found
+        .Err(e) => {
+            if e is .NotFound { state.set_key_saved(state.ai.provider, false, credential_problem(e)) }
+            return .NotReady { problem: credential_problem(e) }
+        }
+    }
+    let .Ok(key) = (try std.text.from_utf8_slice(raw.view_of())) else {
+        return .NotReady { problem: "The key in your keychain is damaged. Add it again." }
+    }
+    acc.keys.insert(name, key.clone())
+    settings_setup(state, key)
+}
